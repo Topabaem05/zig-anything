@@ -159,7 +159,7 @@ pub fn cmdGate(ctx: Ctx, args: []const []const u8) !u8 {
         try rules.append(ctx.arena, .{ .name = "tests", .pass = r.ok(), .detail = if (r.ok()) "" else firstLines(r.stderr, 3) });
     }
     // 5. ReleaseSafe build
-    const built = try unitcmd.buildPort(ctx, u, lu.lang, "ReleaseSafe");
+    const built = try unitcmd.buildPort(ctx, u, lu.lang, unitcmd.optimizeFor(u, "ReleaseSafe"));
     try rules.append(ctx.arena, .{ .name = "build", .pass = built, .detail = if (built) "" else "zig build -Doptimize=ReleaseSafe failed" });
     // 6. recording fresh + behavior
     const st = try unitcmd.staleness(ctx, u);
@@ -239,7 +239,7 @@ pub fn cmdFuzz(ctx: Ctx, args: []const []const u8) !u8 {
     if (a.positional.len != 1) return error.Usage;
     const lu = try unitcmd.loadUnit(ctx, a.positional[0]);
     const u = lu.unit;
-    if (!a.has("no-build") and !try unitcmd.buildPort(ctx, u, lu.lang, "ReleaseSafe")) return 1;
+    if (!a.has("no-build") and !try unitcmd.buildPort(ctx, u, lu.lang, unitcmd.optimizeFor(u, "ReleaseSafe"))) return 1;
     const count = try a.int(usize, "cases", 200);
     const seed: u64 = if (a.get("seed")) |_| try a.int(u64, "seed", 0) else blk: {
         var b: [8]u8 = undefined;
@@ -296,7 +296,7 @@ pub fn cmdBench(ctx: Ctx, args: []const []const u8) !u8 {
     if (a.positional.len != 1) return error.Usage;
     const lu = try unitcmd.loadUnit(ctx, a.positional[0]);
     const u = lu.unit;
-    if (!a.has("no-build") and !try unitcmd.buildPort(ctx, u, lu.lang, "ReleaseFast")) return 1;
+    if (!a.has("no-build") and !try unitcmd.buildPort(ctx, u, lu.lang, unitcmd.optimizeFor(u, "ReleaseFast"))) return 1;
     const min_ms = try a.int(u32, "min-ms", 200);
     const prefix = try unitcmd.driverCommand(ctx, lu.lang, u);
     const argv = try std.mem.concat(ctx.arena, []const u8, &.{ prefix, &.{ "bench", lu.paths.unit_json, lu.paths.cases, try std.fmt.allocPrint(ctx.arena, "{d}", .{min_ms}) } });

@@ -9,6 +9,7 @@
 //!   za_fetch(out, out_cap) -> len
 //!   za_call_id(fn_index, args_json, args_len, out, out_cap) -> i32 (tagged result)
 //!   za_fetch_tagged(out, out_cap)   za_fn_count()   za_fn_name(i, out, cap)
+//!   za_stats(*Stats)   za_stats_reset()      memory counters (bench, tune)
 //! za_call_into and za_call_id write into a buffer the caller keeps and
 //! reuses (no allocation and no za_free per call). za_call_id also skips the
 //! name lookup and takes only 32-bit integers, so FFI callers need no
@@ -52,10 +53,76 @@ pub const abi_version: u32 = 1;
 pub const Bytes = struct { data: []const u8 };
 
 /// The allocator behind `za_alloc`, `za_call` results and `za_free`.
-pub const allocator: Allocator = if (builtin.cpu.arch.isWasm())
+pub const allocator: Allocator = .{ .ptr = undefined, .vtable = &counting_vtable };
+
+/// Which allocator backs the port. The generated bridge.zig declares
+/// `pub const zart_allocator: zart.AllocatorKind = .smp;` (unit.json
+/// "allocator"); `c` needs libc, which the generated build.zig links.
+pub const AllocatorKind = enum { smp, c, page };
+
+const root = @import("root");
+const allocator_kind: AllocatorKind = if (@hasDecl(root, "zart_allocator")) root.zart_allocator else .smp;
+
+const backing: Allocator = if (builtin.cpu.arch.isWasm())
     std.heap.wasm_allocator
-else
-    std.heap.smp_allocator;
+else switch (allocator_kind) {
+    .smp => std.heap.smp_allocator,
+    .c => std.heap.c_allocator,
+    .page => std.heap.page_allocator,
+};
+
+/// Memory counters of the backing allocator (za_stats). The arena keeps
+/// memory between calls, so `allocs` per call goes to zero once warm.
+pub const Stats = extern struct {
+    calls: u64 = 0,
+    allocs: u64 = 0,
+    bytes: u64 = 0,
+    live: u64 = 0,
+    peak: u64 = 0,
+};
+
+var stats: Stats = .{};
+
+fn noteAlloc(len: usize) void {
+    _ = @atomicRmw(u64, &stats.allocs, .Add, 1, .monotonic);
+    _ = @atomicRmw(u64, &stats.bytes, .Add, len, .monotonic);
+    const live = @atomicRmw(u64, &stats.live, .Add, len, .monotonic) + len;
+    _ = @atomicRmw(u64, &stats.peak, .Max, live, .monotonic);
+}
+
+fn noteFree(len: usize) void {
+    _ = @atomicRmw(u64, &stats.live, .Sub, len, .monotonic);
+}
+
+const counting_vtable: Allocator.VTable = .{
+    .alloc = countAlloc,
+    .resize = countResize,
+    .remap = countRemap,
+    .free = countFree,
+};
+
+fn countAlloc(_: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+    const p = backing.rawAlloc(len, a, ra) orelse return null;
+    noteAlloc(len);
+    return p;
+}
+
+fn countResize(_: *anyopaque, mem: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
+    if (!backing.rawResize(mem, a, new_len, ra)) return false;
+    if (new_len > mem.len) noteAlloc(new_len - mem.len) else noteFree(mem.len - new_len);
+    return true;
+}
+
+fn countRemap(_: *anyopaque, mem: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+    const p = backing.rawRemap(mem, a, new_len, ra) orelse return null;
+    if (new_len > mem.len) noteAlloc(new_len - mem.len) else noteFree(mem.len - new_len);
+    return p;
+}
+
+fn countFree(_: *anyopaque, mem: []u8, a: std.mem.Alignment, ra: usize) void {
+    backing.rawFree(mem, a, ra);
+    noteFree(mem.len);
+}
 
 // ------------------------------------------------------------ messages
 
@@ -384,6 +451,7 @@ pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
         /// valid until the next call on the same thread.
         pub fn callScratch(name: []const u8, input: []const u8) Allocator.Error![]const u8 {
             const s = scratchState();
+            _ = @atomicRmw(u64, &stats.calls, .Add, 1, .monotonic);
             _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
             const arena = s.arena.allocator();
             var out: Writer.Allocating = .init(arena);
@@ -447,6 +515,22 @@ pub fn exportAbi(comptime D: type) void {
             @memcpy(out[1..need], t.body);
             return @intCast(need);
         }
+        fn readStats(out: *Stats) callconv(.c) void {
+            out.* = .{
+                .calls = @atomicLoad(u64, &stats.calls, .monotonic),
+                .allocs = @atomicLoad(u64, &stats.allocs, .monotonic),
+                .bytes = @atomicLoad(u64, &stats.bytes, .monotonic),
+                .live = @atomicLoad(u64, &stats.live, .monotonic),
+                .peak = @atomicLoad(u64, &stats.peak, .monotonic),
+            };
+        }
+        /// Starts a new measurement: counts from zero, peak from the live bytes.
+        fn resetStats() callconv(.c) void {
+            @atomicStore(u64, &stats.calls, 0, .monotonic);
+            @atomicStore(u64, &stats.allocs, 0, .monotonic);
+            @atomicStore(u64, &stats.bytes, 0, .monotonic);
+            @atomicStore(u64, &stats.peak, @atomicLoad(u64, &stats.live, .monotonic), .monotonic);
+        }
         fn fnCount() callconv(.c) u32 {
             return D.functions.len;
         }
@@ -481,6 +565,8 @@ pub fn exportAbi(comptime D: type) void {
     @export(&S.callId, .{ .name = "za_call_id" });
     @export(&S.fetchTagged, .{ .name = "za_fetch_tagged" });
     @export(&S.fnCount, .{ .name = "za_fn_count" });
+    @export(&S.readStats, .{ .name = "za_stats" });
+    @export(&S.resetStats, .{ .name = "za_stats_reset" });
     @export(&S.fnName, .{ .name = "za_fn_name" });
     @export(&S.fetch, .{ .name = "za_fetch" });
     @export(&S.free, .{ .name = "za_free" });
@@ -581,4 +667,13 @@ test "tagged results" {
     const err = tagged("{\"err\":{\"type\":\"ValueError\",\"message\":\"\"}}");
     try std.testing.expectEqual(@as(u8, 'e'), err.tag);
     try std.testing.expectEqualStrings("{\"type\":\"ValueError\",\"message\":\"\"}", err.body);
+}
+
+test "the counting allocator tracks live and peak bytes" {
+    const before = stats.live;
+    const a = try allocator.alloc(u8, 1000);
+    try std.testing.expect(stats.live == before + 1000);
+    try std.testing.expect(stats.peak >= before + 1000);
+    allocator.free(a);
+    try std.testing.expectEqual(before, stats.live);
 }

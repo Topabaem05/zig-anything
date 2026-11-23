@@ -25,7 +25,7 @@ fn copy(ctx: Ctx, from: []const u8, to: []const u8) !void {
 }
 
 pub fn cmdPackage(ctx: Ctx, args: []const []const u8) !u8 {
-    const a = try unitcmd.parseArgs(ctx, args, &.{ "out", "name", "version" }, &.{ "force", "no-build" });
+    const a = try unitcmd.parseArgs(ctx, args, &.{ "out", "name", "version", "cpu" }, &.{ "force", "no-build" });
     if (a.positional.len != 1) return error.Usage;
     const lu = try unitcmd.loadUnit(ctx, a.positional[0]);
     const u = lu.unit;
@@ -37,7 +37,14 @@ pub fn cmdPackage(ctx: Ctx, args: []const []const u8) !u8 {
         try ctx.err.print("error: the last diff of {s} did not pass (or is out of date). Run `zig-anything diff {s}`, or pass --force.\n", .{ u.name, u.name });
         return 1;
     }
-    if (!a.has("no-build") and !try unitcmd.buildPort(ctx, u, lu.lang, "ReleaseSafe")) return 1;
+    // A package runs on other machines: build for the baseline CPU unless
+    // unit.json or --cpu says otherwise.
+    var bu = u;
+    bu.cpu = a.get("cpu") orelse u.cpu orelse "baseline";
+    if (std.mem.eql(u8, bu.cpu.?, "native")) {
+        try ctx.err.writeAll("warning: cpu \"native\" builds for this machine only; the package may crash on older CPUs\n");
+    }
+    if (!a.has("no-build") and !try unitcmd.buildPort(ctx, bu, lu.lang, unitcmd.optimizeFor(u, "ReleaseSafe"))) return 1;
     const version = a.get("version") orelse "0.1.0";
     const pkg_name = a.get("name") orelse try std.fmt.allocPrint(ctx.arena, "{s}-zig", .{u.name});
     const out = a.get("out") orelse try std.fs.path.join(ctx.arena, &.{ "dist", pkg_name });

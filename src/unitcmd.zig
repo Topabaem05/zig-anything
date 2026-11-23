@@ -421,9 +421,21 @@ pub fn zigExe(env: *const std.process.Environ.Map) []const u8 {
     return env.get("ZIG") orelse "zig";
 }
 
+/// The unit's optimize mode, or `default` when unit.json does not set one.
+pub fn optimizeFor(u: Unit, default: []const u8) []const u8 {
+    return u.optimize orelse default;
+}
+
 pub fn buildPort(ctx: Ctx, u: Unit, l: Lang, optimize: []const u8) !bool {
-    const opt = try std.fmt.allocPrint(ctx.arena, "-Doptimize={s}", .{optimize});
-    const r = exec.run(ctx.arena, ctx.io, ctx.env, .{ .argv = &.{ zigExe(ctx.env), "build", opt }, .cwd = u.port_dir }) catch |e| switch (e) {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(ctx.arena, &.{ zigExe(ctx.env), "build", try std.fmt.allocPrint(ctx.arena, "-Doptimize={s}", .{optimize}) });
+    if (u.cpu) |cpu| {
+        // wasm32 has its own CPU models; "native" means nothing there.
+        if (l.target() == .native or std.mem.eql(u8, cpu, "baseline")) {
+            try argv.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "-Dcpu={s}", .{cpu}));
+        }
+    }
+    const r = exec.run(ctx.arena, ctx.io, ctx.env, .{ .argv = argv.items, .cwd = u.port_dir }) catch |e| switch (e) {
         error.CommandNotFound => {
             try ctx.err.writeAll("error: cannot run zig (set ZIG or put zig on PATH)\n");
             return error.Reported;
@@ -445,9 +457,11 @@ pub fn buildPort(ctx: Ctx, u: Unit, l: Lang, optimize: []const u8) !bool {
 }
 
 pub fn cmdBuild(ctx: Ctx, args: []const []const u8) !u8 {
-    const a = try parseArgs(ctx, args, &.{"optimize"}, &.{});
+    const a = try parseArgs(ctx, args, &.{ "optimize", "cpu" }, &.{});
     const lu = try loadUnit(ctx, try needUnit(ctx, a));
-    const ok = try buildPort(ctx, lu.unit, lu.lang, a.get("optimize") orelse "ReleaseSafe");
+    var u = lu.unit;
+    if (a.get("cpu")) |c| u.cpu = c;
+    const ok = try buildPort(ctx, u, lu.lang, a.get("optimize") orelse optimizeFor(u, "ReleaseSafe"));
     if (!ok) return 1;
     try ctx.out.print("built {s}\n", .{try scaffold.libPath(ctx.arena, lu.unit, lu.lang.target())});
     return 0;
@@ -558,7 +572,7 @@ pub fn cmdDiff(ctx: Ctx, args: []const []const u8) !u8 {
         .fresh => {},
     }
     if (!a.has("no-build")) {
-        if (!try buildPort(ctx, u, lu.lang, "ReleaseSafe")) return 1;
+        if (!try buildPort(ctx, u, lu.lang, optimizeFor(u, "ReleaseSafe"))) return 1;
     }
     const cases = unit_mod.readCases(ctx.arena, ctx.io, lu.paths.cases) catch |e| switch (e) {
         error.NoCases => {

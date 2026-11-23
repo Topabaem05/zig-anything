@@ -138,7 +138,7 @@ pub fn cmdGo(ctx: Ctx, args: []const []const u8) !u8 {
         var details: Io.Writer.Allocating = .init(ctx.arena);
         var ok = false;
         var state: State = .waiting_for_port;
-        if (try unitcmd.buildPort(ctx, u, lu.lang, "ReleaseSafe")) {
+        if (try unitcmd.buildPort(ctx, u, lu.lang, unitcmd.optimizeFor(u, "ReleaseSafe"))) {
             const cases = try unit_mod.readCases(ctx.arena, ctx.io, lu.paths.cases);
             const res = try unitcmd.diffCases(ctx, u, lu.lang, lu.paths.unit_json, cases, try unitcmd.compareOptions(u, a));
             try unitcmd.writeDiffJson(ctx, u, lu.paths.diff, res);

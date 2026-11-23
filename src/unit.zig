@@ -59,6 +59,14 @@ pub const Unit = struct {
     module: ?[]const u8 = null,
     /// C units: flags for compiling the original with `zig cc`.
     cflags: []const []const u8 = &.{},
+    /// Build settings of the port (set by `tune --apply` or by hand):
+    /// CPU model for -Dcpu (null: the build machine's CPU; package uses
+    /// "baseline" unless set), optimize mode (null: ReleaseSafe for diff,
+    /// gate and package, ReleaseFast for bench), and the allocator behind
+    /// zart: "smp" (default), "c" (libc malloc) or "page".
+    cpu: ?[]const u8 = null,
+    optimize: ?[]const u8 = null,
+    allocator: []const u8 = "smp",
     count: u32 = 200,
     seed: u64 = 1,
     float_tolerance: f64 = 0,
