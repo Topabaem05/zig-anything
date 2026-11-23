@@ -23,7 +23,7 @@ const exec = @import("exec.zig");
 // ------------------------------------------------------------ analysis
 
 /// Replaces comments and string literals with spaces (keeps newlines).
-fn strip(arena: Allocator, src: []const u8) ![]u8 {
+pub fn strip(arena: Allocator, src: []const u8) ![]u8 {
     const out = try arena.dupe(u8, src);
     var i: usize = 0;
     while (i < out.len) {

@@ -105,7 +105,7 @@ pub fn wrapperPath(arena: Allocator, l: Lang, port_dir: []const u8, name: []cons
         .js => std.fmt.allocPrint(arena, "{s}/js/{s}.zig.mjs", .{ port_dir, name }),
         .ruby => std.fmt.allocPrint(arena, "{s}/ruby/{s}_zig.rb", .{ port_dir, name }),
         .go => std.fmt.allocPrint(arena, "{s}/go/zigport/zigport.go", .{port_dir}),
-        .java => std.fmt.allocPrint(arena, "{s}/java/ZigPort.java", .{port_dir}),
+        .java => std.fmt.allocPrint(arena, "{s}/java/zigport/ZigPort.java", .{port_dir}),
     };
 }
 

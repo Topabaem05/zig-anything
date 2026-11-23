@@ -104,6 +104,13 @@ pub fn build(b: *std.Build) void {
     e2e_go.has_side_effects = true;
     e2e_step.dependOn(&e2e_go.step);
     b.step("e2e-go", "Unit mode end-to-end test for Go").dependOn(&e2e_go.step);
+
+    const e2e_java = b.addSystemCommand(&.{ "sh", "tests/e2e_unit_java.sh" });
+    e2e_java.addArtifactArg(exe);
+    e2e_java.setEnvironmentVariable("ZIG", b.graph.zig_exe);
+    e2e_java.has_side_effects = true;
+    e2e_step.dependOn(&e2e_java.step);
+    b.step("e2e-java", "Unit mode end-to-end test for Java").dependOn(&e2e_java.step);
 }
 
 fn addTcli(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, bug: bool) *std.Build.Step.Compile {
