@@ -40,6 +40,13 @@ printf '\npub fn extra() !void {\n    return error.NotImplementedError;\n}\n' >>
 expect_fail "$ZA" gate colorsys
 grep -q "FAIL implemented" "$WORK/out.txt"
 cp port.keep zig/colorsys/src/port.zig
+echo "-- package: pip installs the port with its library"
+"$ZA" package colorsys
+$PY -m pip install -q --disable-pip-version-check --target "$WORK/site" dist/colorsys-zig >/dev/null 2>&1
+test "$(cd / && PYTHONPATH="$WORK/site" ZIG_ANYTHING_STRICT=1 $PY -c 'import colorsys_zig as c; print(c.rgb_to_hsv(0.2, 0.4, 0.4))')" = "(0.5, 0.5, 0.4)"
+if (cd / && PYTHONPATH="$WORK/site" ZIG_ANYTHING_STRICT=1 ZIG_ANYTHING_LIB_COLORSYS=/nonexistent.so $PY -c 'import colorsys_zig as c; c.rgb_to_hsv(0.1, 0.2, 0.3)') 2>/dev/null; then
+  echo "the installed package did not use its library" >&2; exit 1
+fi
 echo "-- enable routes callers to the port"
 "$ZA" enable colorsys
 test "$($PY -c 'import colorsys; print(colorsys.rgb_to_hsv(0.2, 0.4, 0.4))')" = "(0.5, 0.5, 0.4)"

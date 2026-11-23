@@ -19,6 +19,9 @@ cp "$ROOT/tests/fixtures/jskit/port.zig" zig/jskit/src/port.zig
 "$ZA" diff jskit
 test -f zig/jskit/zig-out/bin/za_jskit.wasm
 
+echo "-- package: an npm package with the wasm module"
+"$ZA" package jskit
+test "$(cd / && node -e "import('$WORK/dist/jskit-zig/index.mjs').then(m => console.log(Object.is(m.safeDiv(-1, 2), -0), m.utf16Length('a\u{1F600}')))")" = "true 3"
 echo "-- enable: importers get the port"
 "$ZA" enable jskit
 printf 'import { safeDiv, utf16Length } from "./jskit.ts";\nconsole.log(Object.is(safeDiv(-1, 2), -0), utf16Length("a\\u{1F600}"));\n' > use.mjs

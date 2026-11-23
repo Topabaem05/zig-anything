@@ -13,6 +13,7 @@ const agent = @import("agent.zig");
 const tools = @import("tools.zig");
 const mcp = @import("mcp.zig");
 const frontdoor = @import("frontdoor.zig");
+const package = @import("package.zig");
 
 pub const version = options.version;
 
@@ -41,6 +42,8 @@ const usage =
     \\  zig-anything fuzz <unit> [--cases N] [--seed S] [--time SECS] [--keep]
     \\  zig-anything bench <unit> [--min-ms N]          time original and port, bridge included
     \\  zig-anything report <unit> [--out DIR]          REPORT.md and card.svg
+    \\  zig-anything package <unit> [--out DIR] [--name N] [--version V]
+    \\                                                  installable Python or npm package of the port
     \\
     \\Agents:
     \\  zig-anything go <file> [--fn F]... [--agent claude|codex|gemini|opencode | --agent-cmd CMD] [--rounds N]
@@ -134,6 +137,7 @@ pub fn dispatch(arena: Allocator, io: Io, env: *const std.process.Environ.Map, a
         .{ "go", agent.cmdGo },
         .{ "setup", agent.cmdSetup },
         .{ "doctor", agent.cmdDoctor },
+        .{ "package", package.cmdPackage },
     };
     if (eql(cmd, "mcp")) return mcp.serve(arena, io, env, version, dispatch);
     if (eql(cmd, "tools")) {
@@ -348,4 +352,5 @@ test {
     _ = @import("http.zig");
     _ = @import("lang_go.zig");
     _ = @import("lang_java.zig");
+    _ = @import("package.zig");
 }

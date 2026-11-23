@@ -125,6 +125,20 @@ Write REPORT.md and card.svg from the last diff, gate and bench.
 | `unit` | string | yes | Unit name (or path to its unit.json). |
 | `out` | string |  | Output folder (default zig-anything/units/<unit>/report). |
 
+## `package`
+
+CLI: `zig-anything package <unit> [--out …] [--name …] [--version …] [--force]`
+
+Make an installable Python (pyproject) or npm package of a verified port: wrapper, built library, and for Python the original as the fallback.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `unit` | string | yes | Unit name (or path to its unit.json). |
+| `out` | string |  | Output folder (default dist/<unit>-zig). |
+| `name` | string |  | Package name (default <unit>-zig). |
+| `version` | string |  | Package version (default 0.1.0). |
+| `force` | boolean |  | Package even without a passing diff. |
+
 ## `enable`
 
 CLI: `zig-anything enable <unit> [--force]`

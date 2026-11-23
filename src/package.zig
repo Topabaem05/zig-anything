@@ -1,0 +1,115 @@
+//! `zig-anything package <unit>`: an installable package of a verified port.
+//!
+//!   Python: dist/<name>/ with pyproject.toml and the package <unit>_zig
+//!           (wrapper, built library, and the original as the fallback).
+//!   JS:     dist/<name>/ with package.json, index.mjs and the .wasm module.
+//! The package needs a passing diff (or --force). Other languages already
+//! ship as source: C links lib<unit>, Go imports zigport, Java uses ZigPort.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const lang_mod = @import("lang.zig");
+const scaffold = @import("scaffold.zig");
+const unitcmd = @import("unitcmd.zig");
+const Ctx = unitcmd.Ctx;
+
+fn write(ctx: Ctx, path: []const u8, data: []const u8) !void {
+    if (std.fs.path.dirname(path)) |d| try Io.Dir.cwd().createDirPath(ctx.io, d);
+    try Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = path, .data = data });
+}
+
+fn copy(ctx: Ctx, from: []const u8, to: []const u8) !void {
+    const data = try Io.Dir.cwd().readFileAlloc(ctx.io, from, ctx.arena, .limited(512 << 20));
+    try write(ctx, to, data);
+}
+
+pub fn cmdPackage(ctx: Ctx, args: []const []const u8) !u8 {
+    const a = try unitcmd.parseArgs(ctx, args, &.{ "out", "name", "version" }, &.{ "force", "no-build" });
+    if (a.positional.len != 1) return error.Usage;
+    const lu = try unitcmd.loadUnit(ctx, a.positional[0]);
+    const u = lu.unit;
+    if (lu.lang != .python and lu.lang != .js) {
+        try ctx.err.print("error: package makes Python and JS packages. For {s} units use {s} (and the library {s}).\n", .{ @tagName(lu.lang), u.wrapper, try scaffold.libPath(ctx.arena, u, lu.lang.target()) });
+        return 2;
+    }
+    if (!a.has("force") and !try unitcmd.lastDiffPassed(ctx, u, lu.paths.diff)) {
+        try ctx.err.print("error: the last diff of {s} did not pass (or is out of date). Run `zig-anything diff {s}`, or pass --force.\n", .{ u.name, u.name });
+        return 1;
+    }
+    if (!a.has("no-build") and !try unitcmd.buildPort(ctx, u, lu.lang, "ReleaseSafe")) return 1;
+    const version = a.get("version") orelse "0.1.0";
+    const pkg_name = a.get("name") orelse try std.fmt.allocPrint(ctx.arena, "{s}-zig", .{u.name});
+    const out = a.get("out") orelse try std.fs.path.join(ctx.arena, &.{ "dist", pkg_name });
+    const lib = try scaffold.libPath(ctx.arena, u, lu.lang.target());
+    const j = struct {
+        fn p(x: Allocator, parts: []const []const u8) ![]const u8 {
+            return std.fs.path.join(x, parts);
+        }
+    }.p;
+
+    switch (lu.lang) {
+        .python => {
+            const mod = try std.fmt.allocPrint(ctx.arena, "{s}_zig", .{u.name});
+            const pkg_dir = try j(ctx.arena, &.{ out, mod });
+            var pu = u;
+            pu.wrapper = try j(ctx.arena, &.{ pkg_dir, "__init__.py" });
+            pu.source = try j(ctx.arena, &.{ pkg_dir, "_original.py" });
+            try copy(ctx, u.source, pu.source);
+            try copy(ctx, lib, try j(ctx.arena, &.{ pkg_dir, std.fs.path.basename(lib) }));
+            try lang_mod.writeWrapperWith(ctx.arena, ctx.io, ctx.env, lu.lang, pu, pkg_dir);
+            try write(ctx, try j(ctx.arena, &.{ out, "pyproject.toml" }), try std.fmt.allocPrint(ctx.arena,
+                \\[build-system]
+                \\requires = ["setuptools>=61"]
+                \\build-backend = "setuptools.build_meta"
+                \\
+                \\[project]
+                \\name = "{[n]s}"
+                \\version = "{[v]s}"
+                \\description = "Zig port of {[s]s}, checked against the original by zig-anything"
+                \\requires-python = ">=3.9"
+                \\
+                \\[tool.setuptools]
+                \\packages = ["{[m]s}"]
+                \\
+                \\[tool.setuptools.package-data]
+                \\"{[m]s}" = ["*.so", "*.dylib", "*.dll"]
+                \\
+            , .{ .n = pkg_name, .v = version, .s = u.source, .m = mod }));
+            try write(ctx, try j(ctx.arena, &.{ out, "README.md" }), try std.fmt.allocPrint(ctx.arena,
+                \\# {[n]s}
+                \\
+                \\Zig port of `{[s]s}` built by zig-anything. Import `{[m]s}` instead of the
+                \\original module; the functions have the same names and behavior. If the
+                \\native library cannot load, calls fall back to the bundled original.
+                \\
+                \\The library in this folder is built for the machine that ran
+                \\`zig-anything package`. Build again for other platforms.
+                \\
+            , .{ .n = pkg_name, .s = u.source, .m = mod }));
+            try ctx.out.print("packaged {s} in {s} (pip install {s})\n", .{ mod, out, out });
+        },
+        .js => {
+            var pu = u;
+            pu.wrapper = try j(ctx.arena, &.{ out, "index.mjs" });
+            try copy(ctx, lib, try j(ctx.arena, &.{ out, std.fs.path.basename(lib) }));
+            try lang_mod.writeWrapperWith(ctx.arena, ctx.io, ctx.env, lu.lang, pu, out);
+            try write(ctx, try j(ctx.arena, &.{ out, "package.json" }), try std.fmt.allocPrint(ctx.arena,
+                \\{{
+                \\  "name": "{[n]s}",
+                \\  "version": "{[v]s}",
+                \\  "description": "Zig port of {[s]s} (WebAssembly), checked against the original by zig-anything",
+                \\  "type": "module",
+                \\  "main": "index.mjs",
+                \\  "exports": {{ ".": "./index.mjs" }},
+                \\  "files": ["index.mjs", "{[w]s}"],
+                \\  "engines": {{ "node": ">=18" }}
+                \\}}
+                \\
+            , .{ .n = pkg_name, .v = version, .s = u.source, .w = std.fs.path.basename(lib) }));
+            try ctx.out.print("packaged {s} in {s} (npm install {s})\n", .{ pkg_name, out, out });
+        },
+        else => unreachable,
+    }
+    return 0;
+}

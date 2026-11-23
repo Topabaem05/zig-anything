@@ -66,6 +66,13 @@ pub const all = [_]Tool{
     } },
     .{ .name = "bench", .cli = &.{"bench"}, .desc = "Time original and port per call, bridge included, and give a verdict.", .params = &.{ unit_p, .{ .name = "min_ms", .kind = .integer, .desc = "Minimum time per function and side (default 200)." } } },
     .{ .name = "report", .cli = &.{"report"}, .desc = "Write REPORT.md and card.svg from the last diff, gate and bench.", .params = &.{ unit_p, .{ .name = "out", .kind = .string, .desc = "Output folder (default zig-anything/units/<unit>/report)." } } },
+    .{ .name = "package", .cli = &.{"package"}, .desc = "Make an installable Python (pyproject) or npm package of a verified port: wrapper, built library, and for Python the original as the fallback.", .params = &.{
+        unit_p,
+        .{ .name = "out", .kind = .string, .desc = "Output folder (default dist/<unit>-zig)." },
+        .{ .name = "name", .kind = .string, .desc = "Package name (default <unit>-zig)." },
+        .{ .name = "version", .kind = .string, .desc = "Package version (default 0.1.0)." },
+        .{ .name = "force", .kind = .boolean, .desc = "Package even without a passing diff." },
+    } },
     .{ .name = "enable", .cli = &.{"enable"}, .desc = "Route callers of the original (Python, JS, Ruby) to the port with one marked block; refuses until the last diff passed.", .params = &.{ unit_p, .{ .name = "force", .kind = .boolean, .desc = "Enable even without a passing diff." } } },
     .{ .name = "disable", .cli = &.{"disable"}, .desc = "Remove exactly the block that enable added.", .params = &.{unit_p} },
     .{ .name = "go", .cli = &.{"go"}, .desc = "Run the whole loop for a source file: bridge, record, diff, and gate + enable once the port matches. Stops at waiting_for_port with TASK.md when the port still needs work.", .params = &.{
@@ -225,6 +232,11 @@ pub fn writeMarkdown(arena: Allocator, w: *Io.Writer) !void {
     }
 }
 
+fn byName(name: []const u8) Tool {
+    for (all) |t| if (std.mem.eql(u8, t.name, name)) return t;
+    unreachable;
+}
+
 test "MCP arguments become CLI arguments" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -232,7 +244,7 @@ test "MCP arguments become CLI arguments" {
     const args = try std.json.parseFromSliceLeaky(std.json.Value, a,
         \\{"unit":"colorsys","float_tolerance":1e-9,"ignore_key_order":true,"messages":false}
     , .{});
-    const argv = try toArgv(a, all[5], args);
+    const argv = try toArgv(a, byName("diff"), args);
     const want = [_][]const u8{ "diff", "colorsys", "--float-tolerance", "0.000000001", "--ignore-key-order" };
     try std.testing.expectEqual(want.len, argv.len);
     for (want, argv) |x, y| try std.testing.expectEqualStrings(x, y);
@@ -240,9 +252,9 @@ test "MCP arguments become CLI arguments" {
     const rec = try std.json.parseFromSliceLeaky(std.json.Value, a,
         \\{"command":["python3","app.py"],"traps":true,"normalize":["uuid","pid=pid \\d+"]}
     , .{});
-    const argv2 = try toArgv(a, all[13], rec);
+    const argv2 = try toArgv(a, byName("app_record"), rec);
     const want2 = [_][]const u8{ "app", "record", "--traps", "--normalize", "uuid", "--normalize", "pid=pid \\d+", "--", "python3", "app.py" };
     try std.testing.expectEqual(want2.len, argv2.len);
     for (want2, argv2) |x, y| try std.testing.expectEqualStrings(x, y);
-    try std.testing.expectError(error.MissingArgument, toArgv(a, all[5], null));
+    try std.testing.expectError(error.MissingArgument, toArgv(a, byName("diff"), null));
 }

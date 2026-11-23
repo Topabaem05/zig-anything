@@ -147,9 +147,14 @@ fn replaceAll(arena: Allocator, text: []const u8, pairs: []const [2][]const u8) 
 
 /// Writes the caller-facing wrapper of a unit.
 pub fn writeWrapper(arena: Allocator, io: Io, env: *const std.process.Environ.Map, l: Lang, u: unit_mod.Unit) !void {
+    return writeWrapperWith(arena, io, env, l, u, null);
+}
+
+/// `lib_dir`: folder of the built library (default: the port's zig-out).
+pub fn writeWrapperWith(arena: Allocator, io: Io, env: *const std.process.Environ.Map, l: Lang, u: unit_mod.Unit, lib_dir_override: ?[]const u8) !void {
     const cwd = Io.Dir.cwd();
     if (std.fs.path.dirname(u.wrapper)) |d| try cwd.createDirPath(io, d);
-    const lib_dir = try std.fs.path.join(arena, &.{ u.port_dir, "zig-out", if (l == .js) "bin" else "lib" });
+    const lib_dir = lib_dir_override orelse try std.fs.path.join(arena, &.{ u.port_dir, "zig-out", if (l == .js) "bin" else "lib" });
     const pairs = [_][2][]const u8{
         .{ "__UNITENV__", try upperName(arena, u.name) },
         .{ "__UNIT__", u.name },
