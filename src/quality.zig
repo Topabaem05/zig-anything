@@ -382,7 +382,7 @@ pub fn cmdBench(ctx: Ctx, args: []const []const u8) !u8 {
             row.@"fn", row.calls, row.original_ns, row.port_ns, sp, optNum(&b1, row.port_native_allocs), optBytes(&b2, row.port_native_peak), host_o, host_p,
         });
     }
-    if (b.functions.len > 0 and b.functions[0].original_host_objects != null) try ctx.out.writeAll("(host column: Ruby objects allocated per call)\n");
+    if (b.functions.len > 0 and b.functions[0].original_host_objects != null) try ctx.out.writeAll("(host column: objects allocated per call: Ruby objects, Go mallocs, Java bytes)\n");
     try ctx.out.print("verdict: {s}\n", .{verdict});
     return 0;
 }

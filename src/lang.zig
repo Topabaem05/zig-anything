@@ -66,6 +66,7 @@ const ruby_driver = @embedFile("lang/ruby/driver.rb");
 const ruby_wrapper = @embedFile("lang/ruby/wrapper.rb");
 pub const go_driver = @embedFile("lang/go/driver.go");
 pub const go_wrapper = @embedFile("lang/go/wrapper.go");
+pub const go_bench = @embedFile("lang/go/bench.go");
 pub const java_driver = @embedFile("lang/java/Driver.java");
 pub const java_wrapper = @embedFile("lang/java/Wrapper.java");
 

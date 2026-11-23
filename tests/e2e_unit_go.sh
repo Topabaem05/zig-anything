@@ -19,6 +19,12 @@ expect_fail "$ZA" diff gokit
 cp "$ROOT/tests/fixtures/gokit/port.zig" zig/gokit/src/port.zig
 "$ZA" diff gokit
 "$ZA" gate gokit
+echo "-- bench and tune measure the Go port"
+"$ZA" bench gokit --min-ms 10
+grep -q '"port_native_allocs"' zig-anything/units/gokit/bench.json
+grep -q '"original_host_objects"' zig-anything/units/gokit/bench.json
+"$ZA" tune gokit --optimize ReleaseSafe --cpu baseline --allocator smp,c --min-ms 5 --repeat 1 >tune.txt
+grep -q "best for speed" tune.txt
 
 echo "-- the generated Go wrapper works for a Go caller"
 mkdir -p caller
