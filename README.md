@@ -113,6 +113,11 @@ zig-anything doctor
    바꿨다면 래퍼의 `refresh_config()`를 부른다). 라이브러리를 못 실으면 원본으로 돌아가고
    `ZIG_ANYTHING_FALLBACK_LOG`에 남긴다.
 
+   포트 전체를 한눈에 보려면 `zig-anything map`을 쓴다. 유닛마다 소스, 케이스, 마지막 diff,
+   gate, enable 상태를 보여 주고, 아직 옮기지 않은 소스 파일과 기록 뒤에 바뀐 원본을 알려 준다.
+   `map --write`는 `zig/PORT_MAP.md`를 쓰고, `map --check`는 기록이 낡았으면 실패한다(CI용).
+   `zig-anything clean`은 빌드 결과물만 지운다.
+
 7. 배포한다: `zig-anything package colorsys` → `dist/colorsys-zig/` (pip/npm 설치 가능).
    패키지는 기본으로 `baseline` CPU로 빌드한다. 그래서 같은 아키텍처의 다른 CPU에서도 돈다.
    다른 모델은 `--cpu x86_64_v3`처럼 준다.

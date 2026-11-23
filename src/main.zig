@@ -15,6 +15,7 @@ const mcp = @import("mcp.zig");
 const frontdoor = @import("frontdoor.zig");
 const package = @import("package.zig");
 const tune = @import("tune.zig");
+const portmap = @import("map.zig");
 
 pub const version = options.version;
 
@@ -46,6 +47,8 @@ const usage =
     \\                    [--optimize A,B] [--cpu A,B] [--allocator smp,c,page] [--repeat N] [--noise PCT]
     \\                                                 build each setting, keep those that match, pick the best
     \\  zig-anything report <unit> [--out DIR]          REPORT.md and card.svg
+    \\  zig-anything map [--write] [--check] [--json]   every port at a glance; --check fails on stale recordings
+    \\  zig-anything clean [unit...] [--dry-run]       remove build outputs (ports rebuild them)
     \\  zig-anything package <unit> [--out DIR] [--name N] [--version V] [--cpu C]
     \\                                                  installable Python or npm package of the port
     \\
@@ -138,6 +141,8 @@ pub fn dispatch(arena: Allocator, io: Io, env: *const std.process.Environ.Map, a
         .{ "fuzz", quality.cmdFuzz },
         .{ "bench", quality.cmdBench },
         .{ "tune", tune.cmdTune },
+        .{ "map", portmap.cmdMap },
+        .{ "clean", portmap.cmdClean },
         .{ "report", quality.cmdReport },
         .{ "go", agent.cmdGo },
         .{ "setup", agent.cmdSetup },
@@ -351,6 +356,7 @@ test {
     _ = @import("cdecl.zig");
     _ = @import("quality.zig");
     _ = @import("tune.zig");
+    _ = @import("map.zig");
     _ = @import("tools.zig");
     _ = @import("mcp.zig");
     _ = @import("agent.zig");

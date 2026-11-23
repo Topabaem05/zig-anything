@@ -133,6 +133,29 @@ Build the port with each optimize mode, CPU model (baseline, native, x86-64 leve
 | `min_ms` | integer |  | Minimum time per function and side (default 100). |
 | `apply` | boolean |  | Save the pick to unit.json and leave the port built with it. |
 
+## `map`
+
+CLI: `zig-anything map [--write] [--check] [--json]`
+
+Show the whole port: every unit with its source, port, cases, last diff, gate and enable state; the app front door; source files not ported yet; units whose original changed since record.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `write` | boolean |  | Also save zig/PORT_MAP.md. |
+| `check` | boolean |  | Exit 1 while any recording is stale (for CI). |
+| `json` | boolean |  | Machine-readable result. |
+
+## `clean`
+
+CLI: `zig-anything clean <unit> [--dry-run]`
+
+Remove build outputs of ports (zig-out, .zig-cache, driver binaries). Recordings, ports and wrappers stay.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `unit` | string |  | One unit (default: all). |
+| `dry_run` | boolean |  | Print what would be removed and its size. |
+
 ## `report`
 
 CLI: `zig-anything report <unit> [--out …]`

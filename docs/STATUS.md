@@ -17,6 +17,7 @@
 | Java unit | `TextOps.java` (JNI) | 842/842, Java 호출자가 생성 래퍼 사용 |
 | gate / fuzz / bench / report | colorsys, shellwords, gokit, textops | gate 통과, stub·미기록 오류 경로에서 실패 확인 |
 | bench 메모리 / tune | colorsys, gokit, textops | 7개 언어 모두 bench가 시간과 메모리를 잼, `tune --apply`가 고른 설정을 저장, 틀린 포트는 어떤 빌드도 고르지 않음 |
+| map / clean | colorsys | 원본을 바꾸면 `map --check`가 실패하고 "changed"로 표시, `clean` 뒤 `build`로 복구 |
 | go / mcp / setup | textkit, 임시 HOME | 0/890 → 890/890 → enable, MCP 19개 이상 도구, setup 되돌림 |
 
 모든 언어에서 돌연변이(일부러 넣은 버그 하나)가 그 함수에서만 불일치로 잡히는 것을 확인한다.

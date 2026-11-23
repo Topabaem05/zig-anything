@@ -77,6 +77,15 @@ pub const all = [_]Tool{
         .{ .name = "min_ms", .kind = .integer, .desc = "Minimum time per function and side (default 100)." },
         .{ .name = "apply", .kind = .boolean, .desc = "Save the pick to unit.json and leave the port built with it." },
     } },
+    .{ .name = "map", .cli = &.{"map"}, .desc = "Show the whole port: every unit with its source, port, cases, last diff, gate and enable state; the app front door; source files not ported yet; units whose original changed since record.", .params = &.{
+        .{ .name = "write", .kind = .boolean, .desc = "Also save zig/PORT_MAP.md." },
+        .{ .name = "check", .kind = .boolean, .desc = "Exit 1 while any recording is stale (for CI)." },
+        .{ .name = "json", .kind = .boolean, .desc = "Machine-readable result." },
+    } },
+    .{ .name = "clean", .cli = &.{"clean"}, .desc = "Remove build outputs of ports (zig-out, .zig-cache, driver binaries). Recordings, ports and wrappers stay.", .params = &.{
+        .{ .name = "unit", .kind = .string, .positional = true, .desc = "One unit (default: all)." },
+        .{ .name = "dry_run", .kind = .boolean, .desc = "Print what would be removed and its size." },
+    } },
     .{ .name = "report", .cli = &.{"report"}, .desc = "Write REPORT.md and card.svg from the last diff, gate and bench.", .params = &.{ unit_p, .{ .name = "out", .kind = .string, .desc = "Output folder (default zig-anything/units/<unit>/report)." } } },
     .{ .name = "package", .cli = &.{"package"}, .desc = "Make an installable Python (pyproject) or npm package of a verified port: wrapper, built library, and for Python the original as the fallback.", .params = &.{
         unit_p,

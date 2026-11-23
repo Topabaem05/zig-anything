@@ -27,6 +27,21 @@ echo "-- recording is deterministic"
 cp zig-anything/units/colorsys/cases.jsonl cases1.jsonl
 "$ZA" record colorsys --inputs "$INPUTS" >/dev/null
 cmp cases1.jsonl zig-anything/units/colorsys/cases.jsonl
+echo "-- map: every unit at a glance, --check fails on a stale recording"
+"$ZA" map --write --check >/dev/null
+grep -q '| colorsys | python | `colorsys.py`' zig/PORT_MAP.md
+cp colorsys.py colorsys.keep
+printf '\n# upstream change\n' >> colorsys.py
+expect_fail "$ZA" map --check
+grep -q 'changed\*\*: record again' "$WORK/out.txt"
+cp colorsys.keep colorsys.py
+"$ZA" map --check >/dev/null
+echo "-- clean removes build outputs only; build brings them back"
+"$ZA" clean colorsys --dry-run | grep -q "would remove zig/colorsys/zig-out"
+"$ZA" clean colorsys >/dev/null
+test ! -e zig/colorsys/zig-out
+test -f zig/colorsys/src/port.zig
+"$ZA" build colorsys >/dev/null
 echo "-- gate, fuzz, bench, report"
 "$ZA" gate colorsys
 "$ZA" fuzz colorsys --cases 100 --seed 7 --no-build
