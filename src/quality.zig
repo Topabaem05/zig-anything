@@ -182,8 +182,16 @@ pub fn cmdGate(ctx: Ctx, args: []const []const u8) !u8 {
         var untested: std.ArrayList(u8) = .empty;
         for (scan.errors) |e| {
             if (std.mem.eql(u8, e, "OutOfMemory")) continue;
+            // Go records errors as "error" (returned) and "panic"; ports name
+            // them error.GoError and error.GoPanic.
+            const want: []const u8 = if (lu.lang == .go and std.mem.eql(u8, e, "GoError"))
+                "error"
+            else if (lu.lang == .go and std.mem.eql(u8, e, "GoPanic"))
+                "panic"
+            else
+                e;
             var seen = false;
-            for (cases) |c| if (c.outcome == .err and std.mem.eql(u8, c.outcome.err.type, e)) {
+            for (cases) |c| if (c.outcome == .err and std.mem.eql(u8, c.outcome.err.type, want)) {
                 seen = true;
             };
             if (!seen) {

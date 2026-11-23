@@ -346,4 +346,5 @@ test {
     _ = @import("agent.zig");
     _ = @import("frontdoor.zig");
     _ = @import("http.zig");
+    _ = @import("lang_go.zig");
 }
