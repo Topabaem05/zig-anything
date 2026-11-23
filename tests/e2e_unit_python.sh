@@ -15,7 +15,8 @@ echo "== colorsys (copied from this Python's standard library)"
 cp "$($PY -c 'import colorsys; print(colorsys.__file__)')" colorsys.py
 cp colorsys.py colorsys.orig
 "$ZA" bridge colorsys.py >/dev/null
-"$ZA" record colorsys
+INPUTS="$ROOT/tests/fixtures/colorsys/inputs.jsonl"
+"$ZA" record colorsys --inputs "$INPUTS"
 echo "-- the stub port must fail"
 expect_fail "$ZA" diff colorsys
 grep -q NotImplementedError "$WORK/out.txt"
@@ -24,8 +25,21 @@ cp "$ROOT/tests/fixtures/colorsys/port.zig" zig/colorsys/src/port.zig
 "$ZA" diff colorsys
 echo "-- recording is deterministic"
 cp zig-anything/units/colorsys/cases.jsonl cases1.jsonl
-"$ZA" record colorsys >/dev/null
+"$ZA" record colorsys --inputs "$INPUTS" >/dev/null
 cmp cases1.jsonl zig-anything/units/colorsys/cases.jsonl
+echo "-- gate, fuzz, bench, report"
+"$ZA" gate colorsys
+"$ZA" fuzz colorsys --cases 100 --seed 7 --no-build
+"$ZA" bench colorsys --min-ms 20 --no-build
+"$ZA" report colorsys
+grep -q "cases match" zig-anything/units/colorsys/report/REPORT.md
+grep -q "<svg" zig-anything/units/colorsys/report/card.svg
+echo "-- gate fails on a stub left in port.zig"
+cp zig/colorsys/src/port.zig port.keep
+printf '\npub fn extra() !void {\n    return error.NotImplementedError;\n}\n' >> zig/colorsys/src/port.zig
+expect_fail "$ZA" gate colorsys
+grep -q "FAIL implemented" "$WORK/out.txt"
+cp port.keep zig/colorsys/src/port.zig
 echo "-- enable routes callers to the port"
 "$ZA" enable colorsys
 test "$($PY -c 'import colorsys; print(colorsys.rgb_to_hsv(0.2, 0.4, 0.4))')" = "(0.5, 0.5, 0.4)"

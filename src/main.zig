@@ -8,6 +8,7 @@ const record = @import("record.zig");
 const replay = @import("replay.zig");
 const case = @import("case.zig");
 const unitcmd = @import("unitcmd.zig");
+const quality = @import("quality.zig");
 
 pub const version = options.version;
 
@@ -28,6 +29,10 @@ const usage =
     \\  zig-anything diff <unit> [--float-tolerance X] [--ignore-key-order] [--messages] [--json]
     \\  zig-anything enable <unit> [--force]            route callers to the port (Python, JS, Ruby)
     \\  zig-anything disable <unit>
+    \\  zig-anything gate <unit> [--json]              fmt, no unsafe, implemented, API, tests, build, behavior, error paths
+    \\  zig-anything fuzz <unit> [--cases N] [--seed S] [--time SECS] [--keep]
+    \\  zig-anything bench <unit> [--min-ms N]          time original and port, bridge included
+    \\  zig-anything report <unit> [--out DIR]          REPORT.md and card.svg
     \\
     \\  zig-anything help
     \\  zig-anything --version
@@ -103,6 +108,10 @@ fn dispatch(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args:
         .{ "diff", unitcmd.cmdDiff },
         .{ "enable", unitcmd.cmdEnable },
         .{ "disable", unitcmd.cmdDisable },
+        .{ "gate", quality.cmdGate },
+        .{ "fuzz", quality.cmdFuzz },
+        .{ "bench", quality.cmdBench },
+        .{ "report", quality.cmdReport },
     };
     inline for (unit_cmds) |uc| {
         if (eql(cmd, uc[0])) return uc[1](ctx, rest);
@@ -290,4 +299,5 @@ test {
     _ = @import("unitcmd.zig");
     _ = @import("exec.zig");
     _ = @import("cdecl.zig");
+    _ = @import("quality.zig");
 }

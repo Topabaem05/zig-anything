@@ -1,0 +1,7 @@
+# Inputs that reach the error paths of colorsys (the generator does not hit them).
+{"fn":"rgb_to_hsv","args":[-1,0,0]}
+{"fn":"rgb_to_hsv","args":[-1.0,-0.0,-0.5]}
+{"fn":"rgb_to_hls","args":[0.0,1.0,-1.0]}
+{"fn":"rgb_to_hls","args":[1.0,1.0,0.0]}
+{"fn":"rgb_to_hsv","args":["x",0,0]}
+{"fn":"hsv_to_rgb","args":[0.5,"s",1.0]}
