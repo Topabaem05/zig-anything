@@ -38,11 +38,16 @@ def _za_enc(v):
 
 
 def _za_dec(v):
-    if isinstance(v, list):
+    t = type(v)
+    if t is float or t is int or t is str or t is bool or v is None:
+        return v
+    if t is list:
         return [_za_dec(x) for x in v]
-    if isinstance(v, dict):
+    if t is dict:
         if len(v) == 1:
             (k, x), = v.items()
+            if k == "$tuple":
+                return tuple(map(_za_dec, x))
             if k == "$nan":
                 return float("nan")
             if k == "$inf":
@@ -65,5 +70,6 @@ def _za_dec(v):
     return v
 
 
-def _za_dumps(v):
-    return _za_json.dumps(v, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+# One encoder for all calls: json.dumps with options builds a new encoder
+# every time, which costs more than the encoding itself.
+_za_dumps = _za_json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode

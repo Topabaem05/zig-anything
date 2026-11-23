@@ -1,7 +1,9 @@
 
 # ---- zig-anything wrapper for unit "__UNIT__". Generated; do not edit.
 #
-# Calls the Zig port through its C ABI (za_call). Environment:
+# Calls the Zig port through its C ABI (za_call_into, or za_call with older
+# builds). Environment, read when this module is imported (call
+# refresh_config() after changing it at run time):
 #   ZIG_ANYTHING_MODE=old|shadow|new   default new
 #   ZIG_ANYTHING_UNIT___UNITENV__=original   kill switch for this unit
 #   ZIG_ANYTHING_STRICT=1              never fall back to the original
@@ -13,6 +15,7 @@ import ctypes as _za_ctypes
 import importlib.util as _za_util
 import os as _za_os
 import sys as _za_sys
+import threading as _za_threading
 
 UNIT = "__UNIT__"
 FUNCTIONS = __FUNCTIONS__
@@ -22,13 +25,34 @@ _LIB_DIR = _za_os.path.normpath(_za_os.path.join(_HERE, __LIB_DIR_REL__))
 _LIB_BASE = "__LIB_BASE__"
 
 _lib = None
+_call_into = None
+_call_id = None
+_fetch_tagged = None
 _original_mod = None
+_cfg = {}
+# _fast[0] is True when calls can go straight to the port: mode "new", no
+# kill switch, library loaded.
+_fast = [False]
+
+
+def refresh_config():
+    """Reads the ZIG_ANYTHING_* environment again."""
+    env = _za_os.environ
+    _cfg["mode"] = env.get("ZIG_ANYTHING_MODE", "new")
+    _cfg["off"] = env.get("ZIG_ANYTHING_UNIT___UNITENV__") == "original"
+    _cfg["strict"] = env.get("ZIG_ANYTHING_STRICT") == "1"
+    _cfg["shadow_log"] = env.get("ZIG_ANYTHING_SHADOW_LOG")
+    _cfg["fallback_log"] = env.get("ZIG_ANYTHING_FALLBACK_LOG")
+    _cfg["lib"] = env.get("ZIG_ANYTHING_LIB___UNITENV__")
+    _fast[0] = _lib is not None and _cfg["mode"] == "new" and not _cfg["off"]
+
+
+refresh_config()
 
 
 def _lib_path():
-    p = _za_os.environ.get("ZIG_ANYTHING_LIB___UNITENV__")
-    if p:
-        return p
+    if _cfg["lib"]:
+        return _cfg["lib"]
     if _za_sys.platform == "darwin":
         return _za_os.path.join(_LIB_DIR, "lib" + _LIB_BASE + ".dylib")
     if _za_sys.platform == "win32":
@@ -37,19 +61,43 @@ def _lib_path():
 
 
 def _load():
-    global _lib
+    global _lib, _call_into, _call_id, _fetch_tagged
     if _lib is None:
-        lib = _za_ctypes.CDLL(_lib_path())
-        lib.za_call.argtypes = [_za_ctypes.c_char_p, _za_ctypes.c_size_t, _za_ctypes.c_char_p,
-                                _za_ctypes.c_size_t, _za_ctypes.POINTER(_za_ctypes.c_size_t)]
-        lib.za_call.restype = _za_ctypes.c_void_p
-        lib.za_free.argtypes = [_za_ctypes.c_void_p, _za_ctypes.c_size_t]
+        c = _za_ctypes
+        lib = c.CDLL(_lib_path())
+        lib.za_call.argtypes = [c.c_char_p, c.c_size_t, c.c_char_p, c.c_size_t, c.POINTER(c.c_size_t)]
+        lib.za_call.restype = c.c_void_p
+        lib.za_free.argtypes = [c.c_void_p, c.c_size_t]
         lib.za_free.restype = None
-        lib.za_abi_version.restype = _za_ctypes.c_uint32
+        lib.za_abi_version.restype = c.c_uint32
         if lib.za_abi_version() != 1:
             raise ImportError("zig-anything: unsupported ABI version in " + _lib_path())
+        if hasattr(lib, "za_call_into"):
+            lib.za_call_into.argtypes = [c.c_char_p, c.c_size_t, c.c_char_p, c.c_size_t, c.c_char_p, c.c_size_t, c.POINTER(c.c_size_t)]
+            lib.za_call_into.restype = c.c_int32
+            lib.za_fetch.argtypes = [c.c_char_p, c.c_size_t]
+            lib.za_fetch.restype = c.c_size_t
+            _call_into = lib.za_call_into
+        if hasattr(lib, "za_call_id") and _same_order(lib):
+            # No argtypes: every argument is a 32-bit int, bytes or a pointer
+            # object, which ctypes passes without converter calls.
+            _call_id = lib.za_call_id
+            _fetch_tagged = lib.za_fetch_tagged
         _lib = lib
+        _fast[0] = _cfg["mode"] == "new" and not _cfg["off"]
     return _lib
+
+
+def _same_order(lib):
+    """True when the library lists the functions in the order of FUNCTIONS."""
+    if lib.za_fn_count() != len(FUNCTIONS):
+        return False
+    buf = _za_ctypes.create_string_buffer(512)
+    for i, name in enumerate(FUNCTIONS):
+        n = lib.za_fn_name(i, buf, 512)
+        if n < 0 or buf.raw[:n] != name.encode():
+            return False
+    return True
 
 
 _EXC_CACHE = {}
@@ -64,18 +112,107 @@ def _exc_type(name):
     return _EXC_CACHE[name]
 
 
-def _call(name, args):
-    lib = _load()
-    n = name.encode()
-    payload = _za_dumps([_za_enc(a) for a in args]).encode()
-    size = _za_ctypes.c_size_t()
-    ptr = lib.za_call(n, len(n), payload, len(payload), _za_ctypes.byref(size))
-    if not ptr:
-        raise MemoryError("zig-anything: za_call returned no result")
-    try:
-        data = _za_ctypes.string_at(ptr, size.value)
-    finally:
-        lib.za_free(ptr, size.value)
+_SAFE = 1 << 53
+
+
+def _encode_args(args):
+    # Fastest path: only finite floats and small ints (repr is valid JSON).
+    for a in args:
+        t = type(a)
+        if t is float:
+            if a - a:
+                break
+        elif t is not int or a > _SAFE or a < -_SAFE:
+            break
+    else:
+        return ("[" + ",".join(map(repr, args)) + "]").encode()
+    # Fast path: flat scalars that plain JSON carries exactly.
+    for a in args:
+        t = type(a)
+        if t is float:
+            if a - a:  # NaN or infinity
+                break
+        elif t is int:
+            if a > _SAFE or a < -_SAFE:
+                break
+        elif not (t is str or t is bool or a is None):
+            break
+    else:
+        return _za_dumps(args).encode()
+    return _za_dumps([_za_enc(a) for a in args]).encode()
+
+
+_tls = _za_threading.local()
+
+
+def _buffers():
+    b = getattr(_tls, "b", None)
+    if b is None:
+        size = _za_ctypes.c_size_t()
+        buf = _za_ctypes.create_string_buffer(1 << 16)
+        b = _tls.b = [buf, len(buf), size, _za_ctypes.byref(size)]
+    return b
+
+
+_MIN_I32 = -(1 << 31)
+
+
+def _new_buffer(cap):
+    ba = bytearray(cap)
+    arr = (_za_ctypes.c_char * cap).from_buffer(ba)
+    return [ba, cap, _za_ctypes.c_void_p(_za_ctypes.addressof(arr)), arr]
+
+
+def _call_fast(fid, args):
+    payload = _encode_args(args)
+    b = getattr(_tls, "f", None)
+    if b is None:
+        b = _tls.f = _new_buffer(1 << 16)
+    r = _call_id(fid, payload, len(payload), b[2], b[1])
+    if r < 0:
+        if r == _MIN_I32:
+            raise MemoryError("zig-anything: za_call_id ran out of memory")
+        cap = max(-r, b[1] * 2)
+        nb = _new_buffer(cap)
+        r = _fetch_tagged(nb[2], cap)
+        if cap <= 1 << 24:
+            _tls.f = b = nb
+        else:
+            b = nb
+    ba = b[0]
+    if ba[0] == 111:  # 'o'
+        return _za_dec(_za_json.loads(ba[1:r]))
+    err = _za_json.loads(ba[1:r])
+    raise _exc_type(err["type"])(err["message"])
+
+
+def _call(nb, args):
+    lib = _lib or _load()
+    payload = _encode_args(args)
+    if _call_into is not None:
+        b = _buffers()
+        rc = _call_into(nb, len(nb), payload, len(payload), b[0], b[1], b[3])
+        n = b[2].value
+        if rc == 0:
+            data = _za_ctypes.string_at(b[0], n)
+        elif rc == 1:
+            cap = max(n, b[1] * 2)
+            big = _za_ctypes.create_string_buffer(cap)
+            lib.za_fetch(big, n)
+            data = big.raw[:n]
+            if cap <= 1 << 24:
+                b[0], b[1] = big, cap
+        else:
+            raise MemoryError("zig-anything: za_call_into ran out of memory")
+    else:
+        size = _za_ctypes.c_size_t()
+        ptr = lib.za_call(nb, len(nb), payload, len(payload), _za_ctypes.byref(size))
+        if not ptr:
+            raise MemoryError("zig-anything: za_call returned no result")
+        try:
+            data = _za_ctypes.string_at(ptr, size.value)
+        finally:
+            lib.za_free(ptr, size.value)
     res = _za_json.loads(data)
     if "ok" in res:
         return _za_dec(res["ok"])
@@ -97,45 +234,55 @@ def _original(name):
     return getattr(_original_mod, name)
 
 
-def _log(var, text):
-    path = _za_os.environ.get(var)
+def _log(path, text):
     if path:
         with open(path, "a", encoding="utf-8") as f:
             f.write(text + "\n")
 
 
 def _make(name, original):
+    nb = name.encode()
+    fid = FUNCTIONS.index(name)
+
+    def port(args):
+        if _call_id is not None:
+            return _call_fast(fid, args)
+        return _call(nb, args)
+
     def orig(*args):
         return (original or _original(name))(*args)
 
-    def f(*args):
-        mode = _za_os.environ.get("ZIG_ANYTHING_MODE", "new")
-        if mode == "old" or _za_os.environ.get("ZIG_ANYTHING_UNIT___UNITENV__") == "original":
+    def slow(args):
+        if _cfg["mode"] == "old" or _cfg["off"]:
             return orig(*args)
-        strict = _za_os.environ.get("ZIG_ANYTHING_STRICT") == "1"
         try:
             _load()
         except Exception as e:  # noqa: BLE001
-            if strict:
+            if _cfg["strict"]:
                 raise
-            _log("ZIG_ANYTHING_FALLBACK_LOG", "%s.%s load: %s" % (UNIT, name, e))
+            _log(_cfg["fallback_log"], "%s.%s load: %s" % (UNIT, name, e))
             return orig(*args)
-        if mode == "shadow":
+        if _cfg["mode"] == "shadow":
             try:
                 want = ("ok", _za_enc(orig(*args)))
             except Exception as e:  # noqa: BLE001
                 want = ("err", type(e).__name__, e)
             try:
-                got = ("ok", _za_enc(_call(name, args)))
+                got = ("ok", _za_enc(port(args)))
             except Exception as e:  # noqa: BLE001
                 got = ("err", type(e).__name__, None)
             if want[:2] != got[:2]:
-                _log("ZIG_ANYTHING_SHADOW_LOG", _za_dumps({"unit": UNIT, "fn": name, "args": _za_enc(list(args)),
-                                                          "original": list(want[:2]), "port": list(got[:2])}))
+                _log(_cfg["shadow_log"], _za_dumps({"unit": UNIT, "fn": name, "args": _za_enc(list(args)),
+                                                     "original": list(want[:2]), "port": list(got[:2])}))
             if want[0] == "err":
                 raise want[2]
             return _za_dec(want[1])
-        return _call(name, args)
+        return port(args)
+
+    def f(*args):
+        if _fast[0]:
+            return port(args)
+        return slow(args)
 
     f.__name__ = name
     f.__qualname__ = name

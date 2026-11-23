@@ -54,6 +54,15 @@ if ZIG_ANYTHING_STRICT=1 ZIG_ANYTHING_LIB_COLORSYS=/nonexistent.so $PY -c 'impor
   echo "enabled module did not use the port" >&2; exit 1
 fi
 ZIG_ANYTHING_LIB_COLORSYS=/nonexistent.so $PY -c 'import colorsys; colorsys.rgb_to_hsv(0.1, 0.2, 0.3)'
+echo "-- refresh_config: switching to old mode at run time reaches the original"
+ZIG_ANYTHING_STRICT=1 $PY -c '
+import os, sys, colorsys
+w = sys.modules["_za_wrapper_colorsys"]
+assert colorsys.rgb_to_hsv(0.2, 0.4, 0.4) == (0.5, 0.5, 0.4) and w._fast[0]
+os.environ["ZIG_ANYTHING_MODE"] = "old"
+w.refresh_config()
+assert not w._fast[0] and colorsys.rgb_to_hsv(0.2, 0.4, 0.4) == (0.5, 0.5, 0.4)
+'
 "$ZA" diff colorsys --no-build >/dev/null
 "$ZA" disable colorsys
 cmp colorsys.py colorsys.orig

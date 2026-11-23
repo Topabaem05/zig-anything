@@ -1,7 +1,8 @@
 
 // ---- zig-anything wrapper for unit "__UNIT__". Generated; do not edit.
 //
-// Runs the Zig port compiled to WebAssembly. Environment (Node):
+// Runs the Zig port compiled to WebAssembly. Environment (Node), read when the
+// module loads (refreshConfig() reads it again):
 //   ZIG_ANYTHING_MODE=old|shadow|new      default new
 //   ZIG_ANYTHING_UNIT___UNITENV__=original   kill switch for this unit
 //   ZIG_ANYTHING_STRICT=1                 never fall back to the original
@@ -17,11 +18,25 @@ export const UNIT = "__UNIT__";
 export const FUNCTIONS = __FUNCTIONS__;
 const LIB_DIR = new URL(__LIB_DIR_REL__ + "/", import.meta.url);
 const env = (globalThis.process && process.env) || {};
+// The ZIG_ANYTHING_* settings, read when the module loads; call
+// refreshConfig() after changing them at run time.
+let cfg;
+export function refreshConfig() {
+  cfg = {
+    mode: env.ZIG_ANYTHING_MODE || "new",
+    off: env.ZIG_ANYTHING_UNIT___UNITENV__ === "original",
+    strict: env.ZIG_ANYTHING_STRICT === "1",
+    lib: env.ZIG_ANYTHING_LIB___UNITENV__,
+    shadowLog: env.ZIG_ANYTHING_SHADOW_LOG,
+    fallbackLog: env.ZIG_ANYTHING_FALLBACK_LOG,
+  };
+}
+refreshConfig();
 
 let inst = null;
 function load() {
   if (inst) return inst;
-  const path = env.ZIG_ANYTHING_LIB___UNITENV__ || new URL("__LIB_BASE__.wasm", LIB_DIR);
+  const path = cfg.lib || new URL("__LIB_BASE__.wasm", LIB_DIR);
   const mod = new WebAssembly.Module(readFileSync(path));
   const i = new WebAssembly.Instance(mod, {});
   if (i.exports.za_abi_version() !== 1) throw new Error("zig-anything: unsupported ABI version");
@@ -52,8 +67,7 @@ function makeError(type, message) {
   return e;
 }
 
-export function __zaCallPort(name, args) {
-  const x = load();
+function callByName(x, name, args) {
   const nb = enc.encode(name);
   const ab = enc.encode("[" + args.map(__zaDumps).join(",") + "]");
   const np = put(x, nb), ap = put(x, ab), lp = x.za_alloc(4);
@@ -73,17 +87,71 @@ export function __zaCallPort(name, args) {
   }
 }
 
-function log(varName, text) {
-  if (env[varName]) appendFileSync(env[varName], text + "\n");
+// Fast path state: buffers kept in wasm memory and reused for every call,
+// and function indexes checked against the module (za_fn_name).
+let fast = null;
+const FIDS = new Map(FUNCTIONS.map((n, i) => [n, i]));
+
+function fastState(x) {
+  if (fast) return fast;
+  let ok = typeof x.za_call_id === "function" && x.za_fn_count() === FUNCTIONS.length;
+  if (ok) {
+    const p = x.za_alloc(512);
+    for (let i = 0; ok && i < FUNCTIONS.length; i++) {
+      const n = x.za_fn_name(i, p, 512);
+      ok = n >= 0 && dec.decode(new Uint8Array(x.memory.buffer, p, n)) === FUNCTIONS[i];
+    }
+    x.za_free(p, 512);
+  }
+  fast = { ok, inPtr: 0, inCap: 0, outPtr: 0, outCap: 0 };
+  if (ok) {
+    fast.inCap = 4096;
+    fast.inPtr = x.za_alloc(fast.inCap);
+    fast.outCap = 65536;
+    fast.outPtr = x.za_alloc(fast.outCap);
+  }
+  return fast;
+}
+
+export function __zaCallPort(name, args) {
+  const x = load();
+  const f = fastState(x);
+  if (!f.ok) return callByName(x, name, args);
+  let json = "[";
+  for (let i = 0; i < args.length; i++) json += (i ? "," : "") + __zaDumps(args[i]);
+  json += "]";
+  let w = enc.encodeInto(json, new Uint8Array(x.memory.buffer, f.inPtr, f.inCap));
+  if (w.read < json.length) {
+    x.za_free(f.inPtr, f.inCap);
+    f.inCap = Math.max(f.inCap * 2, json.length * 3);
+    f.inPtr = x.za_alloc(f.inCap);
+    w = enc.encodeInto(json, new Uint8Array(x.memory.buffer, f.inPtr, f.inCap));
+  }
+  let n = x.za_call_id(FIDS.get(name), f.inPtr, w.written, f.outPtr, f.outCap);
+  if (n < 0) {
+    if (n === -2147483648) throw new RangeError("zig-anything: za_call_id ran out of memory");
+    x.za_free(f.outPtr, f.outCap);
+    f.outCap = Math.max(f.outCap * 2, -n);
+    f.outPtr = x.za_alloc(f.outCap);
+    n = x.za_fetch_tagged(f.outPtr, f.outCap);
+  }
+  const out = new Uint8Array(x.memory.buffer, f.outPtr, n);
+  const v = JSON.parse(dec.decode(out.subarray(1)));
+  if (out[0] === 111) return __zaDec(v);
+  throw makeError(v.type, v.message);
+}
+
+function log(path, text) {
+  if (path) appendFileSync(path, text + "\n");
 }
 
 function wrap(name, original) {
   return function (...args) {
-    const mode = env.ZIG_ANYTHING_MODE || "new";
-    if (original && (mode === "old" || env.ZIG_ANYTHING_UNIT___UNITENV__ === "original")) return original(...args);
-    if (original && env.ZIG_ANYTHING_STRICT !== "1") {
+    const mode = cfg.mode;
+    if (original && (mode === "old" || cfg.off)) return original(...args);
+    if (original && !cfg.strict) {
       try { load(); } catch (e) {
-        log("ZIG_ANYTHING_FALLBACK_LOG", UNIT + "." + name + " load: " + e.message);
+        log(cfg.fallbackLog, UNIT + "." + name + " load: " + e.message);
         return original(...args);
       }
     }
@@ -92,7 +160,7 @@ function wrap(name, original) {
       try { want = ["ok", __zaDumps(original(...args))]; } catch (e) { want = ["err", __zaErrorType(e), e]; }
       try { got = ["ok", __zaDumps(__zaCallPort(name, args))]; } catch (e) { got = ["err", __zaErrorType(e)]; }
       if (want[0] !== got[0] || want[1] !== got[1]) {
-        log("ZIG_ANYTHING_SHADOW_LOG", JSON.stringify({ unit: UNIT, fn: name, original: want.slice(0, 2), port: got.slice(0, 2) }));
+        log(cfg.shadowLog, JSON.stringify({ unit: UNIT, fn: name, original: want.slice(0, 2), port: got.slice(0, 2) }));
       }
       if (want[0] === "err") throw want[2];
       return __zaDec(JSON.parse(want[1]));

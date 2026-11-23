@@ -5,6 +5,15 @@
 //!
 //!   za_call(name, name_len, args_json, args_len, *out_len) -> result_json
 //!   za_free(ptr, len)        za_alloc(len) -> ptr        za_abi_version() -> u32
+//!   za_call_into(name, name_len, args_json, args_len, out, out_cap, *out_len) -> i32
+//!   za_fetch(out, out_cap) -> len
+//!   za_call_id(fn_index, args_json, args_len, out, out_cap) -> i32 (tagged result)
+//!   za_fetch_tagged(out, out_cap)   za_fn_count()   za_fn_name(i, out, cap)
+//! za_call_into and za_call_id write into a buffer the caller keeps and
+//! reuses (no allocation and no za_free per call). za_call_id also skips the
+//! name lookup and takes only 32-bit integers, so FFI callers need no
+//! argument conversions; generated wrappers use it after checking the
+//! function order with za_fn_name.
 //!
 //! `args_json` is a JSON array in the zig-anything value codec. The result is
 //! `{"ok": <value>}` or `{"err": {"type": "<name>", "message": "<text>"}}`.
@@ -338,6 +347,29 @@ fn invoke(comptime f: anytype, arena: Allocator, args: []const Value, w: *Writer
     }
 }
 
+/// Splits `{"ok":V}` / `{"err":E}` into a tag byte and V / E.
+fn tagged(res: []const u8) struct { tag: u8, body: []const u8 } {
+    if (std.mem.startsWith(u8, res, "{\"ok\":")) return .{ .tag = 'o', .body = res[6 .. res.len - 1] };
+    if (std.mem.startsWith(u8, res, "{\"err\":")) return .{ .tag = 'e', .body = res[7 .. res.len - 1] };
+    return .{ .tag = 'e', .body = "{\"type\":\"ZartProtocolError\",\"message\":\"bad result\"}" };
+}
+
+/// Per-thread memory for calls: one arena (reset at the start of each
+/// call, keeping up to `scratch_retain` bytes) and the last result.
+const Scratch = struct {
+    arena: std.heap.ArenaAllocator,
+    last: []const u8 = &.{},
+};
+
+const scratch_retain = 1 << 20;
+
+threadlocal var scratch: ?Scratch = null;
+
+fn scratchState() *Scratch {
+    if (scratch == null) scratch = .{ .arena = .init(allocator) };
+    return &scratch.?;
+}
+
 /// Dispatcher over the listed public functions of `Port`.
 pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
     return struct {
@@ -345,12 +377,19 @@ pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
 
         /// Runs one call. The result is owned by `gpa`.
         pub fn call(gpa: Allocator, name: []const u8, input: []const u8) Allocator.Error![]u8 {
-            var arena_state: std.heap.ArenaAllocator = .init(gpa);
-            defer arena_state.deinit();
-            var out: Writer.Allocating = .init(gpa);
-            errdefer out.deinit();
-            callInner(arena_state.allocator(), name, input, &out.writer) catch return error.OutOfMemory;
-            return out.toOwnedSlice();
+            return gpa.dupe(u8, try callScratch(name, input));
+        }
+
+        /// Runs one call with this thread's scratch memory. The result stays
+        /// valid until the next call on the same thread.
+        pub fn callScratch(name: []const u8, input: []const u8) Allocator.Error![]const u8 {
+            const s = scratchState();
+            _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
+            const arena = s.arena.allocator();
+            var out: Writer.Allocating = .init(arena);
+            callInner(arena, name, input, &out.writer) catch return error.OutOfMemory;
+            s.last = out.written();
+            return s.last;
         }
 
         fn callInner(arena: Allocator, name: []const u8, input: []const u8, w: *Writer) !void {
@@ -373,6 +412,59 @@ pub fn exportAbi(comptime D: type) void {
             out_len.* = out.len;
             return out.ptr;
         }
+        /// Writes the result into the caller's buffer. Returns 0 when it fit,
+        /// 1 when `out_cap` is too small (then *out_len is the size needed and
+        /// za_fetch copies the result without running the call again), and
+        /// -1 when memory ran out.
+        fn callInto(np: [*]const u8, nl: usize, ip: [*]const u8, il: usize, out: [*]u8, out_cap: usize, out_len: *usize) callconv(.c) i32 {
+            const res = D.callScratch(np[0..nl], ip[0..il]) catch return -1;
+            out_len.* = res.len;
+            if (res.len > out_cap) return 1;
+            @memcpy(out[0..res.len], res);
+            return 0;
+        }
+        /// Fast entry point: function by index (unit.json order), 32-bit
+        /// sizes (no conversions needed by FFI callers), and a tagged result:
+        /// 'o' + value JSON, or 'e' + {"type","message"} JSON. Returns the
+        /// length written, -(length needed) when `cap` is too small (then
+        /// za_fetch_tagged copies it), or minInt(i32) when memory ran out.
+        fn callId(id: u32, ip: [*]const u8, il: u32, out: [*]u8, cap: u32) callconv(.c) i32 {
+            if (id >= D.functions.len) return std.math.minInt(i32);
+            const res = D.callScratch(D.functions[id], ip[0..il]) catch return std.math.minInt(i32);
+            const t = tagged(res);
+            const need = t.body.len + 1;
+            if (need > std.math.maxInt(i32)) return std.math.minInt(i32);
+            if (need > cap) return -@as(i32, @intCast(need));
+            out[0] = t.tag;
+            @memcpy(out[1..need], t.body);
+            return @intCast(need);
+        }
+        fn fetchTagged(out: [*]u8, cap: u32) callconv(.c) u32 {
+            const t = tagged(scratchState().last);
+            const need = t.body.len + 1;
+            if (cap < need) return 0;
+            out[0] = t.tag;
+            @memcpy(out[1..need], t.body);
+            return @intCast(need);
+        }
+        fn fnCount() callconv(.c) u32 {
+            return D.functions.len;
+        }
+        /// Name of function `i`; returns its length, or -1.
+        fn fnName(i: u32, out: [*]u8, cap: u32) callconv(.c) i32 {
+            if (i >= D.functions.len) return -1;
+            const n = D.functions[i];
+            if (n.len > cap) return -1;
+            @memcpy(out[0..n.len], n);
+            return @intCast(n.len);
+        }
+        /// Copies the last result of this thread (after za_call_into returned 1).
+        fn fetch(out: [*]u8, out_cap: usize) callconv(.c) usize {
+            const s = scratchState();
+            const n = @min(out_cap, s.last.len);
+            @memcpy(out[0..n], s.last[0..n]);
+            return n;
+        }
         fn free(p: [*]u8, len: usize) callconv(.c) void {
             allocator.free(p[0..len]);
         }
@@ -385,6 +477,12 @@ pub fn exportAbi(comptime D: type) void {
         }
     };
     @export(&S.call, .{ .name = "za_call" });
+    @export(&S.callInto, .{ .name = "za_call_into" });
+    @export(&S.callId, .{ .name = "za_call_id" });
+    @export(&S.fetchTagged, .{ .name = "za_fetch_tagged" });
+    @export(&S.fnCount, .{ .name = "za_fn_count" });
+    @export(&S.fnName, .{ .name = "za_fn_name" });
+    @export(&S.fetch, .{ .name = "za_fetch" });
     @export(&S.free, .{ .name = "za_free" });
     @export(&S.alloc, .{ .name = "za_alloc" });
     @export(&S.version, .{ .name = "za_abi_version" });
@@ -466,4 +564,21 @@ test "bytes round trip" {
     const v = try std.json.parseFromSliceLeaky(Value, arena.allocator(), aw.written(), .{});
     const b = try decode(Bytes, arena.allocator(), v);
     try std.testing.expectEqualStrings("\x00\xffhi", b.data);
+}
+
+test "scratch calls reuse memory and keep the last result" {
+    const a = try TD.callScratch("add", "[2,3]");
+    try std.testing.expectEqualStrings("{\"ok\":5}", a);
+    const b = try TD.callScratch("upper", "[\"abc\"]");
+    try std.testing.expectEqualStrings("{\"ok\":\"ABC\"}", b);
+    try std.testing.expectEqualStrings(b, scratchState().last);
+}
+
+test "tagged results" {
+    const ok = tagged("{\"ok\":{\"$tuple\":[1]}}");
+    try std.testing.expectEqual(@as(u8, 'o'), ok.tag);
+    try std.testing.expectEqualStrings("{\"$tuple\":[1]}", ok.body);
+    const err = tagged("{\"err\":{\"type\":\"ValueError\",\"message\":\"\"}}");
+    try std.testing.expectEqual(@as(u8, 'e'), err.tag);
+    try std.testing.expectEqualStrings("{\"type\":\"ValueError\",\"message\":\"\"}", err.body);
 }

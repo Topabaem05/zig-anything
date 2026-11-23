@@ -221,6 +221,13 @@ fn driverDir(arena: Allocator, u: Unit) ![]const u8 {
 fn wrapperFuncs(arena: Allocator, u: Unit) ![]const u8 {
     var aw: Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
+    // Same order as bridge.zig (za_fn_name checks it at run time).
+    try w.writeAll("\nvar functionNames = []string{");
+    for (u.functions, 0..) |f, i| {
+        if (i > 0) try w.writeAll(", ");
+        try w.print("\"{s}\"", .{f.name});
+    }
+    try w.writeAll("}\n");
     for (u.functions) |f| {
         var results: std.ArrayList([]const u8) = .empty;
         if (f.creturns) |cr| if (cr.len > 0) {

@@ -93,9 +93,10 @@ zig-anything doctor
    zig-anything enable colorsys
    ```
 
-   실행 중 전환: `ZIG_ANYTHING_MODE=old|shadow|new`(기본 new),
-   유닛별 끄기 `ZIG_ANYTHING_UNIT_COLORSYS=original`, 라이브러리를 못 실으면 원본으로
-   돌아가고 `ZIG_ANYTHING_FALLBACK_LOG`에 남긴다.
+   전환 방법: `ZIG_ANYTHING_MODE=old|shadow|new`(기본 new), 유닛별 끄기
+   `ZIG_ANYTHING_UNIT_COLORSYS=original`. 이 값들은 래퍼를 불러올 때 읽는다(실행 중에
+   바꿨다면 래퍼의 `refresh_config()`를 부른다). 라이브러리를 못 실으면 원본으로 돌아가고
+   `ZIG_ANYTHING_FALLBACK_LOG`에 남긴다.
 
 7. 배포한다: `zig-anything package colorsys` → `dist/colorsys-zig/` (pip/npm 설치 가능).
 

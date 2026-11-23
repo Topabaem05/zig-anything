@@ -645,7 +645,7 @@ pub fn cmdEnable(ctx: Ctx, args: []const []const u8) !u8 {
         },
         else => return e,
     };
-    try ctx.out.print("enabled {s}: {s} now calls the Zig port (ZIG_ANYTHING_MODE=old|shadow|new, default new; ZIG_ANYTHING_UNIT_{s}=original to switch off)\n", .{ lu.unit.name, lu.unit.source, try std.ascii.allocUpperString(ctx.arena, lu.unit.name) });
+    try ctx.out.print("enabled {s}: {s} now calls the Zig port (ZIG_ANYTHING_MODE=old|shadow|new, default new; ZIG_ANYTHING_UNIT_{s}=original to switch off; read when the wrapper loads)\n", .{ lu.unit.name, lu.unit.source, try std.ascii.allocUpperString(ctx.arena, lu.unit.name) });
     return 0;
 }
 
