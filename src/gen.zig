@@ -201,6 +201,14 @@ const str_corpus = [_][]const u8{
     "-1.5",
     "\u{e9}t\u{e9}",
     "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", // ZWJ family
+    "it's",
+    "say \"hi\" now",
+    "back\\slash",
+    "trailing\\",
+    "$HOME `cmd` ~user",
+    "{\"k\": [1, null]}",
+    "'quoted words' and \"more\"",
+    "unmatched \"quote",
 };
 
 const bytes_corpus = [_][]const u8{ "", "\x00", "abc", "\xff\xfe", "\x00\x01\x02\x7f\x80" };

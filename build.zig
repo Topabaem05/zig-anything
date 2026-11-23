@@ -90,6 +90,13 @@ pub fn build(b: *std.Build) void {
     e2e_http.has_side_effects = true;
     e2e_step.dependOn(&e2e_http.step);
     b.step("e2e-http", "End-to-end test for HTTP mode").dependOn(&e2e_http.step);
+
+    const e2e_rb = b.addSystemCommand(&.{ "sh", "tests/e2e_unit_ruby.sh" });
+    e2e_rb.addArtifactArg(exe);
+    e2e_rb.setEnvironmentVariable("ZIG", b.graph.zig_exe);
+    e2e_rb.has_side_effects = true;
+    e2e_step.dependOn(&e2e_rb.step);
+    b.step("e2e-ruby", "Unit mode end-to-end test for Ruby").dependOn(&e2e_rb.step);
 }
 
 fn addTcli(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, bug: bool) *std.Build.Step.Compile {

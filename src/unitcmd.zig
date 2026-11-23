@@ -147,6 +147,7 @@ pub fn runDriver(ctx: Ctx, l: Lang, u: Unit, unit_json: []const u8, mode: []cons
 }
 
 pub const Analysis = struct {
+    module: ?[]const u8 = null,
     functions: []const unit_mod.Function,
     risks: []const struct { line: u32 = 0, kind: []const u8 = "", detail: []const u8 = "" } = &.{},
 };
@@ -278,6 +279,9 @@ pub fn cmdBridge(ctx: Ctx, args: []const []const u8) !u8 {
         .lib_base = try std.fmt.allocPrint(ctx.arena, "za_{s}", .{name}),
         .interpreter = interpreter,
         .cflags = if (l == .c) &.{ "-O2", "-ffp-contract=off", "-fno-strict-aliasing" } else &.{},
+        .module = res.analysis.module,
+        // Go compares errors by message; other languages by type.
+        .compare_messages = l == .go,
     };
     if (unit_mod.load(ctx.arena, ctx.io, p.unit_json)) |old| {
         if (l == .c) u.cflags = old.unit.cflags;

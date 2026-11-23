@@ -1,0 +1,11 @@
+# Inputs for the quoting rules of shellsplit that the generator does not reach.
+{"fn":"shellsplit","args":["a \"b\\\\\" c"]}
+{"fn":"shellsplit","args":["a\\\nb"]}
+{"fn":"shellsplit","args":["\"x\\\ny\" 'single \"in\"' esc\\ aped"]}
+{"fn":"shellsplit","args":["\"\\$HOME \\` \\q\""]}
+{"fn":"shellsplit","args":["trailing\\"]}
+{"fn":"shellsplit","args":["\"unterminated\\"]}
+{"fn":"shellsplit","args":["a\u000bb\u00a0c"]}
+{"fn":"shellsplit","args":["\\\u00e9t\u00e9"]}
+{"fn":"shellescape","args":["line\nbreak"]}
+{"fn":"shelljoin","args":[["", "a b", "c'd", "\u00e9"]]}

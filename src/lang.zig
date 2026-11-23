@@ -157,6 +157,7 @@ pub fn writeWrapper(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         .{ "__SOURCE_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, u.source)) },
         .{ "__LIB_DIR_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, lib_dir)) },
         .{ "__LIB_BASE__", u.lib_base },
+        .{ "__MODULE__", u.module orelse u.name },
     };
     const text: []const u8 = switch (l) {
         .python => try std.mem.concat(arena, u8, &.{ python_codec, try replaceAll(arena, python_wrapper, &pairs) }),

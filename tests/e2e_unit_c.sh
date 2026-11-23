@@ -43,7 +43,7 @@ sed 's/return @divFloor(a, b);/return @divTrunc(a, b);/' "$ROOT/tests/fixtures/m
 expect_fail "$ZA" diff mathx --json
 $PY - "$WORK/out.txt" <<'PYEOF'
 import json, sys
-r = json.loads(open(sys.argv[1]).read().splitlines()[-1])
+r = json.loads(open(sys.argv[1]).read().rstrip("\n").split("\n")[-1])
 bad = sorted({m["func"] for m in r["mismatches"]})
 assert bad == ["floor_div"], bad
 print("mutation caught in", bad)

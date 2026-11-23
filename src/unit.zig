@@ -54,6 +54,9 @@ pub const Unit = struct {
     lib_base: []const u8,
     /// Program that runs the driver (python3, node, ...).
     interpreter: []const u8,
+    /// Ruby units: the module that holds the functions. Go: the package.
+    /// Java: the class.
+    module: ?[]const u8 = null,
     /// C units: flags for compiling the original with `zig cc`.
     cflags: []const []const u8 = &.{},
     count: u32 = 200,

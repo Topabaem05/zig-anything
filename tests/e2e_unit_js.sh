@@ -35,7 +35,7 @@ sed 's/n += if (len == 4) 2 else 1;/n += 1;/' "$ROOT/tests/fixtures/jskit/port.z
 expect_fail "$ZA" diff jskit --json
 $PY - "$WORK/out.txt" <<'PYEOF'
 import json, sys
-r = json.loads(open(sys.argv[1]).read().splitlines()[-1])
+r = json.loads(open(sys.argv[1]).read().rstrip("\n").split("\n")[-1])
 bad = sorted({m["func"] for m in r["mismatches"]})
 assert bad == ["utf16Length"], bad
 print("mutation caught in", bad)
