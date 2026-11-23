@@ -17,6 +17,8 @@ pub const Options = struct {
     only: []const []const u8 = &.{},
     timeout_ms: ?u64 = null,
     report_path: ?[]const u8 = null,
+    /// Extra `KEY=VALUE` environment for every run (after the recorded env).
+    extra_env: []const []const u8 = &.{},
 };
 
 pub const Diff = struct {
@@ -127,7 +129,7 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
         const r = try runner.run(arena, io, .{
             .command = resolved.argv,
             .args = c.args,
-            .env = try std.mem.concat(arena, []const u8, &.{ config.env, c.env }),
+            .env = try std.mem.concat(arena, []const u8, &.{ config.env, c.env, opts.extra_env }),
             .stdin = stdin,
             .files_in = files_in.items,
             .timeout_ms = opts.timeout_ms orelse config.timeout_ms,

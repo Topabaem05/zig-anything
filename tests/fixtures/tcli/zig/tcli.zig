@@ -28,7 +28,7 @@ pub fn main(init: std.process.Init) !u8 {
     return run(arena, io, args[1..], out, err);
 }
 
-fn run(arena: Allocator, io: Io, argv: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
+pub fn run(arena: Allocator, io: Io, argv: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
     if (argv.len == 0) {
         try err.writeAll("usage: tcli <upper|len|div|words|copy|now> ...\n");
         return 2;

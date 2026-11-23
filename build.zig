@@ -76,6 +76,13 @@ pub fn build(b: *std.Build) void {
     e2e_agent.has_side_effects = true;
     e2e_step.dependOn(&e2e_agent.step);
     b.step("e2e-agent", "End-to-end test for go, mcp and setup").dependOn(&e2e_agent.step);
+
+    const e2e_fd = b.addSystemCommand(&.{ "sh", "tests/e2e_frontdoor.sh" });
+    e2e_fd.addArtifactArg(exe);
+    e2e_fd.setEnvironmentVariable("ZIG", b.graph.zig_exe);
+    e2e_fd.has_side_effects = true;
+    e2e_step.dependOn(&e2e_fd.step);
+    b.step("e2e-frontdoor", "End-to-end test for app front-door, wire and lift").dependOn(&e2e_fd.step);
 }
 
 fn addTcli(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, bug: bool) *std.Build.Step.Compile {

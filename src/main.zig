@@ -12,6 +12,7 @@ const quality = @import("quality.zig");
 const agent = @import("agent.zig");
 const tools = @import("tools.zig");
 const mcp = @import("mcp.zig");
+const frontdoor = @import("frontdoor.zig");
 
 pub const version = options.version;
 
@@ -21,6 +22,10 @@ const usage =
     \\Usage (whole app):
     \\  zig-anything app record [options] -- <original command...>
     \\  zig-anything app replay [options] -- <command to check...>
+    \\  zig-anything app front-door [--name N] -- <original command...>
+    \\                                                  Zig program that forwards unported commands to the original
+    \\  zig-anything app wire --commands NAME...        mark subcommands as answered by Zig handlers
+    \\  zig-anything app lift                           standalone Zig program, once replay passes with 0% fallback
     \\
     \\Usage (one unit = functions of one source file):
     \\  zig-anything analyze <file> [--lang L]          list portable functions and risks
@@ -142,11 +147,15 @@ pub fn dispatch(arena: Allocator, io: Io, env: *const std.process.Environ.Map, a
     }
     if (eql(cmd, "app")) {
         if (args.len < 2) {
-            try err.writeAll("error: `app` needs a subcommand: record or replay\n");
+            try err.writeAll("error: `app` needs a subcommand: record, replay, front-door, wire or lift\n");
             return error.Usage;
         }
         if (eql(args[1], "record")) return appRecord(arena, io, env, args[2..], out, err);
         if (eql(args[1], "replay")) return appReplay(arena, io, env, args[2..], out, err);
+        const app_rest: []const []const u8 = @ptrCast(args[2..]);
+        if (eql(args[1], "front-door")) return frontdoor.cmdFrontDoor(ctx, app_rest);
+        if (eql(args[1], "wire")) return frontdoor.cmdWire(ctx, app_rest);
+        if (eql(args[1], "lift")) return frontdoor.cmdLift(ctx, app_rest);
         try err.print("error: unknown app subcommand: {s}\n", .{args[1]});
         return error.Usage;
     }
@@ -327,4 +336,5 @@ test {
     _ = @import("tools.zig");
     _ = @import("mcp.zig");
     _ = @import("agent.zig");
+    _ = @import("frontdoor.zig");
 }
