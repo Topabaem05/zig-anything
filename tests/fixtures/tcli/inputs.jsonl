@@ -1,0 +1,18 @@
+# tcli inputs: one JSON object per line. Fields: name, args, stdin, env, files.
+{"name":"usage","args":[]}
+{"name":"unknown","args":["frobnicate"]}
+{"name":"upper","args":["upper","hello","world"]}
+{"name":"upper-mixed","args":["upper","MiXeD 123 _x_"]}
+{"name":"len","args":["len","hello"]}
+{"name":"len-missing","args":["len"]}
+{"name":"div","args":["div","7","2"]}
+{"name":"div-neg","args":["div","-7","2"]}
+{"name":"div-neg-both","args":["div","-7","-2"]}
+{"name":"div-zero","args":["div","1","0"]}
+{"name":"div-underscore","args":["div","1_000","3"]}
+{"name":"words","args":["words"],"stdin":"the cat and the hat\nthe end\n"}
+{"name":"words-unicode","args":["words"],"stdin":"été été café　z a\n"}
+{"name":"words-empty","args":["words"],"stdin":""}
+{"name":"copy","args":["copy","in.txt","out.txt"],"files":[["in.txt","line one\nline two\n"]]}
+{"name":"copy-missing","args":["copy","nope.txt","out.txt"]}
+{"name":"now","args":["now"]}

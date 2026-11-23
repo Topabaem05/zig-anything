@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            zig_target: x86_64-linux
+          - os: macos-latest
+            zig_target: aarch64-macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        run: |
+          name="zig-${{ matrix.zig_target }}-${ZIG_VERSION}"
+          curl -sSfL "https://ziglang.org/download/${ZIG_VERSION}/${name}.tar.xz" -o zig.tar.xz
+          tar xf zig.tar.xz
+          echo "$PWD/${name}" >> "$GITHUB_PATH"
+
+      - name: Check formatting
+        run: zig fmt --check .
+
+      - name: Unit tests
+        run: zig build test --summary all
+
+      - name: End-to-end (record Python tcli, replay Zig port)
+        run: zig build e2e
+
+      - name: Cross-compile release targets
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          for t in x86_64-linux aarch64-linux x86_64-macos aarch64-macos x86_64-windows aarch64-windows; do
+            zig build -Doptimize=ReleaseSafe -Dtarget="$t" --prefix "out/$t"
+          done

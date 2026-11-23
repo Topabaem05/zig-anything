@@ -1,0 +1,64 @@
+const std = @import("std");
+
+const version = "0.1.0-dev";
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", version);
+
+    // ---- zig-anything CLI
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    exe_mod.addOptions("build_options", build_options);
+    const exe = b.addExecutable(.{ .name = "zig-anything", .root_module = exe_mod });
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+    b.step("run", "Run zig-anything").dependOn(&run_cmd.step);
+
+    // ---- unit tests
+    const unit_tests = b.addTest(.{ .root_module = exe_mod });
+    const run_unit = b.addRunArtifact(unit_tests);
+    const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&run_unit.step);
+
+    // ---- fixture: tcli, the Zig port of tests/fixtures/tcli/python/tcli.py
+    const tcli = addTcli(b, target, optimize, false);
+    const tcli_bug = addTcli(b, target, optimize, true);
+    const fixtures_step = b.step("fixtures", "Build test fixtures");
+    fixtures_step.dependOn(&b.addInstallArtifact(tcli, .{}).step);
+    fixtures_step.dependOn(&b.addInstallArtifact(tcli_bug, .{}).step);
+
+    const tcli_tests = b.addTest(.{ .root_module = tcli.root_module });
+    test_step.dependOn(&b.addRunArtifact(tcli_tests).step);
+
+    // ---- end-to-end: record the Python original, replay the Zig port
+    const e2e = b.addSystemCommand(&.{ "sh", "tests/e2e.sh" });
+    e2e.addArtifactArg(exe);
+    e2e.addArtifactArg(tcli);
+    e2e.addArtifactArg(tcli_bug);
+    e2e.has_side_effects = true;
+    b.step("e2e", "Record tcli (Python) and replay the Zig port").dependOn(&e2e.step);
+}
+
+fn addTcli(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, bug: bool) *std.Build.Step.Compile {
+    const opts = b.addOptions();
+    opts.addOption(bool, "bug", bug);
+    const mod = b.createModule(.{
+        .root_source_file = b.path("tests/fixtures/tcli/zig/tcli.zig"),
+        .target = target,
+        .optimize = optimize,
+        // getpid() comes from libc outside Linux.
+        .link_libc = target.result.os.tag != .linux,
+    });
+    mod.addOptions("tcli_options", opts);
+    return b.addExecutable(.{ .name = if (bug) "tcli-bug" else "tcli", .root_module = mod });
+}

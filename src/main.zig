@@ -1,0 +1,256 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const options = @import("build_options");
+
+const normalize = @import("normalize.zig");
+const record = @import("record.zig");
+const replay = @import("replay.zig");
+const case = @import("case.zig");
+
+pub const version = options.version;
+
+const usage =
+    \\zig-anything — rewrite your app in Zig, and prove it still behaves the same.
+    \\
+    \\Usage:
+    \\  zig-anything app record [options] -- <original command...>
+    \\  zig-anything app replay [options] -- <command to check...>
+    \\  zig-anything help
+    \\  zig-anything --version
+    \\
+    \\app record options:
+    \\  --inputs FILE              inputs, one JSON object per line (default: <out>/inputs.jsonl)
+    \\  --out DIR                  recording folder (default: zig-anything)
+    \\  --traps                    add trap variants of every input (Unicode, numbers, empty, long)
+    \\  --timeout SECS             time limit per run (default: 30)
+    \\  --normalize NAME[=REGEX]   add a normalizer (built-in: timestamp, uuid, epoch, hexaddr)
+    \\  --no-default-normalizers   do not apply timestamp and uuid by default
+    \\  --env KEY[=VALUE]          pass an environment variable to every run
+    \\
+    \\app replay options:
+    \\  --out DIR                  recording folder (default: zig-anything)
+    \\  --case NAME                replay only this case (repeatable)
+    \\  --timeout SECS             override the recorded time limit
+    \\  --report FILE              Markdown report path (default: <out>/replay-report.md)
+    \\  --json                     print the result as JSON on stdout
+    \\
+    \\Exit codes: 0 all match, 1 mismatch, 2 usage error or no recording.
+    \\
+;
+
+pub fn main(init: std.process.Init) !u8 {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(arena);
+
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout_fw: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
+    const out = &stdout_fw.interface;
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_fw: Io.File.Writer = .init(.stderr(), io, &stderr_buf);
+    const err = &stderr_fw.interface;
+    defer out.flush() catch {};
+    defer err.flush() catch {};
+
+    const code = dispatch(arena, io, init.environ_map, args[1..], out, err) catch |e| switch (e) {
+        error.Usage => blk: {
+            try err.writeAll("\n");
+            try err.writeAll(usage);
+            break :blk 2;
+        },
+        error.Reported, error.NoRecording => 2,
+        else => return e,
+    };
+    return code;
+}
+
+fn dispatch(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
+    if (args.len == 0) {
+        try out.writeAll(usage);
+        return 0;
+    }
+    const cmd = args[0];
+    if (eql(cmd, "--version") or eql(cmd, "version")) {
+        try out.print("zig-anything {s}\n", .{version});
+        return 0;
+    }
+    if (eql(cmd, "help") or eql(cmd, "--help") or eql(cmd, "-h")) {
+        try out.writeAll(usage);
+        return 0;
+    }
+    if (eql(cmd, "app")) {
+        if (args.len < 2) {
+            try err.writeAll("error: `app` needs a subcommand: record or replay\n");
+            return error.Usage;
+        }
+        if (eql(args[1], "record")) return appRecord(arena, io, env, args[2..], out, err);
+        if (eql(args[1], "replay")) return appReplay(arena, io, env, args[2..], out, err);
+        try err.print("error: unknown app subcommand: {s}\n", .{args[1]});
+        return error.Usage;
+    }
+    try err.print("error: unknown command: {s}\n", .{cmd});
+    return error.Usage;
+}
+
+fn eql(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+/// Splits `opts... -- command...`.
+fn splitCommand(args: []const [:0]const u8, err: *Io.Writer) !struct { opts: []const [:0]const u8, command: []const []const u8 } {
+    for (args, 0..) |a, i| {
+        if (eql(a, "--")) {
+            if (i + 1 >= args.len) break;
+            const cmd: []const [:0]const u8 = args[i + 1 ..];
+            return .{ .opts = args[0..i], .command = @ptrCast(cmd) };
+        }
+    }
+    try err.writeAll("error: give the command to run after `--`\n");
+    return error.Usage;
+}
+
+fn value(opts: []const [:0]const u8, i: *usize, err: *Io.Writer) ![]const u8 {
+    if (i.* + 1 >= opts.len) {
+        try err.print("error: {s} needs a value\n", .{opts[i.*]});
+        return error.Usage;
+    }
+    i.* += 1;
+    return opts[i.*];
+}
+
+fn seconds(text: []const u8, err: *Io.Writer) !u64 {
+    const s = std.fmt.parseInt(u64, text, 10) catch {
+        try err.print("error: --timeout needs whole seconds, got {s}\n", .{text});
+        return error.Usage;
+    };
+    if (s == 0 or s > 86_400) {
+        try err.writeAll("error: --timeout must be between 1 and 86400\n");
+        return error.Usage;
+    }
+    return s * 1000;
+}
+
+fn appRecord(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
+    const split = try splitCommand(args, err);
+    var o: record.Options = .{ .out_dir = "zig-anything", .inputs_path = "", .normalizers = &.{}, .command = split.command };
+    var inputs: ?[]const u8 = null;
+    var defaults = true;
+    var extra: std.ArrayList(normalize.Spec) = .empty;
+    var env_list: std.ArrayList([]const u8) = .empty;
+
+    var i: usize = 0;
+    while (i < split.opts.len) : (i += 1) {
+        const a = split.opts[i];
+        if (eql(a, "--inputs")) {
+            inputs = try value(split.opts, &i, err);
+        } else if (eql(a, "--out")) {
+            o.out_dir = try value(split.opts, &i, err);
+        } else if (eql(a, "--traps")) {
+            o.traps = true;
+        } else if (eql(a, "--timeout")) {
+            o.timeout_ms = try seconds(try value(split.opts, &i, err), err);
+        } else if (eql(a, "--no-default-normalizers")) {
+            defaults = false;
+        } else if (eql(a, "--normalize")) {
+            const spec_text = try value(split.opts, &i, err);
+            const spec = normalize.parseSpec(spec_text) catch |e| {
+                try err.print("error: bad --normalize {s}: {s} (names use a-z, 0-9, _ and -)\n", .{ spec_text, @errorName(e) });
+                return error.Usage;
+            };
+            var re = @import("regex.zig").Regex.compile(arena, spec.regex) catch {
+                try err.print("error: --normalize {s}: invalid regex\n", .{spec.name});
+                return error.Usage;
+            };
+            re.deinit(arena);
+            try extra.append(arena, spec);
+        } else if (eql(a, "--env")) {
+            const kv = try value(split.opts, &i, err);
+            if (std.mem.indexOfScalar(u8, kv, '=') != null) {
+                try env_list.append(arena, kv);
+            } else if (env.get(kv)) |v| {
+                try env_list.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ kv, v }));
+            }
+        } else {
+            try err.print("error: unknown option for app record: {s}\n", .{a});
+            return error.Usage;
+        }
+    }
+
+    var specs: std.ArrayList(normalize.Spec) = .empty;
+    if (defaults) for (normalize.builtins) |b| if (b.default_on) try specs.append(arena, b.spec);
+    for (extra.items) |s| {
+        var dup = false;
+        for (specs.items) |have| if (eql(have.name, s.name)) {
+            dup = true;
+        };
+        if (!dup) try specs.append(arena, s);
+    }
+    o.normalizers = specs.items;
+    o.env = env_list.items;
+    o.inputs_path = inputs orelse try std.fs.path.join(arena, &.{ o.out_dir, "inputs.jsonl" });
+
+    const s = try record.run(arena, io, env, o, err);
+    try out.print("recorded {d} cases in {s}/{s} ({d} with wildcards, {d} flaky, {d} timeouts)\n", .{
+        s.cases, o.out_dir, case.cases_dir, s.wildcards, s.flaky, s.timeouts,
+    });
+    return 0;
+}
+
+fn appReplay(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
+    const split = try splitCommand(args, err);
+    var o: replay.Options = .{ .out_dir = "zig-anything", .command = split.command };
+    var json = false;
+    var only: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < split.opts.len) : (i += 1) {
+        const a = split.opts[i];
+        if (eql(a, "--out")) {
+            o.out_dir = try value(split.opts, &i, err);
+        } else if (eql(a, "--case")) {
+            try only.append(arena, try value(split.opts, &i, err));
+        } else if (eql(a, "--timeout")) {
+            o.timeout_ms = try seconds(try value(split.opts, &i, err), err);
+        } else if (eql(a, "--report")) {
+            o.report_path = try value(split.opts, &i, err);
+        } else if (eql(a, "--json")) {
+            json = true;
+        } else {
+            try err.print("error: unknown option for app replay: {s}\n", .{a});
+            return error.Usage;
+        }
+    }
+    o.only = only.items;
+
+    const report = try replay.run(arena, io, env, o, err);
+    if (report.total == 0) {
+        try err.writeAll("error: no cases matched\n");
+        return 2;
+    }
+    if (json) {
+        try std.json.Stringify.value(report, .{}, out);
+        try out.writeByte('\n');
+    } else {
+        for (report.cases) |c| {
+            if (c.pass) continue;
+            for (c.diffs) |d| {
+                try out.print("FAIL {s}: {s}", .{ c.name, d.what });
+                if (d.line > 0) try out.print(" line {d}", .{d.line});
+                try out.print("\n  expected: {s}\n  actual:   {s}\n", .{ d.expected, d.actual });
+            }
+        }
+        try out.print("{d}/{d} cases match ({d} failed)\n", .{ report.passed, report.total, report.failed });
+    }
+    return if (report.failed == 0) 0 else 1;
+}
+
+test {
+    _ = @import("regex.zig");
+    _ = @import("normalize.zig");
+    _ = @import("pattern.zig");
+    _ = @import("case.zig");
+    _ = @import("traps.zig");
+    _ = @import("record.zig");
+    _ = @import("replay.zig");
+    _ = @import("runner.zig");
+}
