@@ -44,10 +44,11 @@
 ## Zig 특유
 
 * **Z1. 모든 언어 브리지의 바탕은 C ABI 하나다.** Zig는 `export fn`으로 C ABI를
-  직접 낸다. Python ctypes, Node N-API, Go cgo, Ruby FFI, Java FFM이 모두 이것을 부른다.
+  직접 낸다. Python ctypes, Go cgo, Ruby Fiddle이 이것을 부르고, JS는 같은 함수를 wasm
+  export로, Java는 JNI 심으로 부른다. (Node N-API·Java FFM 부분은 대체됨: L3, L6)
 * **Z2. 포인터 캐스트는 생성된 `bridge.zig`에만.** 사람이나 에이전트가 쓰는
   `port.zig`에는 `@ptrCast`, `@intFromPtr`, `unreachable`, `@panic`을 두지 않는다
-  (`// INFALLIBLE:` 주석으로 예외). gate가 `std.zig.Ast`로 검사한다 (M7).
+  (`// INFALLIBLE:` 주석으로 예외). gate가 검사한다 (M7). (검사 방법은 대체됨: U8)
 * **Z3. 오류는 Zig 오류 집합으로 낸다.** 브리지가 오류 이름을 원본 예외 타입으로
   바꾼다. 이유: 패닉은 호출자 프로세스를 죽인다.
 * **Z4. Zig 버전을 고정한다.** 0.17.1. 표준 라이브러리 API가 버전마다 바뀌기 때문이다.
