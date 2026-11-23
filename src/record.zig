@@ -19,6 +19,8 @@ pub const Options = struct {
     normalizers: []const normalize.Spec,
     env: []const []const u8 = &.{},
     command: []const []const u8,
+    /// HTTP mode: the port the server listens on.
+    http_port: ?u16 = null,
 };
 
 pub const Summary = struct {
@@ -84,7 +86,7 @@ fn sameFileSet(a: []const runner.FileOut, b: []const runner.FileOut) bool {
 }
 
 /// Pattern for one output from two runs. Sets `flaky` when binary outputs differ.
-fn outputPattern(arena: Allocator, set: *const normalize.Set, r1: []const u8, sb1: []const u8, r2: []const u8, sb2: []const u8, flaky: *bool, wildcards: *usize) !Canon {
+pub fn outputPattern(arena: Allocator, set: *const normalize.Set, r1: []const u8, sb1: []const u8, r2: []const u8, sb2: []const u8, flaky: *bool, wildcards: *usize) !Canon {
     const c1 = try canonical(arena, set, r1, sb1);
     const c2 = try canonical(arena, set, r2, sb2);
     if (c1.binary or c2.binary) {
@@ -110,6 +112,7 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
         try log.print("error: {s} has no inputs\n", .{opts.inputs_path});
         return error.Reported;
     }
+    if (opts.http_port) |port| return @import("http.zig").recordHttp(arena, io, parent_env, opts, port, inputs, log);
 
     var set = try normalize.Set.init(arena, opts.normalizers);
     defer set.deinit(arena);

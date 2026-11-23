@@ -83,6 +83,13 @@ pub fn build(b: *std.Build) void {
     e2e_fd.has_side_effects = true;
     e2e_step.dependOn(&e2e_fd.step);
     b.step("e2e-frontdoor", "End-to-end test for app front-door, wire and lift").dependOn(&e2e_fd.step);
+
+    const e2e_http = b.addSystemCommand(&.{ "sh", "tests/e2e_http.sh" });
+    e2e_http.addArtifactArg(exe);
+    e2e_http.setEnvironmentVariable("ZIG", b.graph.zig_exe);
+    e2e_http.has_side_effects = true;
+    e2e_step.dependOn(&e2e_http.step);
+    b.step("e2e-http", "End-to-end test for HTTP mode").dependOn(&e2e_http.step);
 }
 
 fn addTcli(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, bug: bool) *std.Build.Step.Compile {

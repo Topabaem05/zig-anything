@@ -28,6 +28,11 @@ pub const Input = struct {
     env: []const []const u8 = &.{},
     /// Input files: list of `[path, content]` pairs.
     files: []const [2][]const u8 = &.{},
+    /// HTTP mode: request method, path, headers and body.
+    method: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+    headers: []const [2][]const u8 = &.{},
+    body: ?[]const u8 = null,
 };
 
 pub const Fingerprint = struct {
@@ -45,6 +50,8 @@ pub const AppConfig = struct {
     /// Environment given to every run (`KEY=VALUE`), before case env.
     env: []const []const u8 = &.{},
     timeout_ms: u64 = 30_000,
+    /// HTTP mode: the port the server listens on (it gets PORT=<port>).
+    http_port: ?u16 = null,
 };
 
 pub const Case = struct {
@@ -65,6 +72,13 @@ pub const Case = struct {
     files_out: []const []const u8 = &.{},
     /// Paths in `files_out` that are stored and compared as raw bytes.
     files_binary: []const []const u8 = &.{},
+    /// HTTP mode: the request (body in the `stdin` sidecar) and the response
+    /// status and content type (body pattern in the `stdout` sidecar).
+    http_method: ?[]const u8 = null,
+    http_path: ?[]const u8 = null,
+    http_headers: []const [2][]const u8 = &.{},
+    http_status: ?u16 = null,
+    http_content_type: ?[]const u8 = null,
 };
 
 pub fn parseInputs(arena: Allocator, text: []const u8) ![]Input {

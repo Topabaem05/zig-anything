@@ -77,6 +77,7 @@ pub const all = [_]Tool{
         .{ .name = "inputs", .kind = .string, .desc = "inputs.jsonl (default <out>/inputs.jsonl)." },
         .{ .name = "out", .kind = .string, .desc = "Recording folder (default zig-anything)." },
         .{ .name = "traps", .kind = .boolean, .desc = "Add trap variants of every input." },
+        .{ .name = "http", .kind = .integer, .desc = "HTTP mode: the server's port; inputs are requests {method, path, headers, body}." },
         .{ .name = "timeout", .kind = .integer, .desc = "Seconds per run (default 30)." },
         .{ .name = "normalize", .kind = .strings, .desc = "Normalizers: built-in names or name=regex." },
         .{ .name = "env", .kind = .strings, .desc = "Environment for every run: KEY or KEY=VALUE." },

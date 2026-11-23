@@ -58,6 +58,8 @@ const usage =
     \\  --inputs FILE              inputs, one JSON object per line (default: <out>/inputs.jsonl)
     \\  --out DIR                  recording folder (default: zig-anything)
     \\  --traps                    add trap variants of every input (Unicode, numbers, empty, long)
+    \\  --http PORT                HTTP mode: start the server (PORT=<port>) and send each input
+    \\                             {"method","path","headers","body"} as a request
     \\  --timeout SECS             time limit per run (default: 30)
     \\  --normalize NAME[=REGEX]   add a normalizer (built-in: timestamp, uuid, epoch, hexaddr)
     \\  --no-default-normalizers   do not apply timestamp and uuid by default
@@ -218,6 +220,12 @@ fn appRecord(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args
             o.out_dir = try value(split.opts, &i, err);
         } else if (eql(a, "--traps")) {
             o.traps = true;
+        } else if (eql(a, "--http")) {
+            const v = try value(split.opts, &i, err);
+            o.http_port = std.fmt.parseInt(u16, v, 10) catch {
+                try err.print("error: --http needs a port number, got {s}\n", .{v});
+                return error.Usage;
+            };
         } else if (eql(a, "--timeout")) {
             o.timeout_ms = try seconds(try value(split.opts, &i, err), err);
         } else if (eql(a, "--no-default-normalizers")) {
@@ -337,4 +345,5 @@ test {
     _ = @import("mcp.zig");
     _ = @import("agent.zig");
     _ = @import("frontdoor.zig");
+    _ = @import("http.zig");
 }

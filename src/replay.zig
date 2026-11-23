@@ -53,7 +53,7 @@ fn statusText(arena: Allocator, exit: ?u8, signal: ?[]const u8, timeout: bool) !
     return "unknown";
 }
 
-fn compareOutput(arena: Allocator, set: *const normalize.Set, what: []const u8, binary: bool, expected: []const u8, actual: []const u8, sandbox: []const u8, diffs: *std.ArrayList(Diff)) !void {
+pub fn compareOutput(arena: Allocator, set: *const normalize.Set, what: []const u8, binary: bool, expected: []const u8, actual: []const u8, sandbox: []const u8, diffs: *std.ArrayList(Diff)) !void {
     if (binary) {
         if (!std.mem.eql(u8, expected, actual)) try diffs.append(arena, .{
             .what = what,
@@ -113,7 +113,24 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
 
     var results: std.ArrayList(CaseResult) = .empty;
     var passed: usize = 0;
-    for (names.items) |name| {
+    if (config.http_port != null) {
+        var cs: std.ArrayList(case.Case) = .empty;
+        var bodies: std.ArrayList([]const u8) = .empty;
+        var reqs: std.ArrayList(?[]const u8) = .empty;
+        for (names.items) |name| {
+            var dir = try cases_dir.openDir(io, name, .{});
+            defer dir.close(io);
+            const c = try std.json.parseFromSliceLeaky(case.Case, arena, try dir.readFileAlloc(io, "case.json", arena, .limited(16 << 20)), .{ .ignore_unknown_fields = true });
+            try cs.append(arena, c);
+            try bodies.append(arena, try dir.readFileAlloc(io, "stdout", arena, .limited(256 << 20)));
+            try reqs.append(arena, if (c.stdin) try dir.readFileAlloc(io, "stdin", arena, .limited(256 << 20)) else null);
+        }
+        const rs = try @import("http.zig").replayHttp(arena, io, parent_env, opts, config, &set, cs.items, bodies.items, reqs.items, log);
+        for (rs) |r| {
+            if (r.pass) passed += 1;
+            try results.append(arena, r);
+        }
+    } else for (names.items) |name| {
         var dir = try cases_dir.openDir(io, name, .{});
         defer dir.close(io);
         const meta_text = try dir.readFileAlloc(io, "case.json", arena, .limited(16 << 20));

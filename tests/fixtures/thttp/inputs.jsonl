@@ -1,0 +1,11 @@
+{"name":"hello","path":"/hello"}
+{"name":"upper","path":"/upper?s=MiXed-123"}
+{"name":"upper-empty","path":"/upper"}
+{"name":"div","path":"/div/7/2"}
+{"name":"div-neg","path":"/div/-7/2"}
+{"name":"div-zero","path":"/div/1/0"}
+{"name":"div-bad","path":"/div/x/2"}
+{"name":"echo","method":"POST","path":"/echo","body":"hi there","headers":[["Content-Type","text/plain"]]}
+{"name":"echo-empty","method":"POST","path":"/echo"}
+{"name":"now","path":"/now"}
+{"name":"missing","path":"/nope"}
