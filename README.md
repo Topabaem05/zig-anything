@@ -51,6 +51,16 @@ zig-anything doctor
 
 ## 빠른 시작: 함수 단위 (unit 모드)
 
+무엇을 옮길지 모르면 먼저 실제 작업을 프로파일한다(Python, Node, Ruby).
+
+```bash
+zig-anything profile -- python3 bench.py
+```
+
+포함 시간 순으로 이 폴더의 함수와 호출자를 보여 주고, 옮길 수 있는 함수 중 먼저 옮길 것을
+고른다. 짧은 호출이 아주 많으면 `--batch`로 반복문째 옮기라고 알려 준다. 이미 컴파일된 코드나
+기다리는 시간(sleep, I/O, 자식 프로세스)이 크면 포트로 줄지 않는다고 알려 준다.
+
 1. 유닛을 만든다. 함수, 매개변수 타입, 위험 요소(I/O, 전역 상태, 비결정성)를 보여 준다.
 
    ```bash
@@ -112,6 +122,20 @@ zig-anything doctor
    `ZIG_ANYTHING_UNIT_COLORSYS=original`. 이 값들은 래퍼를 불러올 때 읽는다(실행 중에
    바꿨다면 래퍼의 `refresh_config()`를 부른다). 라이브러리를 못 실으면 원본으로 돌아가고
    `ZIG_ANYTHING_FALLBACK_LOG`에 남긴다.
+
+   작은 함수를 하나씩 부르면 브리지 비용이 일보다 크다. 그럴 때는 반복문째 옮긴다.
+   `--batch 함수:매개변수`는 배치 클래스를 만든다. 항목은 한 번만 Zig로 건너가고, `run`을
+   부를 때마다 모든 항목에 대해 함수를 모든 코어에서 돌린다(Python, Ruby; JS는 wasm이라 한
+   스레드). 결과와 첫 번째 오류는 원래 반복문과 같다.
+
+   ```bash
+   zig-anything refresh textkit --batch slug:s
+   ```
+
+   ```python
+   from textkit_zig import SlugBatch
+   slugs = SlugBatch(titles).run()      # [slug(t) for t in titles]와 같다
+   ```
 
    포트 전체를 한눈에 보려면 `zig-anything map`을 쓴다. 유닛마다 소스, 케이스, 마지막 diff,
    gate, enable 상태를 보여 주고, 아직 옮기지 않은 소스 파일과 기록 뒤에 바뀐 원본을 알려 준다.

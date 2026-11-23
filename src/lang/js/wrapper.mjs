@@ -127,10 +127,8 @@ function fastState(x) {
   return fast;
 }
 
-export function __zaCallPort(name, args) {
-  const x = load();
-  const f = fastState(x);
-  if (!f.ok) return callByName(x, name, args);
+/** Writes the JSON array of `args` into the reused input buffer; returns its length. */
+function putArgs(x, f, args) {
   let json = "[";
   for (let i = 0; i < args.length; i++) json += (i ? "," : "") + __zaDumps(args[i]);
   json += "]";
@@ -141,7 +139,15 @@ export function __zaCallPort(name, args) {
     f.inPtr = x.za_alloc(f.inCap);
     w = enc.encodeInto(json, new Uint8Array(x.memory.buffer, f.inPtr, f.inCap));
   }
-  let n = x.za_call_id(FIDS.get(name), f.inPtr, w.written, f.outPtr, f.outCap);
+  return w.written;
+}
+
+export function __zaCallPort(name, args) {
+  const x = load();
+  const f = fastState(x);
+  if (!f.ok) return callByName(x, name, args);
+  const len = putArgs(x, f, args);
+  let n = x.za_call_id(FIDS.get(name), f.inPtr, len, f.outPtr, f.outCap);
   if (n < 0) {
     if (n === -2147483648) throw new RangeError("zig-anything: za_call_id ran out of memory");
     x.za_free(f.outPtr, f.outCap);
@@ -183,10 +189,92 @@ function wrap(name, original) {
   };
 }
 
-/** Returns {name: wrappedFunction} for the given originals. */
+// Batch classes: [class name, function, position of the batched parameter].
+const BATCHES = __BATCHES__;
+const batchRegistry = typeof FinalizationRegistry === "function" ? new FinalizationRegistry(([x, h]) => x.za_batch_free(h)) : null;
+
+/** Keeps `items` in the Zig port. `run(...args)` calls the function over
+ *  every item, with the item at the batched position and `args` around it,
+ *  and returns the array of results; the first failing item throws its
+ *  error, as a loop would. Without the port (mode old, kill switch, no
+ *  module) it loops over the original when one was given. wasm runs on one
+ *  thread; the win is crossing the bridge once per run instead of per item. */
+class ZaBatch {
+  constructor(fn, param, items, original) {
+    this.fn = fn;
+    this.param = param;
+    this.items = Array.from(items);
+    this.original = original;
+    this.h = 0;
+    if (original && (cfg.mode === "old" || cfg.off)) return;
+    let x;
+    try {
+      x = load();
+      if (typeof x.za_batch_new !== "function" || !fastState(x).ok) throw new Error("zig-anything: the module has no batch entry points (rebuild it)");
+    } catch (e) {
+      if (!original || cfg.strict) throw e;
+      log(cfg.fallbackLog, UNIT + "." + fn + " batch load: " + e.message);
+      return;
+    }
+    const bytes = enc.encode("[" + this.items.map(__zaDumps).join(",") + "]");
+    const p = put(x, bytes);
+    this.h = x.za_batch_new(FIDS.get(fn), param, p, bytes.length);
+    x.za_free(p, Math.max(1, bytes.length));
+    if (!this.h) throw new RangeError("zig-anything: za_batch_new failed");
+    this.x = x;
+    if (batchRegistry) batchRegistry.register(this, [x, this.h], this);
+  }
+
+  get length() {
+    return this.items.length;
+  }
+
+  run(...args) {
+    if (!this.h) {
+      const p = this.param, before = args.slice(0, p), after = args.slice(p);
+      return this.items.map((it) => this.original(...before, it, ...after));
+    }
+    const x = this.x, f = fastState(x);
+    const len = putArgs(x, f, args);
+    let n = x.za_batch_run(this.h, f.inPtr, len, 1, f.outPtr, f.outCap);
+    if (n < 0) {
+      if (n === -2147483648) throw new RangeError("zig-anything: za_batch_run ran out of memory");
+      x.za_free(f.outPtr, f.outCap);
+      f.outCap = Math.max(f.outCap * 2, -n);
+      f.outPtr = x.za_alloc(f.outCap);
+      n = x.za_batch_fetch(this.h, f.outPtr, f.outCap);
+    }
+    const out = new Uint8Array(x.memory.buffer, f.outPtr, n);
+    const v = JSON.parse(dec.decode(out.subarray(1)));
+    if (out[0] === 111) return __zaDec(v);
+    throw makeError(v.type, v.message);
+  }
+
+  close() {
+    if (this.h) {
+      if (batchRegistry) batchRegistry.unregister(this);
+      this.x.za_batch_free(this.h);
+      this.h = 0;
+    }
+  }
+}
+
+function batchClass(clsName, fn, param, original) {
+  const C = class extends ZaBatch {
+    constructor(items) {
+      super(fn, param, items, original);
+    }
+  };
+  Object.defineProperty(C, "name", { value: clsName });
+  return C;
+}
+
+/** Returns {name: wrappedFunction} for the given originals, plus the batch
+ *  classes (falling back to the originals when the port cannot load). */
 export function install(originals) {
   const out = {};
   for (const name of FUNCTIONS) if (typeof originals[name] === "function") out[name] = wrap(name, originals[name]);
+  for (const [cls, fn, p] of BATCHES) if (typeof originals[fn] === "function") out[cls] = batchClass(cls, fn, p, originals[fn]);
   return out;
 }
 

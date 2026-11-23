@@ -27,6 +27,7 @@ pub const Tool = struct {
 };
 
 const unit_p: Param = .{ .name = "unit", .kind = .string, .required = true, .positional = true, .desc = "Unit name (or path to its unit.json)." };
+const batch_p: Param = .{ .name = "batch", .kind = .string, .desc = "FUNCTION:PARAMETER (Python, JS, Ruby): add a batch class, e.g. SlugBatch(items).run(...), that keeps the items in Zig and runs the function over all of them per call, on all cores (JS: one thread). Replaces the unit's batches." };
 const source_p: Param = .{ .name = "source", .kind = .string, .required = true, .positional = true, .desc = "Source file of the original (.py, .c, .js/.ts, .go, .rb, .java)." };
 const lang_p: Param = .{ .name = "lang", .kind = .string, .desc = "Language when the extension does not tell: python, c, js, go, ruby, java." };
 const fn_p: Param = .{ .name = "fn", .kind = .strings, .desc = "Only these functions (default: every portable one)." };
@@ -35,9 +36,9 @@ pub const all = [_]Tool{
     .{ .name = "analyze", .cli = &.{"analyze"}, .desc = "List the portable functions of a source file with parameter types, and risks (I/O, global state, nondeterminism) with file:line.", .params = &.{ source_p, lang_p } },
     .{ .name = "bridge", .cli = &.{"bridge"}, .desc = "Create a unit: zig-anything/units/<unit>/unit.json, the Zig port project zig/<unit>/ (port.zig stubs, generated bridge) and the caller-facing wrapper. Refuses a non-empty port folder unless force.", .params = &.{
         source_p,                                                                        fn_p,                                                                                                lang_p,
-        .{ .name = "name", .kind = .string, .desc = "Unit name (default: file stem)." }, .{ .name = "force", .kind = .boolean, .desc = "Regenerate the generated files; port.zig is kept." },
+        .{ .name = "name", .kind = .string, .desc = "Unit name (default: file stem)." }, .{ .name = "force", .kind = .boolean, .desc = "Regenerate the generated files; port.zig is kept." }, batch_p,
     } },
-    .{ .name = "refresh", .cli = &.{"refresh"}, .desc = "Regenerate bridge.zig, zart.zig and the wrapper from unit.json (port.zig untouched).", .params = &.{unit_p} },
+    .{ .name = "refresh", .cli = &.{"refresh"}, .desc = "Regenerate bridge.zig, zart.zig and the wrapper from unit.json (port.zig untouched).", .params = &.{ unit_p, batch_p } },
     .{ .name = "record", .cli = &.{"record"}, .desc = "Run the original on generated edge cases (and optional inputs) twice and save the outcomes to cases.jsonl. Cases that differ between the runs are marked flaky.", .params = &.{
         unit_p,
         .{ .name = "count", .kind = .integer, .desc = "Generated cases per function (default 200)." },
@@ -76,6 +77,10 @@ pub const all = [_]Tool{
         .{ .name = "noise", .kind = .integer, .desc = "Percent treated as a tie (default 5)." },
         .{ .name = "min_ms", .kind = .integer, .desc = "Minimum time per function and side (default 100)." },
         .{ .name = "apply", .kind = .boolean, .desc = "Save the pick to unit.json and leave the port built with it." },
+    } },
+    .{ .name = "profile", .cli = &.{"profile"}, .desc = "Run a real workload under the language's profiler (Python cProfile, Node --cpu-prof, a Ruby tracer). Lists the functions of this folder by inclusive time with their callers, marks the portable ones, picks the one to port first, says when to batch it, and flags time in compiled code or spent waiting, which a port does not shorten.", .params = &.{
+        .{ .name = "command", .kind = .strings, .required = true, .command = true, .desc = "The workload, e.g. [\"python3\", \"bench.py\"]." },
+        .{ .name = "top", .kind = .integer, .desc = "Functions to list (default 10)." },
     } },
     .{ .name = "map", .cli = &.{"map"}, .desc = "Show the whole port: every unit with its source, port, cases, last diff, gate and enable state; the app front door; source files not ported yet; units whose original changed since record.", .params = &.{
         .{ .name = "write", .kind = .boolean, .desc = "Also save zig/PORT_MAP.md." },

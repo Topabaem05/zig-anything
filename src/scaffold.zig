@@ -100,8 +100,11 @@ pub fn buildZig(arena: Allocator, u: unit_mod.Unit, target: Target) ![]u8 {
     s = try std.mem.replaceOwned(u8, arena, s, "__TARGET__", default_target);
     s = try std.mem.replaceOwned(u8, arena, s, "__LIB__", u.lib_base);
     s = try std.mem.replaceOwned(u8, arena, s, "__ROOT__", root);
-    // allocator "c" (libc malloc) needs libc; wasm has none.
-    const libc = target == .native and std.mem.eql(u8, u.allocator, "c");
+    // Native ports always link libc: they are loaded into libc processes
+    // (Python, Ruby, the JVM, cgo), and batch threads must be pthreads for
+    // thread-local variables in a shared library to work. Allocator "c"
+    // needs it too. wasm has none.
+    const libc = target == .native;
     s = try std.mem.replaceOwned(u8, arena, s, "__LIBC__", if (libc) "        .link_libc = true,\n" else "");
     return std.mem.replaceOwned(u8, arena, s, "__UNIT__", u.name);
 }

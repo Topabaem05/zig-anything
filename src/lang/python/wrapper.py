@@ -19,6 +19,8 @@ import threading as _za_threading
 
 UNIT = "__UNIT__"
 FUNCTIONS = __FUNCTIONS__
+# Batch classes: [class name, function, position of the batched parameter].
+BATCHES = __BATCHES__
 _HERE = _za_os.path.dirname(_za_os.path.abspath(__file__))
 _SOURCE = _za_os.path.normpath(_za_os.path.join(_HERE, __SOURCE_REL__))
 _LIB_DIR = _za_os.path.normpath(_za_os.path.join(_HERE, __LIB_DIR_REL__))
@@ -78,6 +80,15 @@ def _load():
             lib.za_fetch.argtypes = [c.c_char_p, c.c_size_t]
             lib.za_fetch.restype = c.c_size_t
             _call_into = lib.za_call_into
+        if hasattr(lib, "za_batch_new"):
+            lib.za_batch_new.argtypes = [c.c_uint32, c.c_uint32, c.c_char_p, c.c_uint32]
+            lib.za_batch_new.restype = c.c_void_p
+            lib.za_batch_run.argtypes = [c.c_void_p, c.c_char_p, c.c_uint32, c.c_uint32, c.c_void_p, c.c_uint32]
+            lib.za_batch_run.restype = c.c_int32
+            lib.za_batch_fetch.argtypes = [c.c_void_p, c.c_void_p, c.c_uint32]
+            lib.za_batch_fetch.restype = c.c_uint32
+            lib.za_batch_free.argtypes = [c.c_void_p]
+            lib.za_batch_free.restype = None
         if hasattr(lib, "za_call_id") and _same_order(lib):
             # No argtypes: every argument is a 32-bit int, bytes or a pointer
             # object, which ctypes passes without converter calls.
@@ -290,12 +301,121 @@ def _make(name, original):
     return f
 
 
+class _ZaBatch:
+    """Keeps `items` in the Zig port. `run(*args)` calls the function over
+    every item, with the item in the batched position and `args` around it,
+    on up to `threads` threads (0: one per CPU), and returns the list of
+    results. The first failing item raises its error, as a loop would.
+    Without the port (mode old, kill switch, no library) it runs the
+    original in a loop."""
+
+    _fn = None
+    _param = 0
+
+    def __init__(self, items, threads=0):
+        self.items = list(items)
+        self.threads = threads
+        self._h = None
+        self._lib = None
+        if _cfg["mode"] == "old" or _cfg["off"]:
+            return
+        try:
+            lib = _lib or _load()
+            if _call_id is None or not hasattr(lib, "za_batch_new"):
+                raise ImportError("zig-anything: the library has no batch entry points (rebuild it)")
+        except Exception as e:  # noqa: BLE001
+            if _cfg["strict"]:
+                raise
+            _log(_cfg["fallback_log"], "%s.%s batch load: %s" % (UNIT, self._fn, e))
+            return
+        payload = _za_dumps([_za_enc(x) for x in self.items]).encode()
+        h = lib.za_batch_new(FUNCTIONS.index(self._fn), self._param, payload, len(payload))
+        if not h:
+            raise MemoryError("zig-anything: za_batch_new failed")
+        self._h, self._lib = h, lib
+
+    def __len__(self):
+        return len(self.items)
+
+    def _loop(self, args):
+        f = _original(self._fn)
+        p = self._param
+        before, after = args[:p], args[p:]
+        return [f(*before, x, *after) for x in self.items]
+
+    def _port(self, args):
+        lib = self._lib
+        payload = _encode_args(args)
+        b = getattr(_tls, "f", None)
+        if b is None:
+            b = _tls.f = _new_buffer(1 << 16)
+        r = lib.za_batch_run(self._h, payload, len(payload), self.threads, b[2], b[1])
+        if r < 0:
+            if r == _MIN_I32:
+                raise MemoryError("zig-anything: za_batch_run ran out of memory")
+            cap = -r
+            b = _new_buffer(cap)
+            r = lib.za_batch_fetch(self._h, b[2], cap)
+        ba = b[0]
+        v = _za_json.loads(ba[1:r])
+        if ba[0] == 111:  # 'o'
+            return _za_dec(v)
+        raise _exc_type(v["type"])(v["message"])
+
+    def run(self, *args):
+        if self._h is None:
+            return self._loop(args)
+        if _cfg["mode"] == "shadow":
+            try:
+                want = ("ok", _za_enc(self._loop(args)))
+            except Exception as e:  # noqa: BLE001
+                want = ("err", type(e).__name__, e)
+            try:
+                got = ("ok", _za_enc(self._port(args)))
+            except Exception as e:  # noqa: BLE001
+                got = ("err", type(e).__name__, None)
+            if want[:2] != got[:2]:
+                _log(_cfg["shadow_log"], _za_dumps({"unit": UNIT, "batch": self._fn, "args": _za_enc(list(args)),
+                                                     "original": list(want[:2]), "port": list(got[:2])}))
+            if want[0] == "err":
+                raise want[2]
+            return _za_dec(want[1])
+        return self._port(args)
+
+    def close(self):
+        if self._h is not None:
+            self._lib.za_batch_free(self._h)
+            self._h = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def _batch_class(cls_name, fn, param):
+    return type(cls_name, (_ZaBatch,), {"_fn": fn, "_param": param, "__module__": __name__,
+                                        "__doc__": "Batch of %s over its parameter %d." % (fn, param)})
+
+
 def install(namespace):
-    """Rebinds the ported functions in `namespace` (an original module's globals)."""
+    """Rebinds the ported functions in `namespace` (an original module's
+    globals) and adds the batch classes."""
     for name in FUNCTIONS:
         if name in namespace:
             namespace[name] = _make(name, namespace[name])
+    for cls_name, _fn, _p in BATCHES:
+        namespace[cls_name] = globals()[cls_name]
 
 
 for _za_name in FUNCTIONS:
     globals()[_za_name] = _make(_za_name, None)
+for _za_b in BATCHES:
+    globals()[_za_b[0]] = _batch_class(*_za_b)

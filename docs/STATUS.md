@@ -17,6 +17,8 @@
 | Java unit | `TextOps.java` (JNI) | 842/842, Java 호출자가 생성 래퍼 사용 |
 | gate / fuzz / bench / report | colorsys, shellwords, gokit, textops | gate 통과, stub·미기록 오류 경로에서 실패 확인 |
 | bench 메모리 / tune | colorsys, gokit, textops | 7개 언어 모두 bench가 시간과 메모리를 잼, `tune --apply`가 고른 설정을 저장, 틀린 포트는 어떤 빌드도 고르지 않음 |
+| profile | textkit(Python cProfile), jskit(Node --cpu-prof), shellwords(Ruby 추적기) | 반복문 안의 함수를 먼저 옮길 것으로 고르고 `--batch`를 제안, 진입 스크립트의 함수와 인자 없는 함수는 고르지 않음 |
+| batch | textkit(Python), jskit(JS), shellwords(Ruby) | 1·N 스레드 모두 원본 반복문과 결과·첫 오류가 같음, old 모드는 원본 반복문 |
 | map / clean | colorsys | 원본을 바꾸면 `map --check`가 실패하고 "changed"로 표시, `clean` 뒤 `build`로 복구 |
 | go / mcp / setup | textkit, 임시 HOME | 0/890 → 890/890 → enable, MCP 19개 이상 도구, setup 되돌림 |
 

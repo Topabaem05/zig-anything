@@ -16,6 +16,7 @@ const frontdoor = @import("frontdoor.zig");
 const package = @import("package.zig");
 const tune = @import("tune.zig");
 const portmap = @import("map.zig");
+const profile = @import("profile.zig");
 
 pub const version = options.version;
 
@@ -31,10 +32,12 @@ const usage =
     \\  zig-anything app lift                           standalone Zig program, once replay passes with 0% fallback
     \\
     \\Usage (one unit = functions of one source file):
+    \\  zig-anything profile [--top N] -- <command...>  where the time goes (Python, Node, Ruby) and what to port first
     \\  zig-anything analyze <file> [--lang L]          list portable functions and risks
-    \\  zig-anything bridge <file> [--fn F]... [--name N] [--force]
+    \\  zig-anything bridge <file> [--fn F]... [--name N] [--batch FN:PARAM]... [--force]
     \\                                                  create unit.json, zig/<unit>/ and the wrapper
-    \\  zig-anything refresh <unit>                     regenerate bridge, runtime and wrapper
+    \\  zig-anything refresh <unit> [--batch FN:PARAM]...
+    \\                                                  regenerate bridge, runtime and wrapper; --batch adds batch classes
     \\  zig-anything record <unit> [--count N] [--seed S] [--inputs FILE]
     \\  zig-anything build <unit> [--optimize MODE] [--cpu C]
     \\  zig-anything diff <unit> [--float-tolerance X] [--ignore-key-order] [--messages] [--json]
@@ -142,6 +145,7 @@ pub fn dispatch(arena: Allocator, io: Io, env: *const std.process.Environ.Map, a
         .{ "bench", quality.cmdBench },
         .{ "tune", tune.cmdTune },
         .{ "map", portmap.cmdMap },
+        .{ "profile", profile.cmdProfile },
         .{ "clean", portmap.cmdClean },
         .{ "report", quality.cmdReport },
         .{ "go", agent.cmdGo },
@@ -357,6 +361,7 @@ test {
     _ = @import("quality.zig");
     _ = @import("tune.zig");
     _ = @import("map.zig");
+    _ = @import("profile.zig");
     _ = @import("tools.zig");
     _ = @import("mcp.zig");
     _ = @import("agent.zig");

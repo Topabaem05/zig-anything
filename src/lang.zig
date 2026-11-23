@@ -140,6 +140,26 @@ fn functionList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
     return aw.toOwnedSlice();
 }
 
+/// [["RgbToHsvBatch", "rgb_to_hsv", 0], ...]: class, function, position.
+fn batchList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
+    var aw: Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    try w.writeByte('[');
+    var n: usize = 0;
+    for (u.batches) |b| {
+        const ix = unit_mod.batchParam(u, b) orelse continue;
+        if (n > 0) try w.writeAll(", ");
+        n += 1;
+        try w.writeByte('[');
+        try std.json.Stringify.encodeJsonString(try unit_mod.batchClassName(arena, b.@"fn"), .{}, w);
+        try w.writeAll(", ");
+        try std.json.Stringify.encodeJsonString(b.@"fn", .{}, w);
+        try w.print(", {d}]", .{ix.param_index});
+    }
+    try w.writeByte(']');
+    return aw.toOwnedSlice();
+}
+
 fn replaceAll(arena: Allocator, text: []const u8, pairs: []const [2][]const u8) ![]u8 {
     var s: []u8 = try arena.dupe(u8, text);
     for (pairs) |p| s = try std.mem.replaceOwned(u8, arena, s, p[0], p[1]);
@@ -160,6 +180,7 @@ pub fn writeWrapperWith(arena: Allocator, io: Io, env: *const std.process.Enviro
         .{ "__UNITENV__", try upperName(arena, u.name) },
         .{ "__UNIT__", u.name },
         .{ "__FUNCTIONS__", try functionList(arena, u) },
+        .{ "__BATCHES__", try batchList(arena, u) },
         .{ "__SOURCE_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, u.source)) },
         .{ "__LIB_DIR_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, lib_dir)) },
         .{ "__LIB_BASE__", u.lib_base },
@@ -182,6 +203,13 @@ fn jsExports(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
         try aw.writer.print("export function {s}(...args) {{ return __zaCallPort(", .{f.name});
         try std.json.Stringify.encodeJsonString(f.name, .{}, &aw.writer);
         try aw.writer.writeAll(", args); }\n");
+    }
+    for (u.batches) |b| {
+        const ix = unit_mod.batchParam(u, b) orelse continue;
+        const cls = try unit_mod.batchClassName(arena, b.@"fn");
+        try aw.writer.print("export const {s} = batchClass(\"{s}\", ", .{ cls, cls });
+        try std.json.Stringify.encodeJsonString(b.@"fn", .{}, &aw.writer);
+        try aw.writer.print(", {d}, null);\n", .{ix.param_index});
     }
     return aw.toOwnedSlice();
 }

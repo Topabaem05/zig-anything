@@ -13,6 +13,8 @@ require "fiddle"
 module ZigAnything___UNIT__
   UNIT = "__UNIT__"
   FUNCTIONS = __FUNCTIONS__
+  # Batch classes: [class name, function, position of the batched parameter].
+  BATCHES = __BATCHES__
   TARGET = "__MODULE__"
   LIB_DIR = File.expand_path(__LIB_DIR_REL__, __dir__)
 
@@ -53,6 +55,13 @@ module ZigAnything___UNIT__
         u32 = Fiddle::TYPE_UINT32_T
         fns[:id] = Fiddle::Function.new(id, [u32, Fiddle::TYPE_VOIDP, u32, Fiddle::TYPE_VOIDP, u32], Fiddle::TYPE_INT32_T)
         fns[:fetch] = Fiddle::Function.new(lib["za_fetch_tagged"], [Fiddle::TYPE_VOIDP, u32], u32)
+        if (bn = (lib["za_batch_new"] rescue nil))
+          up = Fiddle::TYPE_UINTPTR_T
+          fns[:batch_new] = Fiddle::Function.new(bn, [u32, u32, Fiddle::TYPE_VOIDP, u32], up)
+          fns[:batch_run] = Fiddle::Function.new(lib["za_batch_run"], [up, Fiddle::TYPE_VOIDP, u32, u32, Fiddle::TYPE_VOIDP, u32], Fiddle::TYPE_INT32_T)
+          fns[:batch_fetch] = Fiddle::Function.new(lib["za_batch_fetch"], [up, Fiddle::TYPE_VOIDP, u32], u32)
+          fns[:batch_free] = Fiddle::Function.new(lib["za_batch_free"], [up], Fiddle::TYPE_VOID)
+        end
       end
       fns
     end
@@ -139,11 +148,100 @@ module ZigAnything___UNIT__
     define_singleton_method(n) { |*args| call_port(n, args) }
   end
 
+  # The original methods, saved by install (batches loop over them when the
+  # port is off).
+  ORIGINALS = {}
+
+  # Keeps `items` in the Zig port. `run(*args)` calls the function over every
+  # item, with the item at the batched position and `args` around it, on up
+  # to `threads` threads (0: one per CPU), and returns the array of results;
+  # the first failing item raises its error, as a loop would. Without the
+  # port (mode old, kill switch, no library) it loops over the original.
+  class Batch
+    attr_reader :items
+
+    def self.finalizer(free, h)
+      proc { free.call(h) }
+    end
+
+    def initialize(items, threads: 0)
+      @items = items.to_a
+      @threads = threads
+      @h = nil
+      w = ZigAnything___UNIT__
+      c = w.cfg
+      return if c[:mode] == "old" || c[:off]
+      begin
+        f = w.load!
+        raise LoadError, "zig-anything: the library has no batch entry points (rebuild it)" unless f[:id] && f[:batch_new]
+      rescue LoadError, StandardError, Fiddle::DLError => e
+        raise if c[:strict]
+        w.log(:fallback_log, "#{UNIT}.#{self.class.fn} batch load: #{e.message}")
+        return
+      end
+      payload = "[" + @items.map { |x| ZaCodec.dumps(x) }.join(",") + "]"
+      h = f[:batch_new].call(w::FIDS[self.class.fn], self.class.param, payload, payload.bytesize).to_i
+      raise NoMemoryError, "zig-anything: za_batch_new failed" if h.zero?
+      @h = h
+      @f = f
+      ObjectSpace.define_finalizer(self, self.class.finalizer(f[:batch_free], h))
+    end
+
+    def size
+      @items.size
+    end
+    alias length size
+
+    def run(*args)
+      return loop_over(args) if @h.nil?
+      payload = ZigAnything___UNIT__.payload(args)
+      buf = (Thread.current[BUF_KEY] ||= [Fiddle::Pointer.malloc(1 << 16, Fiddle::RUBY_FREE), 1 << 16])
+      n = @f[:batch_run].call(@h, payload, payload.bytesize, @threads, buf[0], buf[1])
+      if n < 0
+        raise NoMemoryError, "zig-anything: za_batch_run ran out of memory" if n == -(1 << 31)
+        cap = -n
+        buf = [Fiddle::Pointer.malloc(cap, Fiddle::RUBY_FREE), cap]
+        n = @f[:batch_fetch].call(@h, buf[0], cap)
+      end
+      data = buf[0][0, n].force_encoding("UTF-8")
+      v = JSON.parse(data.byteslice(1, n - 1))
+      return ZaCodec.dec(v) if data.getbyte(0) == 111
+      raise ZigAnything___UNIT__.exc_class(v["type"]), v["message"]
+    end
+
+    def close
+      return if @h.nil?
+      ObjectSpace.undefine_finalizer(self)
+      @f[:batch_free].call(@h)
+      @h = nil
+    end
+
+    private
+
+    def loop_over(args)
+      fn = self.class.fn
+      orig = ORIGINALS[fn] || ->(*a) { ZigAnything___UNIT__.call_port(fn, a) }
+      p = self.class.param
+      before = args[0, p]
+      after = args[p..] || []
+      @items.map { |x| orig.call(*before, x, *after) }
+    end
+  end
+
+  BATCHES.each do |cls, fn, param|
+    k = Class.new(Batch)
+    k.define_singleton_method(:fn) { fn }
+    k.define_singleton_method(:param) { param }
+    const_set(cls, k)
+  end
+
   # Routes calls of TARGET.<fn> to the port; the original stays reachable
   # through `super` for old/shadow modes and fallback.
   def self.install
     target = Object.const_get(TARGET)
     wrapper = self
+    FUNCTIONS.each { |f| ORIGINALS[f] ||= target.method(f) if target.respond_to?(f) }
+    BATCHES.each { |cls, _, _| target.const_set(cls, const_get(cls)) unless target.const_defined?(cls, false) }
     # Aliases (`alias split shellsplit`) are bound to the original body, so
     # they need their own wrapper: method name -> ported function.
     names = FUNCTIONS.to_h { |f| [f, f] }

@@ -409,7 +409,7 @@ pub fn cmdLift(ctx: Ctx, args: []const []const u8) !u8 {
     return 0;
 }
 
-fn splitCommand(args: []const []const u8) ?struct { opts: []const []const u8, command: []const []const u8 } {
+pub fn splitCommand(args: []const []const u8) ?struct { opts: []const []const u8, command: []const []const u8 } {
     for (args, 0..) |a, i| {
         if (std.mem.eql(u8, a, "--")) {
             if (i + 1 >= args.len) return null;

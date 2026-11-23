@@ -102,6 +102,48 @@ cp "$ROOT/tests/fixtures/textkit/textkit.py" .
 "$ZA" record textkit
 cp "$ROOT/tests/fixtures/textkit/port.zig" zig/textkit/src/port.zig
 "$ZA" diff textkit
+echo "-- profile: finds slug in the hot loop and says to batch it"
+cat > app.py <<'PYEOF'
+from textkit import slug, vowels
+
+def build(ts):
+    return {slug(t): vowels(t) for t in ts}
+
+print(len(build(["Héllo Wörld %d again and again" % i for i in range(20000)])))
+PYEOF
+"$ZA" profile -- $PY app.py > prof.txt
+cat prof.txt
+grep -q "port first: slug (textkit.py:" prof.txt
+grep -q "zig-anything bridge textkit.py --fn slug --batch slug:s" prof.txt
+grep -q '"schema": "zig-anything/profile@1"' zig-anything/profile.json
+echo "-- batch: SlugBatch and SplitWordsBatch match the original loop, errors included"
+expect_fail "$ZA" refresh textkit --batch slug:nope
+"$ZA" refresh textkit --batch slug:s --batch split_words:s >/dev/null
+"$ZA" build textkit >/dev/null
+$PY - <<'PYEOF'
+import importlib.util, sys
+sys.path.insert(0, "zig/textkit/python")
+import textkit_zig as w
+spec = importlib.util.spec_from_file_location("orig_textkit", "textkit.py")
+o = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(o)
+items = [["Héllo Wörld", "  a--b ", "日本 語", "", "x y z"][i % 5] + str(i) for i in range(3000)]
+for threads in (1, 0):
+    assert w.SlugBatch(items, threads=threads).run() == [o.slug(s) for s in items]
+    assert w.SplitWordsBatch(items, threads=threads).run(2) == [o.split_words(s, 2) for s in items]
+try:
+    w.SplitWordsBatch(items).run(-1)
+    raise SystemExit("expected ValueError")
+except ValueError as e:
+    assert str(e) == "negative limit", e
+with w.SlugBatch([]) as b:
+    assert b.run() == [] and len(b) == 0
+import os
+os.environ["ZIG_ANYTHING_MODE"] = "old"
+w.refresh_config()
+assert w.SlugBatch(items[:5]).run() == [o.slug(s) for s in items[:5]]
+print("batch OK")
+PYEOF
 echo "-- mutation: naive summation must be caught in mean() only"
 grep -v 'total += c;' "$ROOT/tests/fixtures/textkit/port.zig" > zig/textkit/src/port.zig
 expect_fail "$ZA" diff textkit --json

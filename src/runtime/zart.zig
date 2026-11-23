@@ -609,6 +609,262 @@ pub fn exportAbi(comptime D: type) void {
     @export(&S.free, .{ .name = "za_free" });
     @export(&S.alloc, .{ .name = "za_alloc" });
     @export(&S.version, .{ .name = "za_abi_version" });
+    exportBatch(D);
+}
+
+// ------------------------------------------------------------ batches
+
+/// Splits the text of a JSON array into the exact texts of its top-level
+/// elements. Returns null when `text` is not one well-formed array.
+pub fn splitArray(arena: Allocator, text: []const u8) Allocator.Error!?[]const []const u8 {
+    const ws = " \t\r\n";
+    const t = std.mem.trim(u8, text, ws);
+    if (t.len < 2 or t[0] != '[' or t[t.len - 1] != ']') return null;
+    var list: std.ArrayList([]const u8) = .empty;
+    var depth: usize = 0;
+    var in_str = false;
+    var esc = false;
+    var start: usize = 1;
+    const end = t.len - 1;
+    var i: usize = 1;
+    while (i < end) : (i += 1) {
+        const c = t[i];
+        if (in_str) {
+            if (esc) {
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == '"') in_str = false;
+            continue;
+        }
+        switch (c) {
+            '"' => in_str = true,
+            '[', '{' => depth += 1,
+            ']', '}' => {
+                if (depth == 0) return null;
+                depth -= 1;
+            },
+            ',' => if (depth == 0) {
+                const e = std.mem.trim(u8, t[start..i], ws);
+                if (e.len == 0) return null;
+                try list.append(arena, e);
+                start = i + 1;
+            },
+            else => {},
+        }
+    }
+    if (in_str or depth != 0) return null;
+    const last = std.mem.trim(u8, t[start..end], ws);
+    if (last.len > 0) {
+        try list.append(arena, last);
+    } else if (list.items.len > 0) return null;
+    return list.items;
+}
+
+/// Items of one batch: kept in Zig between runs so they cross the bridge once.
+const BatchState = struct {
+    fn_id: u32,
+    param: u32,
+    mem: std.heap.ArenaAllocator,
+    items: []const []const u8,
+    out: std.heap.ArenaAllocator,
+    /// Tagged result of the last run ('o' + array, or 'e' + error).
+    result: []const u8 = &.{},
+};
+
+const no_error = std.math.maxInt(usize);
+
+const Chunk = struct {
+    lo: usize,
+    hi: usize,
+    name: []const u8,
+    items: []const []const u8,
+    prefix: []const u8,
+    suffix: []const u8,
+    results: [][]const u8,
+    first_err: *usize,
+    arena: std.heap.ArenaAllocator,
+    err_index: usize = no_error,
+    err_text: []const u8 = &.{},
+    oom: bool = false,
+};
+
+fn runChunk(comptime D: type, c: *Chunk) void {
+    const a = c.arena.allocator();
+    var input: std.ArrayList(u8) = .empty;
+    var i = c.lo;
+    while (i < c.hi) : (i += 1) {
+        // An earlier item already failed: the result is that error.
+        if (i > @atomicLoad(usize, c.first_err, .monotonic)) break;
+        input.clearRetainingCapacity();
+        input.appendSlice(a, c.prefix) catch return markOom(c);
+        input.appendSlice(a, c.items[i]) catch return markOom(c);
+        input.appendSlice(a, c.suffix) catch return markOom(c);
+        const res = D.callScratch(c.name, input.items) catch return markOom(c);
+        const t = tagged(res);
+        if (t.tag == 'e') {
+            c.err_index = i;
+            c.err_text = a.dupe(u8, t.body) catch return markOom(c);
+            _ = @atomicRmw(usize, c.first_err, .Min, i, .monotonic);
+            return;
+        }
+        c.results[i] = a.dupe(u8, t.body) catch return markOom(c);
+    }
+}
+
+fn markOom(c: *Chunk) void {
+    c.oom = true;
+    _ = @atomicRmw(usize, c.first_err, .Min, 0, .monotonic);
+}
+
+fn workerMain(comptime D: type, c: *Chunk) void {
+    runChunk(D, c);
+    // The thread ends here: free its scratch memory.
+    if (scratch) |*sc| {
+        sc.arena.deinit();
+        scratch = null;
+    }
+}
+
+const can_thread = !builtin.single_threaded and !builtin.cpu.arch.isWasm();
+
+/// Runs `name` over every item with the other arguments in `args_text` (a
+/// JSON array without the batched one), on up to `threads` threads (0: one
+/// per CPU). Writes the tagged result to `st.result`.
+fn runBatch(comptime D: type, st: *BatchState, args_text: []const u8, threads: u32) Allocator.Error!void {
+    _ = st.out.reset(.{ .retain_with_limit = scratch_retain });
+    const oa = st.out.allocator();
+    const name = D.functions[st.fn_id];
+    const other = try splitArray(oa, args_text) orelse {
+        st.result = "e{\"type\":\"ZartProtocolError\",\"message\":\"batch arguments must be a JSON array\"}";
+        return;
+    };
+    if (st.param > other.len) {
+        st.result = "e{\"type\":\"TypeError\",\"message\":\"batch: too few arguments for the batched position\"}";
+        return;
+    }
+    var pre: std.ArrayList(u8) = .empty;
+    try pre.append(oa, '[');
+    for (other[0..st.param]) |x| {
+        try pre.appendSlice(oa, x);
+        try pre.append(oa, ',');
+    }
+    var suf: std.ArrayList(u8) = .empty;
+    for (other[st.param..]) |x| {
+        try suf.append(oa, ',');
+        try suf.appendSlice(oa, x);
+    }
+    try suf.append(oa, ']');
+
+    const n = st.items.len;
+    const results = try oa.alloc([]const u8, n);
+    var first_err: usize = no_error;
+    var want: usize = if (threads == 0) (if (can_thread) std.Thread.getCpuCount() catch 1 else 1) else threads;
+    if (!can_thread) want = 1;
+    // At least 16 items per thread: spawning costs more than tiny chunks.
+    const workers = @max(1, @min(want, n / 16));
+    const chunks = try oa.alloc(Chunk, workers);
+    for (chunks, 0..) |*c, k| c.* = .{
+        .lo = n * k / workers,
+        .hi = n * (k + 1) / workers,
+        .name = name,
+        .items = st.items,
+        .prefix = pre.items,
+        .suffix = suf.items,
+        .results = results,
+        .first_err = &first_err,
+        .arena = .init(allocator),
+    };
+    defer for (chunks) |*c| c.arena.deinit();
+    if (comptime can_thread) {
+        const handles = try oa.alloc(?std.Thread, workers);
+        @memset(handles, null);
+        for (chunks[1..], 1..) |*c, k| {
+            handles[k] = std.Thread.spawn(.{}, workerMain, .{ D, c }) catch null;
+        }
+        runChunk(D, &chunks[0]);
+        for (chunks[1..], 1..) |*c, k| {
+            if (handles[k]) |h| h.join() else runChunk(D, c);
+        }
+    } else {
+        for (chunks) |*c| runChunk(D, c);
+    }
+
+    if (first_err != no_error) {
+        for (chunks) |c| if (c.oom) return error.OutOfMemory;
+        for (chunks) |c| if (c.err_index == first_err) {
+            // 'e' + {"index":i,"type":...,"message":...}
+            const body = c.err_text;
+            st.result = try std.fmt.allocPrint(oa, "e{{\"index\":{d},{s}", .{ first_err, if (body.len > 1) body[1..] else "}" });
+            return;
+        };
+    }
+    var total: usize = 3 + n;
+    for (results) |r| total += r.len;
+    var out: std.ArrayList(u8) = try .initCapacity(oa, total);
+    out.appendSliceAssumeCapacity("o[");
+    for (results, 0..) |r, i| {
+        if (i > 0) out.appendAssumeCapacity(',');
+        out.appendSliceAssumeCapacity(r);
+    }
+    out.appendAssumeCapacity(']');
+    st.result = out.items;
+}
+
+fn exportBatch(comptime D: type) void {
+    const B = struct {
+        /// za_batch_new(fn index, batched parameter position, JSON array of
+        /// items) -> handle, or 0 for a bad index or a bad array.
+        fn new(id: u32, param: u32, ip: [*]const u8, il: u32) callconv(.c) usize {
+            if (id >= D.functions.len) return 0;
+            const st = allocator.create(BatchState) catch return 0;
+            st.* = .{ .fn_id = id, .param = param, .mem = .init(allocator), .items = &.{}, .out = .init(allocator) };
+            const ma = st.mem.allocator();
+            const text = ma.dupe(u8, ip[0..il]) catch return fail(st);
+            st.items = (splitArray(ma, text) catch return fail(st)) orelse return fail(st);
+            return @intFromPtr(st);
+        }
+        fn fail(st: *BatchState) usize {
+            st.mem.deinit();
+            st.out.deinit();
+            allocator.destroy(st);
+            return 0;
+        }
+        fn len(h: usize) callconv(.c) u32 {
+            if (h == 0) return 0;
+            const st: *BatchState = @ptrFromInt(h);
+            return @intCast(st.items.len);
+        }
+        /// Same return convention as za_call_id; the result is 'o' + JSON
+        /// array of results, or 'e' + the first failing item's error with
+        /// its "index". za_batch_fetch copies a result that did not fit.
+        fn run(h: usize, ip: [*]const u8, il: u32, threads: u32, out: [*]u8, cap: u32) callconv(.c) i32 {
+            if (h == 0) return std.math.minInt(i32);
+            const st: *BatchState = @ptrFromInt(h);
+            runBatch(D, st, ip[0..il], threads) catch return std.math.minInt(i32);
+            const need = st.result.len;
+            if (need > std.math.maxInt(i32)) return std.math.minInt(i32);
+            if (need > cap) return -@as(i32, @intCast(need));
+            @memcpy(out[0..need], st.result);
+            return @intCast(need);
+        }
+        fn fetch(h: usize, out: [*]u8, cap: u32) callconv(.c) u32 {
+            if (h == 0) return 0;
+            const st: *BatchState = @ptrFromInt(h);
+            if (cap < st.result.len) return 0;
+            @memcpy(out[0..st.result.len], st.result);
+            return @intCast(st.result.len);
+        }
+        fn free(h: usize) callconv(.c) void {
+            if (h == 0) return;
+            _ = fail(@ptrFromInt(h));
+        }
+    };
+    @export(&B.new, .{ .name = "za_batch_new" });
+    @export(&B.len, .{ .name = "za_batch_len" });
+    @export(&B.run, .{ .name = "za_batch_run" });
+    @export(&B.fetch, .{ .name = "za_batch_fetch" });
+    @export(&B.free, .{ .name = "za_batch_free" });
 }
 
 // ------------------------------------------------------------ tests
@@ -713,4 +969,85 @@ test "the counting allocator tracks live and peak bytes" {
     try std.testing.expect(stats.peak >= before + 1000);
     allocator.free(a);
     try std.testing.expectEqual(before, stats.live);
+}
+
+test "splitArray keeps element texts exactly" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const xs = (try splitArray(a, " [1.0, \"a,]\\\"b\", [2,[3]], {\"k\":[1,2]}, {\"$nan\":1} ] ")).?;
+    try std.testing.expectEqual(@as(usize, 5), xs.len);
+    try std.testing.expectEqualStrings("1.0", xs[0]);
+    try std.testing.expectEqualStrings("\"a,]\\\"b\"", xs[1]);
+    try std.testing.expectEqualStrings("[2,[3]]", xs[2]);
+    try std.testing.expectEqualStrings("{\"k\":[1,2]}", xs[3]);
+    try std.testing.expectEqual(@as(usize, 0), (try splitArray(a, "[]")).?.len);
+    try std.testing.expect((try splitArray(a, "[1,]")) == null);
+    try std.testing.expect((try splitArray(a, "[1,,2]")) == null);
+    try std.testing.expect((try splitArray(a, "[\"x]")) == null);
+    try std.testing.expect((try splitArray(a, "{}")) == null);
+}
+
+fn batchFor(id: u32, param: u32, items: []const u8) !*BatchState {
+    const st = try allocator.create(BatchState);
+    st.* = .{ .fn_id = id, .param = param, .mem = .init(allocator), .items = &.{}, .out = .init(allocator) };
+    st.items = (try splitArray(st.mem.allocator(), try st.mem.allocator().dupe(u8, items))).?;
+    return st;
+}
+
+fn freeBatch(st: *BatchState) void {
+    st.mem.deinit();
+    st.out.deinit();
+    allocator.destroy(st);
+}
+
+test "batch runs match single calls, on one thread and many" {
+    // add(item, 10) over 100 items; the batched parameter is the first.
+    var items: std.ArrayList(u8) = .empty;
+    defer items.deinit(std.testing.allocator);
+    try items.append(std.testing.allocator, '[');
+    for (0..100) |i| {
+        if (i > 0) try items.append(std.testing.allocator, ',');
+        try items.print(std.testing.allocator, "{d}", .{i});
+    }
+    try items.append(std.testing.allocator, ']');
+    const st = try batchFor(0, 0, items.items);
+    defer freeBatch(st);
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(std.testing.allocator);
+    try want.appendSlice(std.testing.allocator, "o[");
+    for (0..100) |i| {
+        if (i > 0) try want.append(std.testing.allocator, ',');
+        try want.print(std.testing.allocator, "{d}", .{i + 10});
+    }
+    try want.append(std.testing.allocator, ']');
+    for ([_]u32{ 1, 4, 0 }) |threads| {
+        try runBatch(TD, st, "[10]", threads);
+        try std.testing.expectEqualStrings(want.items, st.result);
+    }
+    // The batched parameter can be in the middle.
+    const st2 = try batchFor(0, 1, "[1,2,3]");
+    defer freeBatch(st2);
+    try runBatch(TD, st2, "[100]", 0);
+    try std.testing.expectEqualStrings("o[101,102,103]", st2.result);
+    try runBatch(TD, st2, "[]", 0);
+    try std.testing.expectEqualStrings("e{\"type\":\"TypeError\",\"message\":\"batch: too few arguments for the batched position\"}", st2.result);
+}
+
+test "batch reports the first failing item, as a loop would" {
+    // div(1, item): items 3 and 70 are zero.
+    var items: std.ArrayList(u8) = .empty;
+    defer items.deinit(std.testing.allocator);
+    try items.append(std.testing.allocator, '[');
+    for (0..100) |i| {
+        if (i > 0) try items.append(std.testing.allocator, ',');
+        try items.appendSlice(std.testing.allocator, if (i == 3 or i == 70) "0" else "2");
+    }
+    try items.append(std.testing.allocator, ']');
+    const st = try batchFor(2, 1, items.items);
+    defer freeBatch(st);
+    for ([_]u32{ 1, 8 }) |threads| {
+        try runBatch(TD, st, "[1]", threads);
+        try std.testing.expectEqualStrings("e{\"index\":3,\"type\":\"ZeroDivisionError\",\"message\":\"float division by zero\"}", st.result);
+    }
 }

@@ -209,9 +209,9 @@ pub fn cmdAnalyze(ctx: Ctx, args: []const []const u8) !u8 {
 // ------------------------------------------------------------ bridge / refresh
 
 pub fn cmdBridge(ctx: Ctx, args: []const []const u8) !u8 {
-    const a = try parseArgs(ctx, args, &.{ "lang", "name", "fn", "interpreter" }, &.{"force"});
+    const a = try parseArgs(ctx, args, &.{ "lang", "name", "fn", "interpreter", "batch" }, &.{"force"});
     if (a.positional.len != 1) {
-        try ctx.err.writeAll("error: give one source file: zig-anything bridge <file> [--fn NAME]...\n");
+        try ctx.err.writeAll("error: give one source file: zig-anything bridge <file> [--fn NAME]... [--batch FN:PARAM]...\n");
         return error.Usage;
     }
     const source = a.positional[0];
@@ -291,7 +291,12 @@ pub fn cmdBridge(ctx: Ctx, args: []const []const u8) !u8 {
         u.ignore_key_order = old.unit.ignore_key_order;
         u.compare_messages = old.unit.compare_messages;
         u.source_sha256 = old.unit.source_sha256;
+        u.cpu = old.unit.cpu;
+        u.optimize = old.unit.optimize;
+        u.allocator = old.unit.allocator;
+        u.batches = old.unit.batches;
     } else |_| {}
+    if (a.all("batch").len > 0) u.batches = try parseBatches(ctx, u, a.all("batch")) orelse return error.Reported;
 
     try unit_mod.save(ctx.arena, ctx.io, u);
     const w = try scaffold.write(ctx.arena, ctx.io, u, l.target(), builtin.zig_version_string);
@@ -320,9 +325,37 @@ pub fn cmdBridge(ctx: Ctx, args: []const []const u8) !u8 {
     return 0;
 }
 
+/// Parses `FN:PARAM` values. Prints the problem and returns null when a
+/// function or parameter is not in the unit, or the language has no batches.
+pub fn parseBatches(ctx: Ctx, u: Unit, specs: []const []const u8) !?[]const unit_mod.BatchSpec {
+    const l = Lang.fromName(u.lang) orelse return null;
+    if (l != .python and l != .js and l != .ruby) {
+        try ctx.err.print("error: --batch is for Python, JS and Ruby units (Go and Java callers can run the original on threads; C has no batch class)\n", .{});
+        return null;
+    }
+    var out: std.ArrayList(unit_mod.BatchSpec) = .empty;
+    for (specs) |s| {
+        const colon = std.mem.indexOfScalar(u8, s, ':') orelse {
+            try ctx.err.print("error: --batch {s}: use FUNCTION:PARAMETER\n", .{s});
+            return null;
+        };
+        const b: unit_mod.BatchSpec = .{ .@"fn" = s[0..colon], .param = s[colon + 1 ..] };
+        if (unit_mod.batchParam(u, b) == null) {
+            try ctx.err.print("error: --batch {s}: the unit has no function {s} with a parameter {s}\n", .{ s, b.@"fn", b.param });
+            return null;
+        }
+        try out.append(ctx.arena, b);
+    }
+    return out.items;
+}
+
 pub fn cmdRefresh(ctx: Ctx, args: []const []const u8) !u8 {
-    const a = try parseArgs(ctx, args, &.{}, &.{});
-    const lu = try loadUnit(ctx, try needUnit(ctx, a));
+    const a = try parseArgs(ctx, args, &.{"batch"}, &.{});
+    var lu = try loadUnit(ctx, try needUnit(ctx, a));
+    if (a.all("batch").len > 0) {
+        lu.unit.batches = try parseBatches(ctx, lu.unit, a.all("batch")) orelse return error.Reported;
+        try unit_mod.save(ctx.arena, ctx.io, lu.unit);
+    }
     _ = try scaffold.write(ctx.arena, ctx.io, lu.unit, lu.lang.target(), builtin.zig_version_string);
     try lang_mod.writeWrapper(ctx.arena, ctx.io, ctx.env, lu.lang, lu.unit);
     if (lu.lang == .go) try @import("lang_go.zig").writeDriver(ctx, lu.unit);

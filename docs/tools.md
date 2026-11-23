@@ -17,7 +17,7 @@ List the portable functions of a source file with parameter types, and risks (I/
 
 ## `bridge`
 
-CLI: `zig-anything bridge <source> [--fn …] [--lang …] [--name …] [--force]`
+CLI: `zig-anything bridge <source> [--fn …] [--lang …] [--name …] [--force] [--batch …]`
 
 Create a unit: zig-anything/units/<unit>/unit.json, the Zig port project zig/<unit>/ (port.zig stubs, generated bridge) and the caller-facing wrapper. Refuses a non-empty port folder unless force.
 
@@ -28,16 +28,18 @@ Create a unit: zig-anything/units/<unit>/unit.json, the Zig port project zig/<un
 | `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java. |
 | `name` | string |  | Unit name (default: file stem). |
 | `force` | boolean |  | Regenerate the generated files; port.zig is kept. |
+| `batch` | string |  | FUNCTION:PARAMETER (Python, JS, Ruby): add a batch class, e.g. SlugBatch(items).run(...), that keeps the items in Zig and runs the function over all of them per call, on all cores (JS: one thread). Replaces the unit's batches. |
 
 ## `refresh`
 
-CLI: `zig-anything refresh <unit>`
+CLI: `zig-anything refresh <unit> [--batch …]`
 
 Regenerate bridge.zig, zart.zig and the wrapper from unit.json (port.zig untouched).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `unit` | string | yes | Unit name (or path to its unit.json). |
+| `batch` | string |  | FUNCTION:PARAMETER (Python, JS, Ruby): add a batch class, e.g. SlugBatch(items).run(...), that keeps the items in Zig and runs the function over all of them per call, on all cores (JS: one thread). Replaces the unit's batches. |
 
 ## `record`
 
@@ -132,6 +134,17 @@ Build the port with each optimize mode, CPU model (baseline, native, x86-64 leve
 | `noise` | integer |  | Percent treated as a tie (default 5). |
 | `min_ms` | integer |  | Minimum time per function and side (default 100). |
 | `apply` | boolean |  | Save the pick to unit.json and leave the port built with it. |
+
+## `profile`
+
+CLI: `zig-anything profile [--top …] -- <command…>`
+
+Run a real workload under the language's profiler (Python cProfile, Node --cpu-prof, a Ruby tracer). Lists the functions of this folder by inclusive time with their callers, marks the portable ones, picks the one to port first, says when to batch it, and flags time in compiled code or spent waiting, which a port does not shorten.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `command` | string[] | yes | The workload, e.g. ["python3", "bench.py"]. |
+| `top` | integer |  | Functions to list (default 10). |
 
 ## `map`
 
