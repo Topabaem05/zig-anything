@@ -83,15 +83,45 @@ pub const Stats = extern struct {
 
 var stats: Stats = .{};
 
+/// 64-bit atomics need a 64-bit target. wasm32 is single-threaded, and on
+/// other 32-bit targets the counters are approximate under threads.
+const atomic_stats = @sizeOf(usize) >= 8;
+
+fn statAdd(p: *u64, v: u64) u64 {
+    if (atomic_stats) return @atomicRmw(u64, p, .Add, v, .monotonic);
+    const old = p.*;
+    p.* = old +% v;
+    return old;
+}
+
+fn statSub(p: *u64, v: u64) void {
+    if (atomic_stats) {
+        _ = @atomicRmw(u64, p, .Sub, v, .monotonic);
+    } else p.* -%= v;
+}
+
+fn statMax(p: *u64, v: u64) void {
+    if (atomic_stats) {
+        _ = @atomicRmw(u64, p, .Max, v, .monotonic);
+    } else p.* = @max(p.*, v);
+}
+
+fn statLoad(p: *const u64) u64 {
+    return if (atomic_stats) @atomicLoad(u64, p, .monotonic) else p.*;
+}
+
+fn statStore(p: *u64, v: u64) void {
+    if (atomic_stats) @atomicStore(u64, p, v, .monotonic) else p.* = v;
+}
+
 fn noteAlloc(len: usize) void {
-    _ = @atomicRmw(u64, &stats.allocs, .Add, 1, .monotonic);
-    _ = @atomicRmw(u64, &stats.bytes, .Add, len, .monotonic);
-    const live = @atomicRmw(u64, &stats.live, .Add, len, .monotonic) + len;
-    _ = @atomicRmw(u64, &stats.peak, .Max, live, .monotonic);
+    _ = statAdd(&stats.allocs, 1);
+    _ = statAdd(&stats.bytes, len);
+    statMax(&stats.peak, statAdd(&stats.live, len) + len);
 }
 
 fn noteFree(len: usize) void {
-    _ = @atomicRmw(u64, &stats.live, .Sub, len, .monotonic);
+    statSub(&stats.live, len);
 }
 
 const counting_vtable: Allocator.VTable = .{
@@ -451,7 +481,7 @@ pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
         /// valid until the next call on the same thread.
         pub fn callScratch(name: []const u8, input: []const u8) Allocator.Error![]const u8 {
             const s = scratchState();
-            _ = @atomicRmw(u64, &stats.calls, .Add, 1, .monotonic);
+            _ = statAdd(&stats.calls, 1);
             _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
             const arena = s.arena.allocator();
             var out: Writer.Allocating = .init(arena);
@@ -517,19 +547,26 @@ pub fn exportAbi(comptime D: type) void {
         }
         fn readStats(out: *Stats) callconv(.c) void {
             out.* = .{
-                .calls = @atomicLoad(u64, &stats.calls, .monotonic),
-                .allocs = @atomicLoad(u64, &stats.allocs, .monotonic),
-                .bytes = @atomicLoad(u64, &stats.bytes, .monotonic),
-                .live = @atomicLoad(u64, &stats.live, .monotonic),
-                .peak = @atomicLoad(u64, &stats.peak, .monotonic),
+                .calls = statLoad(&stats.calls),
+                .allocs = statLoad(&stats.allocs),
+                .bytes = statLoad(&stats.bytes),
+                .live = statLoad(&stats.live),
+                .peak = statLoad(&stats.peak),
             };
         }
-        /// Starts a new measurement: counts from zero, peak from the live bytes.
+        /// Starts a new measurement: frees this thread's scratch memory (so
+        /// the next calls start cold and their working set shows in `peak`),
+        /// then counts from zero and sets peak to the live bytes. Do not call
+        /// it while a za_call_into/za_fetch result is still needed.
         fn resetStats() callconv(.c) void {
-            @atomicStore(u64, &stats.calls, 0, .monotonic);
-            @atomicStore(u64, &stats.allocs, 0, .monotonic);
-            @atomicStore(u64, &stats.bytes, 0, .monotonic);
-            @atomicStore(u64, &stats.peak, @atomicLoad(u64, &stats.live, .monotonic), .monotonic);
+            if (scratch) |*sc| {
+                sc.arena.deinit();
+                scratch = null;
+            }
+            statStore(&stats.calls, 0);
+            statStore(&stats.allocs, 0);
+            statStore(&stats.bytes, 0);
+            statStore(&stats.peak, statLoad(&stats.live));
         }
         fn fnCount() callconv(.c) u32 {
             return D.functions.len;

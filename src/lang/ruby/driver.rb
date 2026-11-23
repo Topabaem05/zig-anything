@@ -112,6 +112,25 @@ def za_serve(mod, out)
   end
 end
 
+# za_stats of the port library (dlopen returns the wrapper's handle), or nil.
+def za_native_stats(path)
+  return nil if path.nil? || path.empty?
+  require "fiddle"
+  lib = Fiddle.dlopen(File.expand_path(path))
+  {
+    read: Fiddle::Function.new(lib["za_stats"], [Fiddle::TYPE_VOIDP], Fiddle::TYPE_VOID),
+    reset: Fiddle::Function.new(lib["za_stats_reset"], [], Fiddle::TYPE_VOID),
+    buf: Fiddle::Pointer.malloc(40, Fiddle::RUBY_FREE),
+  }
+rescue Fiddle::DLError
+  nil
+end
+
+def za_read_stats(stats)
+  stats[:read].call(stats[:buf])
+  stats[:buf][0, 40].unpack("Q<5")
+end
+
 def za_bench(unit, cases_path, min_ms, out)
   orig = za_load_original(unit)
   port = za_load_port(unit)
@@ -121,6 +140,7 @@ def za_bench(unit, cases_path, min_ms, out)
     c = JSON.parse(line)
     by_fn[c["fn"]] << c["args"].map { |a| ZaCodec.dec(a) } unless c["flaky"]
   end
+  stats = za_native_stats(ENV["ZIG_ANYTHING_LIB"])
   rows = by_fn.keys.sort.map do |name|
     list = by_fn[name]
     row = { fn: name, calls: list.size }
@@ -135,6 +155,19 @@ def za_bench(unit, cases_path, min_ms, out)
         break if elapsed * 1000 >= min_ms
       end
       row["#{side}_ns"] = (elapsed * 1e9 / (rounds * [1, list.size].max)).to_i
+      one_pass = -> { list.each { |a| mod.public_send(name, *a) rescue nil } }
+      # Ruby objects allocated per call (the port's native memory is in za_stats).
+      before = GC.stat(:total_allocated_objects)
+      one_pass.call
+      row["#{side}_host_objects"] = ((GC.stat(:total_allocated_objects) - before).to_f / [1, list.size].max).round(3)
+      if side == "port" && stats
+        stats[:reset].call
+        base = za_read_stats(stats)
+        one_pass.call
+        s = za_read_stats(stats)
+        row["port_native_allocs"] = (s[1].to_f / [1, list.size].max).round(3)
+        row["port_native_peak"] = [0, s[4] - base[3]].max
+      end
     end
     row
   end

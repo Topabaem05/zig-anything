@@ -289,7 +289,53 @@ pub fn cmdFuzz(ctx: Ctx, args: []const []const u8) !u8 {
 
 // ------------------------------------------------------------ bench
 
-pub const BenchRow = struct { @"fn": []const u8, calls: usize, original_ns: u64, port_ns: u64 };
+pub const BenchRow = struct {
+    @"fn": []const u8,
+    calls: usize,
+    original_ns: u64,
+    port_ns: u64,
+    /// zart allocations per call in the port (za_stats); null when the
+    /// driver cannot read them (Go, Java, older builds).
+    port_native_allocs: ?f64 = null,
+    /// Peak native bytes the port held above its start during one pass.
+    port_native_peak: ?u64 = null,
+    /// Host heap peak of one pass in bytes (Python tracemalloc).
+    original_host_peak: ?u64 = null,
+    port_host_peak: ?u64 = null,
+    /// Host objects allocated per call (Ruby GC.stat).
+    original_host_objects: ?f64 = null,
+    port_host_objects: ?f64 = null,
+};
+
+fn optBytes(buf: []u8, v: ?u64) []const u8 {
+    const x = v orelse return "-";
+    if (x >= 10 << 20) return std.fmt.bufPrint(buf, "{d} MiB", .{x >> 20}) catch "?";
+    if (x >= 10 << 10) return std.fmt.bufPrint(buf, "{d} KiB", .{x >> 10}) catch "?";
+    return std.fmt.bufPrint(buf, "{d} B", .{x}) catch "?";
+}
+
+fn optNum(buf: []u8, v: ?f64) []const u8 {
+    const x = v orelse return "-";
+    return std.fmt.bufPrint(buf, "{d:.2}", .{x}) catch "?";
+}
+
+/// Runs the driver's bench mode on the built port. Returns null (after
+/// printing the driver's error) when the driver fails.
+pub fn runBench(ctx: Ctx, u: unit_mod.Unit, l: lang_mod.Lang, p: unit_mod.Paths, min_ms: u32) !?[]const BenchRow {
+    const prefix = try unitcmd.driverCommand(ctx, l, u);
+    const argv = try std.mem.concat(ctx.arena, []const u8, &.{ prefix, &.{ "bench", p.unit_json, p.cases, try std.fmt.allocPrint(ctx.arena, "{d}", .{min_ms}) } });
+    const r = try exec.run(ctx.arena, ctx.io, ctx.env, .{ .argv = argv, .env = &.{
+        .{ "ZIG_ANYTHING_ZIG", unitcmd.zigExe(ctx.env) },
+        .{ "ZIG_ANYTHING_LIB", try scaffold.libPath(ctx.arena, u, l.target()) },
+    } });
+    if (!r.ok()) {
+        try ctx.err.print("error: bench failed\n{s}\n", .{r.stderr});
+        return null;
+    }
+    const B = struct { functions: []const BenchRow };
+    const b = try std.json.parseFromSliceLeaky(B, ctx.arena, std.mem.trim(u8, r.stdout, " \r\n"), .{ .ignore_unknown_fields = true });
+    return b.functions;
+}
 
 pub fn cmdBench(ctx: Ctx, args: []const []const u8) !u8 {
     const a = try unitcmd.parseArgs(ctx, args, &.{"min-ms"}, &.{ "no-build", "json" });
@@ -298,18 +344,9 @@ pub fn cmdBench(ctx: Ctx, args: []const []const u8) !u8 {
     const u = lu.unit;
     if (!a.has("no-build") and !try unitcmd.buildPort(ctx, u, lu.lang, unitcmd.optimizeFor(u, "ReleaseFast"))) return 1;
     const min_ms = try a.int(u32, "min-ms", 200);
-    const prefix = try unitcmd.driverCommand(ctx, lu.lang, u);
-    const argv = try std.mem.concat(ctx.arena, []const u8, &.{ prefix, &.{ "bench", lu.paths.unit_json, lu.paths.cases, try std.fmt.allocPrint(ctx.arena, "{d}", .{min_ms}) } });
-    const r = try exec.run(ctx.arena, ctx.io, ctx.env, .{ .argv = argv, .env = &.{
-        .{ "ZIG_ANYTHING_ZIG", unitcmd.zigExe(ctx.env) },
-        .{ "ZIG_ANYTHING_LIB", try scaffold.libPath(ctx.arena, u, lu.lang.target()) },
-    } });
-    if (!r.ok()) {
-        try ctx.err.print("error: bench failed\n{s}\n", .{r.stderr});
-        return 1;
-    }
-    const B = struct { functions: []const BenchRow };
-    const b = try std.json.parseFromSliceLeaky(B, ctx.arena, std.mem.trim(u8, r.stdout, " \r\n"), .{ .ignore_unknown_fields = true });
+    const b: struct { functions: []const BenchRow } = .{
+        .functions = try runBench(ctx, u, lu.lang, lu.paths, min_ms) orelse return 1,
+    };
     var slower: std.ArrayList([]const u8) = .empty;
     for (b.functions) |row| if (row.port_ns >= row.original_ns) try slower.append(ctx.arena, row.@"fn");
     const verdict: []const u8 = if (b.functions.len == 0)
@@ -330,11 +367,22 @@ pub fn cmdBench(ctx: Ctx, args: []const []const u8) !u8 {
         try ctx.out.writeAll(aw.written());
         return 0;
     }
-    try ctx.out.writeAll("function                  calls   original/call   port/call   speedup\n");
+    try ctx.out.writeAll("function                  calls   original/call   port/call   speedup   allocs/call   native peak   host peak (orig/port)\n");
     for (b.functions) |row| {
         const sp = @as(f64, @floatFromInt(row.original_ns)) / @as(f64, @floatFromInt(@max(row.port_ns, 1)));
-        try ctx.out.print("{s:<24} {d:>6}   {d:>10} ns  {d:>8} ns   {d:.2}x\n", .{ row.@"fn", row.calls, row.original_ns, row.port_ns, sp });
+        var b1: [32]u8 = undefined;
+        var b2: [32]u8 = undefined;
+        var b3: [32]u8 = undefined;
+        var b4: [32]u8 = undefined;
+        const host_o, const host_p = if (row.original_host_objects != null or row.port_host_objects != null)
+            .{ optNum(&b3, row.original_host_objects), optNum(&b4, row.port_host_objects) }
+        else
+            .{ optBytes(&b3, row.original_host_peak), optBytes(&b4, row.port_host_peak) };
+        try ctx.out.print("{s:<24} {d:>6}   {d:>10} ns  {d:>8} ns   {d:>6.2}x   {s:>11}   {s:>11}   {s} / {s}\n", .{
+            row.@"fn", row.calls, row.original_ns, row.port_ns, sp, optNum(&b1, row.port_native_allocs), optBytes(&b2, row.port_native_peak), host_o, host_p,
+        });
     }
+    if (b.functions.len > 0 and b.functions[0].original_host_objects != null) try ctx.out.writeAll("(host column: Ruby objects allocated per call)\n");
     try ctx.out.print("verdict: {s}\n", .{verdict});
     return 0;
 }

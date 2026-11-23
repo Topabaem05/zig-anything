@@ -29,7 +29,13 @@ CLI with the same names.
 5. `gate <unit>`, then `fuzz <unit> --time 30`. If fuzz finds a mismatch,
    fix it and run `fuzz --keep` so the case stays in the recording.
 6. `bench <unit>`: if the verdict says the bridge costs more than the work,
-   port a bigger unit instead of shipping.
+   port a bigger unit instead of shipping. bench also shows allocations per
+   call and the port's native peak bytes; cut allocations in port.zig by
+   writing into the arena or a caller buffer instead of growing lists.
+   `tune <unit> --goal speed|memory|size --apply` tries optimize modes, CPU
+   models and allocators, keeps only builds that still match, and saves the
+   best to unit.json. Ship packages with cpu `baseline` (the default), not
+   `native`.
 7. `enable <unit>` (Python, JS, Ruby) routes callers to the port with one
    marked block; `disable <unit>` removes it. For C, link `lib<unit>`.
 

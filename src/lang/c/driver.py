@@ -122,6 +122,36 @@ def _serve(fns, out):
         out.flush()
 
 
+class _ZaStats(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_uint64) for n in ("calls", "allocs", "bytes", "live", "peak")]
+
+
+def _native_stats(path):
+    """za_stats of the port library (the same handle the wrapper loaded), or None."""
+    try:
+        lib = ctypes.CDLL(os.path.abspath(path))
+        read, reset = lib.za_stats, lib.za_stats_reset
+    except (OSError, AttributeError, TypeError):
+        return None
+
+    def snap():
+        s = _ZaStats()
+        read(ctypes.byref(s))
+        return s
+
+    return reset, snap
+
+
+def _native_pass(stats, run, n):
+    """Runs one pass and returns (allocations per call, peak bytes above the start)."""
+    reset, snap = stats
+    reset()
+    base = snap().live
+    run()
+    s = snap()
+    return round(s.allocs / max(1, n), 3), max(0, s.peak - base)
+
+
 def _bench(orig, port, cases_path, min_ms, out):
     cases = {}
     with open(cases_path, encoding="utf-8") as f:
@@ -129,6 +159,7 @@ def _bench(orig, port, cases_path, min_ms, out):
             c = json.loads(line)
             if not c.get("flaky") and "ok" in c:
                 cases.setdefault(c["fn"], []).append([_za_dec(a) for a in c["args"]])
+    stats = _native_stats(os.environ.get("ZIG_ANYTHING_LIB", ""))
     rows = []
     for name, arglist in sorted(cases.items()):
         row = {"fn": name, "calls": len(arglist)}
@@ -144,6 +175,14 @@ def _bench(orig, port, cases_path, min_ms, out):
                 if elapsed * 1000 >= min_ms:
                     break
             row[side + "_ns"] = int(elapsed * 1e9 / (rounds * max(1, len(prepared))))
+            if side == "port" and stats:
+                # C ports with export fn use zart's allocator only when they
+                # call it; plain C-ABI code often allocates nothing.
+                def one_pass(fn=fn, prepared=prepared):
+                    for a in prepared:
+                        fn(*a)
+
+                row["port_native_allocs"], row["port_native_peak"] = _native_pass(stats, one_pass, len(prepared))
         rows.append(row)
     out.write(json.dumps({"schema": "zig-anything/bench@1", "functions": rows}) + "\n")
 

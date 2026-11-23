@@ -44,6 +44,20 @@ function load() {
   return inst;
 }
 
+let statsPtr = 0;
+/** Native memory counters of the port (za_stats): reset with `true`, read
+ *  with no argument. Returns null for builds without za_stats. */
+export function __zaStats(reset = false) {
+  const x = load();
+  if (typeof x.za_stats !== "function") return null;
+  if (!statsPtr) statsPtr = x.za_alloc(48);
+  if (reset) { x.za_stats_reset(); return null; }
+  x.za_stats(statsPtr);
+  const v = new DataView(x.memory.buffer, statsPtr, 40);
+  const n = (i) => Number(v.getBigUint64(i * 8, true));
+  return { calls: n(0), allocs: n(1), bytes: n(2), live: n(3), peak: n(4) };
+}
+
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 

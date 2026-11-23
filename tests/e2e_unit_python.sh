@@ -31,6 +31,8 @@ echo "-- gate, fuzz, bench, report"
 "$ZA" gate colorsys
 "$ZA" fuzz colorsys --cases 100 --seed 7 --no-build
 "$ZA" bench colorsys --min-ms 20 --no-build
+grep -q '"port_native_allocs"' zig-anything/units/colorsys/bench.json
+grep -q '"port_host_peak"' zig-anything/units/colorsys/bench.json
 "$ZA" report colorsys
 grep -q "cases match" zig-anything/units/colorsys/report/REPORT.md
 grep -q "<svg" zig-anything/units/colorsys/report/card.svg
@@ -39,6 +41,18 @@ cp zig/colorsys/src/port.zig port.keep
 printf '\npub fn extra() !void {\n    return error.NotImplementedError;\n}\n' >> zig/colorsys/src/port.zig
 expect_fail "$ZA" gate colorsys
 grep -q "FAIL implemented" "$WORK/out.txt"
+cp port.keep zig/colorsys/src/port.zig
+echo "-- tune: every build must match; --apply saves the pick"
+"$ZA" tune colorsys --optimize ReleaseSafe,ReleaseSmall --cpu baseline --allocator smp,c --min-ms 10 --repeat 1 --goal size --apply
+grep -q '"optimize": "ReleaseSmall"' zig-anything/units/colorsys/unit.json
+grep -q '"schema": "zig-anything/tune@1"' zig-anything/units/colorsys/tune.json
+grep -q 'zart.AllocatorKind = .smp;' zig/colorsys/src/bridge.zig
+"$ZA" diff colorsys --no-build >/dev/null
+echo "-- tune never picks a build that does not match"
+cp zig/colorsys/src/port.zig port.keep
+sed "s/return .{ fl(y), fl(i), fl(q) };/return .{ fl(i), fl(y), fl(q) };/" port.keep > zig/colorsys/src/port.zig
+expect_fail "$ZA" tune colorsys --optimize ReleaseSafe --cpu baseline --allocator smp --min-ms 10 --repeat 1
+grep -q "no build matched" "$WORK/out.txt"
 cp port.keep zig/colorsys/src/port.zig
 echo "-- package: pip installs the port with its library"
 "$ZA" package colorsys

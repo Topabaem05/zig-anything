@@ -115,3 +115,20 @@
 * **B4. 평범한 스칼라 인자는 코덱을 건너뛴다.** Python: 유한 float와 2^53 이내 int는
   `repr`로, 그 밖의 스칼라는 한 번 만든 JSONEncoder로. Ruby: 한 번 만든 `JSON::State`.
   NaN·inf·큰 정수·컨테이너는 예전처럼 코덱을 거친다.
+
+## 빌드 설정과 메모리 (2026-11-23)
+
+* **T1. 빌드 설정은 unit.json에 있다(`optimize`, `cpu`, `allocator`).** 값이 없으면 예전과
+  같다: diff·gate·package는 ReleaseSafe, bench는 ReleaseFast, CPU는 빌드 머신, 할당자는 smp.
+  할당자는 생성된 bridge.zig의 `zart_allocator`로 정해진다. 그래서 손으로 바꾸면 `refresh`가
+  필요하고, `build`가 그것을 경고한다.
+* **T2. `package`는 기본으로 `baseline` CPU로 빌드한다.** 이유: `native` 빌드는 빌드 머신보다
+  오래된 CPU에서 SIGILL로 죽을 수 있다. 배포물은 같은 아키텍처의 모든 CPU에서 돌아야 한다.
+* **T3. zart는 할당을 센다(`za_stats`, `za_stats_reset`, ABI는 추가만).** 백엔드 할당자 위에
+  얇은 계수기를 둔다(64비트 원자 연산, wasm32는 단일 스레드라 일반 덧셈).
+  `za_stats_reset`은 그 스레드의 scratch arena를 비운다. 이유: 그래야 측정 패스가 차가운
+  상태에서 시작하고, 함수의 작업 집합이 피크에 보인다.
+* **T4. `tune`은 기록과 일치하지 않는 빌드를 절대 고르지 않는다.** 각 조합을 `--repeat`번
+  재고 함수별 최솟값을 쓴다. 최고 점수에서 `--noise`% 안이면 동점이다. 동점이면 baseline >
+  x86-64 레벨 > native, ReleaseSafe > ReleaseFast > ReleaseSmall, smp > 나머지 순으로 고른다.
+  이유: 잡음 때문에 이식성과 안전 검사를 포기하지 않는다.

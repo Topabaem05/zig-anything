@@ -87,6 +87,21 @@ zig-anything doctor
    zig-anything bench colorsys
    ```
 
+   `bench`는 시간과 함께 메모리를 잰다. 호출당 할당 수와 포트의 네이티브 피크 바이트
+   (`za_stats`), 그리고 호스트 쪽 힙(Python 바이트, Ruby 객체 수)을 보여 준다.
+
+   빌드 설정을 고르려면 `tune`을 쓴다. 최적화 모드(ReleaseSafe/Fast/Small), CPU 모델
+   (`baseline`, `native`, `x86_64_v3`, `apple_m1` 등), 할당자(`smp`, `c`, `page`)의 조합을
+   모두 빌드한다. 그다음 기록과 여전히 같은 빌드만 남기고 측정한다.
+
+   ```bash
+   zig-anything tune colorsys --goal speed --apply
+   ```
+
+   `--goal memory`는 피크 메모리를, `--goal size`는 라이브러리 크기를 기준으로 고른다.
+   잡음(기본 5%) 안의 차이는 동점으로 보고, 더 안전하고 이식 가능한 설정을 고른다.
+   `--apply`는 선택을 unit.json의 `optimize`·`cpu`·`allocator`에 쓴다.
+
 6. 호출자를 전환한다(Python, JS, Ruby). 되돌릴 때는 `disable`.
 
    ```bash
@@ -99,6 +114,8 @@ zig-anything doctor
    `ZIG_ANYTHING_FALLBACK_LOG`에 남긴다.
 
 7. 배포한다: `zig-anything package colorsys` → `dist/colorsys-zig/` (pip/npm 설치 가능).
+   패키지는 기본으로 `baseline` CPU로 빌드한다. 그래서 같은 아키텍처의 다른 CPU에서도 돈다.
+   다른 모델은 `--cpu x86_64_v3`처럼 준다.
 
 `zig-anything go colorsys.py`는 1, 2, 4, 5, 6을 묶고, 포트가 덜 됐으면
 `TASK.md`를 써서 멈추거나 `--agent claude|codex|gemini|opencode`로 에이전트를 돌린다.

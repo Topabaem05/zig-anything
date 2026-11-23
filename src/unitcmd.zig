@@ -427,14 +427,21 @@ pub fn optimizeFor(u: Unit, default: []const u8) []const u8 {
 }
 
 pub fn buildPort(ctx: Ctx, u: Unit, l: Lang, optimize: []const u8) !bool {
+    // The allocator is chosen in the generated bridge.zig; say so when
+    // unit.json changed it and the scaffold was not refreshed.
+    if (Io.Dir.cwd().readFileAlloc(ctx.io, try std.fs.path.join(ctx.arena, &.{ u.port_dir, "src", "bridge.zig" }), ctx.arena, .limited(1 << 20))) |bz| {
+        const want = try std.fmt.allocPrint(ctx.arena, "zart.AllocatorKind = .{s};", .{u.allocator});
+        if (std.mem.indexOf(u8, bz, want) == null and !(std.mem.eql(u8, u.allocator, "smp") and std.mem.indexOf(u8, bz, "zart_allocator") == null)) {
+            try ctx.err.print("warning: {s}/src/bridge.zig does not use allocator \"{s}\" from unit.json; run `zig-anything refresh {s}`\n", .{ u.port_dir, u.allocator, u.name });
+        }
+    } else |_| {}
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(ctx.arena, &.{ zigExe(ctx.env), "build", try std.fmt.allocPrint(ctx.arena, "-Doptimize={s}", .{optimize}) });
-    if (u.cpu) |cpu| {
-        // wasm32 has its own CPU models; "native" means nothing there.
-        if (l.target() == .native or std.mem.eql(u8, cpu, "baseline")) {
-            try argv.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "-Dcpu={s}", .{cpu}));
-        }
-    }
+    // wasm32 builds pick their own target; -Dcpu would replace it with the
+    // host's, so it only applies to native libraries.
+    if (u.cpu) |cpu| if (l.target() == .native) {
+        try argv.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "-Dcpu={s}", .{cpu}));
+    };
     const r = exec.run(ctx.arena, ctx.io, ctx.env, .{ .argv = argv.items, .cwd = u.port_dir }) catch |e| switch (e) {
         error.CommandNotFound => {
             try ctx.err.writeAll("error: cannot run zig (set ZIG or put zig on PATH)\n");

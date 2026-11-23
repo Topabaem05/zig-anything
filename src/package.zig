@@ -41,7 +41,7 @@ pub fn cmdPackage(ctx: Ctx, args: []const []const u8) !u8 {
     // unit.json or --cpu says otherwise.
     var bu = u;
     bu.cpu = a.get("cpu") orelse u.cpu orelse "baseline";
-    if (std.mem.eql(u8, bu.cpu.?, "native")) {
+    if (lu.lang.target() == .native and std.mem.eql(u8, bu.cpu.?, "native")) {
         try ctx.err.writeAll("warning: cpu \"native\" builds for this machine only; the package may crash on older CPUs\n");
     }
     if (!a.has("no-build") and !try unitcmd.buildPort(ctx, bu, lu.lang, unitcmd.optimizeFor(u, "ReleaseSafe"))) return 1;

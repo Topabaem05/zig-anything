@@ -54,14 +54,15 @@ Run the original on generated edge cases (and optional inputs) twice and save th
 
 ## `build`
 
-CLI: `zig-anything build <unit> [--optimize …]`
+CLI: `zig-anything build <unit> [--optimize …] [--cpu …]`
 
 Build the Zig port (shared library, or wasm for JS units).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `unit` | string | yes | Unit name (or path to its unit.json). |
-| `optimize` | string |  | Debug, ReleaseSafe (default), ReleaseFast or ReleaseSmall. |
+| `optimize` | string |  | Debug, ReleaseSafe (default, or unit.json optimize), ReleaseFast or ReleaseSmall. |
+| `cpu` | string |  | CPU model: native (default, or unit.json cpu), baseline, x86_64_v3, apple_m1, ... |
 
 ## `diff`
 
@@ -107,12 +108,30 @@ Compare original and port on fresh random inputs.
 
 CLI: `zig-anything bench <unit> [--min-ms …]`
 
-Time original and port per call, bridge included, and give a verdict.
+Time original and port per call, bridge included, and give a verdict. Also measures memory: allocations per call and peak native bytes of the port (za_stats), and the host heap (Python bytes, Ruby objects).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `unit` | string | yes | Unit name (or path to its unit.json). |
 | `min_ms` | integer |  | Minimum time per function and side (default 200). |
+
+## `tune`
+
+CLI: `zig-anything tune <unit> [--goal …] [--optimize …] [--cpu …] [--allocator …] [--repeat …] [--noise …] [--min-ms …] [--apply]`
+
+Build the port with each optimize mode, CPU model (baseline, native, x86-64 levels, apple_m1, ...) and allocator (smp, c, page); keep the builds that still match the recording; time and measure each; pick the best for a goal. Ties within the noise go to the safest, most portable build.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `unit` | string | yes | Unit name (or path to its unit.json). |
+| `goal` | string |  | speed (default), memory or size. |
+| `optimize` | string |  | Comma list (default ReleaseSafe,ReleaseFast,ReleaseSmall). |
+| `cpu` | string |  | Comma list of CPU models (default baseline,native, plus x86_64_v3 on AVX2 machines). |
+| `allocator` | string |  | Comma list (default smp,c). |
+| `repeat` | integer |  | Bench runs per build; the fastest counts (default 3). |
+| `noise` | integer |  | Percent treated as a tie (default 5). |
+| `min_ms` | integer |  | Minimum time per function and side (default 100). |
+| `apply` | boolean |  | Save the pick to unit.json and leave the port built with it. |
 
 ## `report`
 
@@ -127,7 +146,7 @@ Write REPORT.md and card.svg from the last diff, gate and bench.
 
 ## `package`
 
-CLI: `zig-anything package <unit> [--out …] [--name …] [--version …] [--force]`
+CLI: `zig-anything package <unit> [--out …] [--name …] [--version …] [--cpu …] [--force]`
 
 Make an installable Python (pyproject) or npm package of a verified port: wrapper, built library, and for Python the original as the fallback.
 
@@ -137,6 +156,7 @@ Make an installable Python (pyproject) or npm package of a verified port: wrappe
 | `out` | string |  | Output folder (default dist/<unit>-zig). |
 | `name` | string |  | Package name (default <unit>-zig). |
 | `version` | string |  | Package version (default 0.1.0). |
+| `cpu` | string |  | CPU model for the library (default: unit.json cpu, else baseline so it runs on any CPU of the arch). |
 | `force` | boolean |  | Package even without a passing diff. |
 
 ## `enable`

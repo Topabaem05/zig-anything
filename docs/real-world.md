@@ -74,6 +74,22 @@ JSON 대신 이진 형식이나 언어별 네이티브 확장이 필요하다.
 
 이 컨테이너는 Python이 일반 개발 머신보다 느리게 돈다. 절대값보다 비율을 본다.
 
+## 빌드 설정과 메모리 (`tune`)
+
+2026-11-23, 같은 컨테이너(x86_64 Emerald Rapids), `tune --min-ms 50`. 모든 조합이 기록과
+일치했다(colorsys 1182/1182, jskit 866/866, textkit 100/100).
+
+| 유닛 | 관찰 |
+|---|---|
+| textkit (Python) | 18개 조합의 호출당 시간이 5.9~10.7 µs. 같은 설정을 다시 재도 이만큼 흔들린다. 브리지가 지배한다. |
+| jskit (JS, wasm) | ReleaseFast 2.7 µs, ReleaseSmall 3.3 µs, ReleaseSafe 4.4 µs. wasm 크기 999 KiB → 79 KiB(Small). |
+| colorsys (Python) | 네이티브 피크 1124 B, 호출당 할당 0.02(arena 재사용). `page` 할당자는 1418 B, 할당 0.04로 더 나쁘다. |
+| 라이브러리 크기 | ReleaseSafe 약 3.8 MiB, ReleaseFast 약 1.5 MiB, ReleaseSmall 약 95 KiB. |
+
+결론: 작은 함수에서는 CPU 모델과 할당자의 차이가 잡음보다 작다. 그래서 `tune`은 잡음 안의
+동점을 baseline·ReleaseSafe·smp 쪽으로 정한다. 크기가 중요하면 `--goal size`(ReleaseSmall)가
+분명히 이긴다. 속도 차이를 보려면 한 호출이 수 µs 이상 일하는 단위로 포트한다.
+
 ## 픽스처에서 잡힌 실제 차이
 
 * `tcli`(app 모드): `--traps`가 만든 빈 파일 이름·아주 긴 파일 이름에서 Python 원본이

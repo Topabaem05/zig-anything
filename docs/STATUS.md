@@ -16,6 +16,7 @@
 | Go unit | `gokit.go` | 849/849, Go 호출자가 생성 래퍼 사용 |
 | Java unit | `TextOps.java` (JNI) | 842/842, Java 호출자가 생성 래퍼 사용 |
 | gate / fuzz / bench / report | colorsys, shellwords, gokit, textops | gate 통과, stub·미기록 오류 경로에서 실패 확인 |
+| bench 메모리 / tune | colorsys | `za_stats` 값이 bench.json에 있음, `tune --apply`가 고른 설정을 저장, 틀린 포트는 어떤 빌드도 고르지 않음 |
 | go / mcp / setup | textkit, 임시 HOME | 0/890 → 890/890 → enable, MCP 19개 이상 도구, setup 되돌림 |
 
 모든 언어에서 돌연변이(일부러 넣은 버그 하나)가 그 함수에서만 불일치로 잡히는 것을 확인한다.
@@ -24,11 +25,16 @@
 
 * GitHub Actions: 워크플로는 있지만 이 저장소에서는 작업이 단계 실행 전에 실패한다(계정·저장소
   Actions 설정 문제로 보인다). 위 결과는 로컬 Linux에서 얻었다.
-* macOS: 크로스 컴파일만 확인했다. Windows: 크로스 컴파일만, 드라이버의 fork와 POSIX 경로는
-  Windows에서 동작하지 않는다.
+* macOS: 크로스 컴파일만 확인했다. 포트 라이브러리는 aarch64-macos(`apple_m1`, `apple_m3`)와
+  x86_64-macos(`x86_64_v3`)로 빌드된다. 하지만 Apple Silicon 실기에서 시간을 잰 적은 없다.
+  Windows: 크로스 컴파일만, 드라이버의 fork와 POSIX 경로는 Windows에서 동작하지 않는다.
+* CPU별 속도: `tune`으로 x86-64 레벨과 `native`를 비교할 수 있다. 이 컨테이너(x86_64,
+  Emerald Rapids)의 작은 유닛에서는 설정 간 차이가 측정 잡음보다 작았다. 호출당 시간의 대부분이
+  JSON 브리지이기 때문이다. 계산이 큰 함수에서만 CPU 모델 차이가 보일 것이다(미측정).
 * 실제 코딩 에이전트(claude/codex CLI)로 `go --agent`를 돌린 시험은 없다. `--agent-cmd`
   시뮬레이션으로만 확인했다.
-* `bench`: Python, C, JS, Ruby만. Go와 Java는 아직 없다.
+* `bench`, `tune`의 측정: Python, C, JS, Ruby만. Go와 Java는 아직 없다(`tune`은 빌드와
+  일치만 확인한다).
 * `enable`: Python, JS(`export function`만), Ruby. C·Go·Java는 래퍼를 링크하거나 import해서
   전환한다.
 
