@@ -631,6 +631,10 @@ pub fn cmdEnable(ctx: Ctx, args: []const []const u8) !u8 {
         return 1;
     }
     lang_mod.enable(ctx.arena, ctx.io, ctx.env, lu.lang, lu.unit) catch |e| switch (e) {
+        error.NotRebindable => {
+            try ctx.err.print("error: enable needs `export function` declarations in {s}; `export const` bindings cannot be reassigned. Import {s} instead.\n", .{ lu.unit.source, lu.unit.wrapper });
+            return 2;
+        },
         error.AlreadyEnabled => {
             try ctx.out.print("{s} is already enabled in {s}\n", .{ lu.unit.name, lu.unit.source });
             return 0;

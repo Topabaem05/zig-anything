@@ -32,6 +32,8 @@ pub const Function = struct {
     returns: []const u8 = "any",
     /// C units: declared C return type.
     creturns: ?[]const u8 = null,
+    /// JS units: "function" (rebindable by enable), "const", "let".
+    kind: ?[]const u8 = null,
     line: u32 = 0,
 };
 
