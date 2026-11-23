@@ -253,4 +253,7 @@ test {
     _ = @import("record.zig");
     _ = @import("replay.zig");
     _ = @import("runner.zig");
+    _ = @import("value.zig");
+    _ = @import("gen.zig");
+    _ = @import("runtime/zart.zig");
 }
