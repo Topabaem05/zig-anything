@@ -53,6 +53,8 @@ fn fingerprint(io: Io, name: []const u8) u64 {
 }
 
 pub fn buildZig(arena: Allocator, u: unit_mod.Unit, target: Target) ![]u8 {
+    // C units export the original symbols straight from port.zig.
+    const root = if (std.mem.eql(u8, u.lang, "c")) "src/port.zig" else "src/bridge.zig";
     const lib_step = switch (target) {
         .native =>
         \\    const lib = b.addLibrary(.{ .name = "__LIB__", .linkage = .dynamic, .root_module = mod });
@@ -77,7 +79,7 @@ pub fn buildZig(arena: Allocator, u: unit_mod.Unit, target: Target) ![]u8 {
         \\    const target = b.standardTargetOptions(.{ .default_target = __TARGET__ });
         \\    const optimize = b.standardOptimizeOption(.{});
         \\    const mod = b.createModule(.{
-        \\        .root_source_file = b.path("src/bridge.zig"),
+        \\        .root_source_file = b.path("__ROOT__"),
         \\        .target = target,
         \\        .optimize = optimize,
         \\    });
@@ -97,6 +99,7 @@ pub fn buildZig(arena: Allocator, u: unit_mod.Unit, target: Target) ![]u8 {
     var s = try std.mem.replaceOwned(u8, arena, tmpl, "__LIBSTEP__", lib_step);
     s = try std.mem.replaceOwned(u8, arena, s, "__TARGET__", default_target);
     s = try std.mem.replaceOwned(u8, arena, s, "__LIB__", u.lib_base);
+    s = try std.mem.replaceOwned(u8, arena, s, "__ROOT__", root);
     return std.mem.replaceOwned(u8, arena, s, "__UNIT__", u.name);
 }
 
@@ -138,8 +141,46 @@ pub fn bridgeZig(arena: Allocator, u: unit_mod.Unit) ![]u8 {
     return out.toOwnedSlice(arena);
 }
 
+/// C stub: `export fn` with the original C signature for each function.
+fn portZigC(arena: Allocator, u: unit_mod.Unit) ![]u8 {
+    const cdecl = @import("cdecl.zig");
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena,
+        \\//! Zig port of {s} (unit "{s}"), a drop-in for the C functions.
+        \\//!
+        \\//! Every function keeps its C name and signature (`export fn`), so a
+        \\//! program can link lib{s} instead of the original object. The
+        \\//! recording checks return values and crashes (crash:SEGV, ...).
+        \\//! Run `zig-anything diff {s}` to compare.
+        \\
+        \\const std = @import("std");
+        \\
+    , .{ u.source, u.name, u.lib_base, u.name });
+    for (u.functions) |f| {
+        try out.print(arena, "\n/// {s} {s}(", .{ f.creturns orelse "int", f.name });
+        for (f.params, 0..) |p, i| {
+            if (i > 0) try out.appendSlice(arena, ", ");
+            try out.print(arena, "{s} {s}", .{ p.ctype orelse "int", p.name });
+        }
+        try out.appendSlice(arena, ")");
+        if (f.line > 0) try out.print(arena, "  ({s}:{d})", .{ u.source, f.line });
+        try out.print(arena, "\npub export fn {f}(", .{std.zig.fmtId(f.name)});
+        for (f.params, 0..) |p, i| {
+            if (i > 0) try out.appendSlice(arena, ", ");
+            const ct = cdecl.mapType(p.ctype orelse "int") orelse return error.UnsupportedCType;
+            try out.print(arena, "{f}: {s}", .{ std.zig.fmtId(p.name), ct.zig });
+        }
+        const rt = cdecl.mapType(f.creturns orelse "int") orelse return error.UnsupportedCType;
+        try out.print(arena, ") callconv(.c) {s} {{\n", .{rt.zig});
+        for (f.params) |p| try out.print(arena, "    _ = {f};\n", .{std.zig.fmtId(p.name)});
+        try out.appendSlice(arena, "    @panic(\"not ported yet\");\n}\n");
+    }
+    return out.toOwnedSlice(arena);
+}
+
 /// Stub port: every function returns error.NotImplementedError.
 pub fn portZig(arena: Allocator, u: unit_mod.Unit) ![]u8 {
+    if (std.mem.eql(u8, u.lang, "c")) return portZigC(arena, u);
     var out: std.ArrayList(u8) = .empty;
     try out.print(arena,
         \\//! Zig port of {s} (unit "{s}").

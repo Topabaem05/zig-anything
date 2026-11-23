@@ -289,4 +289,5 @@ test {
     _ = @import("lang.zig");
     _ = @import("unitcmd.zig");
     _ = @import("exec.zig");
+    _ = @import("cdecl.zig");
 }

@@ -52,6 +52,8 @@ pub const Unit = struct {
     lib_base: []const u8,
     /// Program that runs the driver (python3, node, ...).
     interpreter: []const u8,
+    /// C units: flags for compiling the original with `zig cc`.
+    cflags: []const []const u8 = &.{},
     count: u32 = 200,
     seed: u64 = 1,
     float_tolerance: f64 = 0,

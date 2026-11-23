@@ -124,7 +124,11 @@ pub fn driverCommand(ctx: Ctx, l: Lang, u: ?Unit) ![]const []const u8 {
 pub fn runDriver(ctx: Ctx, l: Lang, u: Unit, unit_json: []const u8, mode: []const u8, requests: []const u8, expect_lines: usize, extra_env: []const [2][]const u8) ![]const []const u8 {
     const prefix = try driverCommand(ctx, l, u);
     const argv = try std.mem.concat(ctx.arena, []const u8, &.{ prefix, &.{ mode, unit_json } });
-    const r = exec.run(ctx.arena, ctx.io, ctx.env, .{ .argv = argv, .stdin = requests, .env = extra_env }) catch |e| switch (e) {
+    const env = try std.mem.concat(ctx.arena, [2][]const u8, &.{ extra_env, &.{
+        .{ "ZIG_ANYTHING_ZIG", zigExe(ctx.env) },
+        .{ "ZIG_ANYTHING_LIB", try scaffold.libPath(ctx.arena, u, l.target()) },
+    } });
+    const r = exec.run(ctx.arena, ctx.io, ctx.env, .{ .argv = argv, .stdin = requests, .env = env }) catch |e| switch (e) {
         error.CommandNotFound => {
             try ctx.err.print("error: cannot run {s} (is it installed and on PATH?)\n", .{argv[0]});
             return error.Reported;
@@ -273,8 +277,10 @@ pub fn cmdBridge(ctx: Ctx, args: []const []const u8) !u8 {
         .wrapper = try lang_mod.wrapperPath(ctx.arena, l, port_dir, name),
         .lib_base = try std.fmt.allocPrint(ctx.arena, "za_{s}", .{name}),
         .interpreter = interpreter,
+        .cflags = if (l == .c) &.{ "-O2", "-ffp-contract=off", "-fno-strict-aliasing" } else &.{},
     };
     if (unit_mod.load(ctx.arena, ctx.io, p.unit_json)) |old| {
+        if (l == .c) u.cflags = old.unit.cflags;
         u.count = old.unit.count;
         u.seed = old.unit.seed;
         u.float_tolerance = old.unit.float_tolerance;
@@ -401,7 +407,7 @@ pub fn cmdRecord(ctx: Ctx, args: []const []const u8) !u8 {
     try Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = lu.paths.cases, .data = aw.written() });
     u.source_sha256 = try sourceSha(ctx, u);
     try unit_mod.save(ctx.arena, ctx.io, u);
-    try ctx.out.print("recorded {d} cases for {s} in {s} ({d} raise, {d} flaky)\n", .{ req.funcs.len, u.name, lu.paths.cases, errors, flaky });
+    try ctx.out.print("recorded {d} cases for {s} in {s} ({d} raise or crash, {d} flaky)\n", .{ req.funcs.len, u.name, lu.paths.cases, errors, flaky });
     return 0;
 }
 
