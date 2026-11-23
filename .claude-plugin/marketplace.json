@@ -1,0 +1,11 @@
+{
+  "name": "zig-anything",
+  "owner": { "name": "zig-anything maintainers" },
+  "plugins": [
+    {
+      "name": "zig-anything",
+      "source": "./",
+      "description": "Port code to Zig and prove it behaves the same."
+    }
+  ]
+}

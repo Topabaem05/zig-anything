@@ -1,0 +1,1 @@
+../../src/skill/SKILL.md

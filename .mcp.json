@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "zig-anything": {
+      "command": "zig-anything",
+      "args": ["mcp"]
+    }
+  }
+}

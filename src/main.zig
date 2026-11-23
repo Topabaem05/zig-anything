@@ -9,6 +9,9 @@ const replay = @import("replay.zig");
 const case = @import("case.zig");
 const unitcmd = @import("unitcmd.zig");
 const quality = @import("quality.zig");
+const agent = @import("agent.zig");
+const tools = @import("tools.zig");
+const mcp = @import("mcp.zig");
 
 pub const version = options.version;
 
@@ -33,6 +36,15 @@ const usage =
     \\  zig-anything fuzz <unit> [--cases N] [--seed S] [--time SECS] [--keep]
     \\  zig-anything bench <unit> [--min-ms N]          time original and port, bridge included
     \\  zig-anything report <unit> [--out DIR]          REPORT.md and card.svg
+    \\
+    \\Agents:
+    \\  zig-anything go <file> [--fn F]... [--agent claude|codex|gemini|opencode | --agent-cmd CMD] [--rounds N]
+    \\                                                  bridge, record, diff, gate, enable; TASK.md when the port needs work
+    \\  zig-anything mcp                                MCP server on stdio (tools = these commands)
+    \\  zig-anything setup [--agent A]... [--remove] [--dry-run]
+    \\                                                  register the MCP server and skill with coding agents
+    \\  zig-anything tools [--markdown]                 list the MCP tools
+    \\  zig-anything doctor                             check toolchains
     \\
     \\  zig-anything help
     \\  zig-anything --version
@@ -83,7 +95,7 @@ pub fn main(init: std.process.Init) !u8 {
     return code;
 }
 
-fn dispatch(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
+pub fn dispatch(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
     if (args.len == 0) {
         try out.writeAll(usage);
         return 0;
@@ -112,7 +124,19 @@ fn dispatch(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args:
         .{ "fuzz", quality.cmdFuzz },
         .{ "bench", quality.cmdBench },
         .{ "report", quality.cmdReport },
+        .{ "go", agent.cmdGo },
+        .{ "setup", agent.cmdSetup },
+        .{ "doctor", agent.cmdDoctor },
     };
+    if (eql(cmd, "mcp")) return mcp.serve(arena, io, env, version, dispatch);
+    if (eql(cmd, "tools")) {
+        if (args.len > 1 and eql(args[1], "--markdown")) {
+            try tools.writeMarkdown(arena, out);
+            return 0;
+        }
+        for (tools.all) |t| try out.print("{s:<16} {s}\n", .{ t.name, t.desc });
+        return 0;
+    }
     inline for (unit_cmds) |uc| {
         if (eql(cmd, uc[0])) return uc[1](ctx, rest);
     }
@@ -300,4 +324,7 @@ test {
     _ = @import("exec.zig");
     _ = @import("cdecl.zig");
     _ = @import("quality.zig");
+    _ = @import("tools.zig");
+    _ = @import("mcp.zig");
+    _ = @import("agent.zig");
 }

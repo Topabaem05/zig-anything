@@ -1,0 +1,247 @@
+//! One table describes every command. The MCP server (`zig-anything mcp`)
+//! and docs/tools.md are generated from it, so they cannot drift apart.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+pub const Kind = enum { string, integer, number, boolean, strings };
+
+pub const Param = struct {
+    /// MCP name (snake_case). The CLI flag is the same with `-` for `_`.
+    name: []const u8,
+    kind: Kind,
+    desc: []const u8,
+    required: bool = false,
+    /// Given as a positional CLI argument instead of a flag.
+    positional: bool = false,
+    /// The argv of the program to run, passed after `--`.
+    command: bool = false,
+};
+
+pub const Tool = struct {
+    name: []const u8,
+    cli: []const []const u8,
+    desc: []const u8,
+    params: []const Param = &.{},
+};
+
+const unit_p: Param = .{ .name = "unit", .kind = .string, .required = true, .positional = true, .desc = "Unit name (or path to its unit.json)." };
+const source_p: Param = .{ .name = "source", .kind = .string, .required = true, .positional = true, .desc = "Source file of the original (.py, .c, .js/.ts, .go, .rb, .java)." };
+const lang_p: Param = .{ .name = "lang", .kind = .string, .desc = "Language when the extension does not tell: python, c, js, go, ruby, java." };
+const fn_p: Param = .{ .name = "fn", .kind = .strings, .desc = "Only these functions (default: every portable one)." };
+
+pub const all = [_]Tool{
+    .{ .name = "analyze", .cli = &.{"analyze"}, .desc = "List the portable functions of a source file with parameter types, and risks (I/O, global state, nondeterminism) with file:line.", .params = &.{ source_p, lang_p } },
+    .{ .name = "bridge", .cli = &.{"bridge"}, .desc = "Create a unit: zig-anything/units/<unit>/unit.json, the Zig port project zig/<unit>/ (port.zig stubs, generated bridge) and the caller-facing wrapper. Refuses a non-empty port folder unless force.", .params = &.{
+        source_p,                                                                        fn_p,                                                                                                lang_p,
+        .{ .name = "name", .kind = .string, .desc = "Unit name (default: file stem)." }, .{ .name = "force", .kind = .boolean, .desc = "Regenerate the generated files; port.zig is kept." },
+    } },
+    .{ .name = "refresh", .cli = &.{"refresh"}, .desc = "Regenerate bridge.zig, zart.zig and the wrapper from unit.json (port.zig untouched).", .params = &.{unit_p} },
+    .{ .name = "record", .cli = &.{"record"}, .desc = "Run the original on generated edge cases (and optional inputs) twice and save the outcomes to cases.jsonl. Cases that differ between the runs are marked flaky.", .params = &.{
+        unit_p,
+        .{ .name = "count", .kind = .integer, .desc = "Generated cases per function (default 200)." },
+        .{ .name = "seed", .kind = .integer, .desc = "Generator seed (default 1)." },
+        .{ .name = "inputs", .kind = .string, .desc = "Extra inputs: JSONL with {\"fn\": name, \"args\": [...]} per line." },
+    } },
+    .{ .name = "build", .cli = &.{"build"}, .desc = "Build the Zig port (shared library, or wasm for JS units).", .params = &.{
+        unit_p,
+        .{ .name = "optimize", .kind = .string, .desc = "Debug, ReleaseSafe (default), ReleaseFast or ReleaseSmall." },
+    } },
+    .{ .name = "diff", .cli = &.{"diff"}, .desc = "Build the port and replay every recorded case through the wrapper callers use; list mismatches. Fails on a stale recording.", .params = &.{
+        unit_p,
+        .{ .name = "float_tolerance", .kind = .number, .desc = "Relative float tolerance (absolute below 1)." },
+        .{ .name = "ignore_key_order", .kind = .boolean, .desc = "Compare objects without key order." },
+        .{ .name = "messages", .kind = .boolean, .desc = "Compare error messages too (default: error types only)." },
+        .{ .name = "json", .kind = .boolean, .desc = "Machine-readable result." },
+        .{ .name = "max", .kind = .integer, .desc = "Mismatches to print (default 10)." },
+    } },
+    .{ .name = "gate", .cli = &.{"gate"}, .desc = "Check that a port is ready: fmt, no unsafe code or stubs in port.zig, every function present, port tests, ReleaseSafe build, fresh recording, all cases match, a recorded case for every error the port returns.", .params = &.{ unit_p, .{ .name = "json", .kind = .boolean, .desc = "Machine-readable result." } } },
+    .{ .name = "fuzz", .cli = &.{"fuzz"}, .desc = "Compare original and port on fresh random inputs.", .params = &.{
+        unit_p,
+        .{ .name = "cases", .kind = .integer, .desc = "Cases per function per round (default 200)." },
+        .{ .name = "seed", .kind = .integer, .desc = "Seed (default: random, printed)." },
+        .{ .name = "time", .kind = .integer, .desc = "Keep going for this many seconds." },
+        .{ .name = "keep", .kind = .boolean, .desc = "Append mismatching cases to the recording." },
+    } },
+    .{ .name = "bench", .cli = &.{"bench"}, .desc = "Time original and port per call, bridge included, and give a verdict.", .params = &.{ unit_p, .{ .name = "min_ms", .kind = .integer, .desc = "Minimum time per function and side (default 200)." } } },
+    .{ .name = "report", .cli = &.{"report"}, .desc = "Write REPORT.md and card.svg from the last diff, gate and bench.", .params = &.{ unit_p, .{ .name = "out", .kind = .string, .desc = "Output folder (default zig-anything/units/<unit>/report)." } } },
+    .{ .name = "enable", .cli = &.{"enable"}, .desc = "Route callers of the original (Python, JS, Ruby) to the port with one marked block; refuses until the last diff passed.", .params = &.{ unit_p, .{ .name = "force", .kind = .boolean, .desc = "Enable even without a passing diff." } } },
+    .{ .name = "disable", .cli = &.{"disable"}, .desc = "Remove exactly the block that enable added.", .params = &.{unit_p} },
+    .{ .name = "go", .cli = &.{"go"}, .desc = "Run the whole loop for a source file: bridge, record, diff, and gate + enable once the port matches. Stops at waiting_for_port with TASK.md when the port still needs work.", .params = &.{
+        source_p,                                                   fn_p,                                                                   lang_p,
+        .{ .name = "name", .kind = .string, .desc = "Unit name." }, .{ .name = "no_enable", .kind = .boolean, .desc = "Stop after gate." },
+    } },
+    .{ .name = "app_record", .cli = &.{ "app", "record" }, .desc = "Whole-app mode: run a CLI program on every input twice in a sandbox and record stdout, stderr, exit status and written files.", .params = &.{
+        .{ .name = "command", .kind = .strings, .required = true, .command = true, .desc = "The original program and its fixed arguments, e.g. [\"python3\", \"app.py\"]." },
+        .{ .name = "inputs", .kind = .string, .desc = "inputs.jsonl (default <out>/inputs.jsonl)." },
+        .{ .name = "out", .kind = .string, .desc = "Recording folder (default zig-anything)." },
+        .{ .name = "traps", .kind = .boolean, .desc = "Add trap variants of every input." },
+        .{ .name = "timeout", .kind = .integer, .desc = "Seconds per run (default 30)." },
+        .{ .name = "normalize", .kind = .strings, .desc = "Normalizers: built-in names or name=regex." },
+        .{ .name = "env", .kind = .strings, .desc = "Environment for every run: KEY or KEY=VALUE." },
+    } },
+    .{ .name = "app_replay", .cli = &.{ "app", "replay" }, .desc = "Whole-app mode: run every recorded case against another build and report mismatches.", .params = &.{
+        .{ .name = "command", .kind = .strings, .required = true, .command = true, .desc = "The program to check, e.g. [\"./zig-out/bin/app\"]." },
+        .{ .name = "out", .kind = .string, .desc = "Recording folder (default zig-anything)." },
+        .{ .name = "case", .kind = .strings, .desc = "Only these cases." },
+        .{ .name = "timeout", .kind = .integer, .desc = "Seconds per run." },
+        .{ .name = "json", .kind = .boolean, .desc = "Machine-readable result." },
+    } },
+    .{ .name = "app_front_door", .cli = &.{ "app", "front-door" }, .desc = "Whole-app mode: create a Zig program that forwards every command to the original (100% fallback), as the start of a step-by-step port.", .params = &.{
+        .{ .name = "command", .kind = .strings, .required = true, .command = true, .desc = "The original program and its fixed arguments." },
+        .{ .name = "out", .kind = .string, .desc = "Recording folder (default zig-anything)." },
+        .{ .name = "name", .kind = .string, .desc = "Program name (default app)." },
+    } },
+    .{ .name = "app_wire", .cli = &.{ "app", "wire" }, .desc = "Whole-app mode: mark subcommands as answered by Zig handlers in the front door.", .params = &.{
+        .{ .name = "commands", .kind = .strings, .required = true, .desc = "First arguments (subcommands) that the Zig front door now answers." },
+        .{ .name = "out", .kind = .string, .desc = "Recording folder (default zig-anything)." },
+    } },
+    .{ .name = "app_lift", .cli = &.{ "app", "lift" }, .desc = "Whole-app mode: copy the front door to a standalone Zig program without the fallback; refuses until replay passes with 0% fallback.", .params = &.{.{ .name = "out", .kind = .string, .desc = "Recording folder (default zig-anything)." }} },
+    .{ .name = "doctor", .cli = &.{"doctor"}, .desc = "Show which toolchains are available (zig, python3, node, go, ruby, java)." },
+};
+
+pub fn flagName(arena: Allocator, name: []const u8) ![]const u8 {
+    const out = try arena.dupe(u8, name);
+    for (out) |*c| if (c.* == '_') {
+        c.* = '-';
+    };
+    return out;
+}
+
+/// Turns MCP arguments into CLI arguments for `tool`.
+pub fn toArgv(arena: Allocator, tool: Tool, args: ?std.json.Value) ![]const []const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, tool.cli);
+    var command: ?[]const std.json.Value = null;
+    const obj = if (args) |a| (if (a == .object) a.object else null) else null;
+    for (tool.params) |p| {
+        const v = if (obj) |o| o.get(p.name) else null;
+        if (v == null or v.? == .null) {
+            if (p.required) return error.MissingArgument;
+            continue;
+        }
+        const val = v.?;
+        if (p.command) {
+            if (val != .array) return error.BadArgument;
+            command = val.array.items;
+            continue;
+        }
+        const flag = try std.fmt.allocPrint(arena, "--{s}", .{try flagName(arena, p.name)});
+        switch (p.kind) {
+            .boolean => {
+                if (val != .bool) return error.BadArgument;
+                if (val.bool) try argv.append(arena, flag);
+            },
+            .strings => {
+                const items: []const std.json.Value = if (val == .array) val.array.items else &.{val};
+                for (items) |it| {
+                    if (it != .string) return error.BadArgument;
+                    if (!p.positional) try argv.append(arena, flag);
+                    try argv.append(arena, it.string);
+                }
+            },
+            else => {
+                const s = switch (val) {
+                    .string => |x| x,
+                    .integer => |x| try std.fmt.allocPrint(arena, "{d}", .{x}),
+                    .float => |x| try std.fmt.allocPrint(arena, "{d}", .{x}),
+                    else => return error.BadArgument,
+                };
+                if (!p.positional) try argv.append(arena, flag);
+                try argv.append(arena, s);
+            },
+        }
+    }
+    if (command) |c| {
+        try argv.append(arena, "--");
+        for (c) |it| {
+            if (it != .string) return error.BadArgument;
+            try argv.append(arena, it.string);
+        }
+    }
+    return argv.items;
+}
+
+/// JSON Schema of a tool's arguments.
+pub fn writeSchema(w: *Io.Writer, tool: Tool) !void {
+    try w.writeAll("{\"type\":\"object\",\"properties\":{");
+    for (tool.params, 0..) |p, i| {
+        if (i > 0) try w.writeByte(',');
+        try std.json.Stringify.encodeJsonString(p.name, .{}, w);
+        try w.writeAll(":{");
+        switch (p.kind) {
+            .strings => try w.writeAll("\"type\":\"array\",\"items\":{\"type\":\"string\"}"),
+            else => try w.print("\"type\":\"{s}\"", .{@tagName(p.kind)}),
+        }
+        try w.writeAll(",\"description\":");
+        try std.json.Stringify.encodeJsonString(p.desc, .{}, w);
+        try w.writeByte('}');
+    }
+    try w.writeAll("},\"required\":[");
+    var n: usize = 0;
+    for (tool.params) |p| if (p.required) {
+        if (n > 0) try w.writeByte(',');
+        try std.json.Stringify.encodeJsonString(p.name, .{}, w);
+        n += 1;
+    };
+    try w.writeAll("]}");
+}
+
+/// docs/tools.md
+pub fn writeMarkdown(arena: Allocator, w: *Io.Writer) !void {
+    try w.writeAll(
+        \\# Tools
+        \\
+        \\Every command is available on the command line and as an MCP tool
+        \\(`zig-anything mcp`, stdio). This file is generated by
+        \\`zig-anything tools --markdown`; CI checks that it is current.
+        \\
+        \\
+    );
+    for (all) |t| {
+        try w.print("## `{s}`\n\nCLI: `zig-anything", .{t.name});
+        for (t.cli) |c| try w.print(" {s}", .{c});
+        for (t.params) |p| {
+            if (p.positional) try w.print(" <{s}>", .{p.name});
+        }
+        for (t.params) |p| {
+            if (p.positional or p.command) continue;
+            try w.print(" [--{s}{s}]", .{ try flagName(arena, p.name), if (p.kind == .boolean) "" else " …" });
+        }
+        for (t.params) |p| if (p.command) try w.writeAll(" -- <command…>");
+        try w.print("`\n\n{s}\n\n", .{t.desc});
+        if (t.params.len == 0) continue;
+        try w.writeAll("| Argument | Type | Required | Description |\n|---|---|---|---|\n");
+        for (t.params) |p| {
+            const ty = switch (p.kind) {
+                .strings => "string[]",
+                else => @tagName(p.kind),
+            };
+            try w.print("| `{s}` | {s} | {s} | {s} |\n", .{ p.name, ty, if (p.required) "yes" else "", p.desc });
+        }
+        try w.writeByte('\n');
+    }
+}
+
+test "MCP arguments become CLI arguments" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"unit":"colorsys","float_tolerance":1e-9,"ignore_key_order":true,"messages":false}
+    , .{});
+    const argv = try toArgv(a, all[5], args);
+    const want = [_][]const u8{ "diff", "colorsys", "--float-tolerance", "0.000000001", "--ignore-key-order" };
+    try std.testing.expectEqual(want.len, argv.len);
+    for (want, argv) |x, y| try std.testing.expectEqualStrings(x, y);
+
+    const rec = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"command":["python3","app.py"],"traps":true,"normalize":["uuid","pid=pid \\d+"]}
+    , .{});
+    const argv2 = try toArgv(a, all[13], rec);
+    const want2 = [_][]const u8{ "app", "record", "--traps", "--normalize", "uuid", "--normalize", "pid=pid \\d+", "--", "python3", "app.py" };
+    try std.testing.expectEqual(want2.len, argv2.len);
+    for (want2, argv2) |x, y| try std.testing.expectEqualStrings(x, y);
+    try std.testing.expectError(error.MissingArgument, toArgv(a, all[5], null));
+}

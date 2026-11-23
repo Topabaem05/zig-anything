@@ -1,0 +1,14 @@
+{
+  "name": "zig-anything",
+  "version": "0.1.0",
+  "description": "Port code to Zig and prove it behaves the same: record the original, check the Zig port case by case, then switch callers over.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/topabaem05/zig-anything",
+  "keywords": ["zig", "port", "rewrite", "testing", "mcp"],
+  "mcpServers": {
+    "zig-anything": {
+      "command": "zig-anything",
+      "args": ["mcp"]
+    }
+  }
+}
