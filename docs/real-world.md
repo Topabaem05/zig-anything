@@ -1,0 +1,67 @@
+# 실사례
+
+표준 라이브러리 모듈 두 개를 끝까지 옮겼다. 둘 다 e2e 시험이 원본을 그 자리에서
+복사해 처음부터 다시 검증한다(`zig build e2e-python`, `zig build e2e-ruby`).
+측정 환경: Linux x86_64, Python 3.13.18, Ruby 3.3.6, Zig 0.17.1, 2026-11-23.
+
+## CPython `colorsys` (Python → Zig)
+
+* 원본: `Lib/colorsys.py`, 함수 6개(`rgb_to_yiq`, `yiq_to_rgb`, `rgb_to_hls`,
+  `hls_to_rgb`, `rgb_to_hsv`, `hsv_to_rgb`). 포트: `tests/fixtures/colorsys/port.zig`.
+* 기록: 생성 1176케이스 + 오류 경로 입력 6개 = **1182/1182 일치**. `gate` 통과,
+  `fuzz` 576케이스 불일치 0.
+* 포트가 지켜야 했던 Python 규칙:
+  * 인자가 int인지 float인지 유지한다. `max()`는 원래 객체를 돌려주므로 int 입력이
+    int 결과를 낸다(`hls_to_rgb(2, 100, -2147483648)`의 첫 값은 int).
+  * `x / 0.0`도 `ZeroDivisionError`다(IEEE inf가 아니다).
+  * float `%`는 나누는 수의 부호를 따른다(`-0.25 % 1.0 == 0.75`).
+  * `int(nan)`은 `ValueError`, `int(inf)`는 `OverflowError`.
+  * `int(h*6.0) % 6`은 1e300 같은 값에서도 정확해야 한다(큰 정수 나머지).
+* 도구가 찾은 것: 처음 기록에는 `ZeroDivisionError`와 `TypeError` 케이스가 없었다.
+  포트는 둘 다 낼 수 있어서 `gate`의 `error-paths` 규칙이 실패했다. 그 경로에 닿는
+  입력(`tests/fixtures/colorsys/inputs.jsonl`)을 더해 통과시켰다.
+* 속도(호출당, 브리지 포함):
+
+  | 함수 | 원본 | 포트 |
+  |---|---:|---:|
+  | `rgb_to_hsv` | 408 ns | 13.9 µs |
+  | `hls_to_rgb` | 676 ns | 15.9 µs |
+
+  판정: **"port a bigger unit"**. 함수 하나가 수백 ns인데 JSON 브리지가 호출당 약
+  4 µs(Zig 쪽 `za_call`) + 9 µs(Python 래퍼)를 쓴다. 이 모듈은 동작 증명의 사례이고,
+  속도를 위해서라면 이 함수들을 부르는 더 큰 코드를 옮겨야 한다.
+
+## Ruby `shellwords` (Ruby → Zig)
+
+* 원본: `lib/shellwords.rb`, 함수 3개(`shellsplit`, `shellescape`, `shelljoin`).
+  포트: `tests/fixtures/shellwords/port.zig`. 매개변수 타입은 unit.json에서 직접
+  정했다(원본에 타입 주석이 없다).
+* 기록: **494/494 일치**, 짝 없는 따옴표의 `ArgumentError` 포함. `gate` 통과.
+* 포트가 지켜야 했던 Ruby 규칙:
+  * 정규식 `\s`는 ASCII 공백 6개뿐이다(U+00A0, U+3000은 단어의 일부).
+  * 따옴표 밖의 `\<문자>`는 역슬래시를 지우지만, 줄바꿈 앞의 역슬래시는 남는다.
+    치환 정규식 `/\\(.)/`에 `/m`이 없어서 `.`이 줄바꿈과 맞지 않기 때문이다.
+  * 큰따옴표 안에서는 `\$ \` \" \\ \<줄바꿈>`만 역슬래시를 잃는다.
+  * 이스케이프는 바이트가 아니라 문자 단위다(`é` → `\é`).
+* 도구가 찾은 것:
+  * 처음 생성기 말뭉치에 따옴표·역슬래시가 없어 오류 경로가 기록되지 않았다.
+    말뭉치에 shell 함정 문자열을 더했다.
+  * `enable` 첫 시도에서 `Shellwords.split`이 포트로 가지 않았다. Ruby의 `alias`는
+    원래 메서드 본문에 묶이기 때문이다. strict 모드 시험(라이브러리 경로를 지우면 실패해야
+    한다)이 이를 잡았고, 래퍼가 별칭도 감싸도록 고쳤다.
+  * `String.new`가 ASCII-8BIT 문자열을 만들어 결과 인코딩이 섞였다. Ruby에서 ASCII만
+    든 binary 문자열은 같은 UTF-8 문자열과 같다고 보므로 코덱도 그렇게 정했다.
+* 속도: `shellsplit` 원본 5.1 µs, 포트 18.0 µs. 판정은 같다(브리지 비용이 크다).
+
+## 픽스처에서 잡힌 실제 차이
+
+* `tcli`(app 모드): `--traps`가 만든 빈 파일 이름·아주 긴 파일 이름에서 Python 원본이
+  traceback으로 죽었다. 원본에 쓰기 오류 처리를 넣고 포트도 같게 했다.
+* `textkit`(Python): Python 3.12+의 `sum()`은 float를 Neumaier 보정 합으로 더한다.
+  단순 합으로 바꾼 돌연변이는 `mean`에서만 잡힌다.
+* `jskit`(TS): `Math.trunc(-0.5)`는 `-0`, `s.length`는 UTF-16 단위, JS `\s`는 U+FEFF를
+  포함한다.
+* `gokit`(Go): `strings.Fields`의 공백 집합, `MinInt64 / -1`은 패닉 없이 감싼다,
+  0으로 나누면 `runtime error: integer divide by zero` 패닉.
+* `TextOps`(Java): `Math.floorMod`, int 덧셈 오버플로, UTF-16 회문, `String.trim()`은
+  U+0020 이하 문자를 모두 지운다.

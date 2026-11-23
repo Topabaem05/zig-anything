@@ -2,35 +2,36 @@
 
 **앱을 Zig로 다시 쓰고, 동작이 같음을 증명한다.**
 
-zig-anything은 기존 프로그램이 실제로 하는 일을 기록하고, Zig로 옮긴 프로그램을 그
-기록과 대조한다. 모든 케이스가 일치할 때만 전환한다. 코드를 번역하지는 않는다.
-옮기는 일은 사람이나 코딩 에이전트가 하고, zig-anything은 "같은가?"에 답한다.
+zig-anything은 기존 코드가 실제로 하는 일을 기록하고, Zig로 옮긴 코드를 그 기록과
+케이스마다 대조한다. 모든 케이스가 일치하고 관문(gate)을 통과할 때만 호출자를 Zig
+포트로 전환한다. 코드를 번역하지는 않는다. 옮기는 일은 사람이나 코딩 에이전트가 하고,
+zig-anything은 "같은가?"에 답한다. 도구 자체도 Zig로 썼고 외부 의존이 없다.
 
 > 이 프로젝트는 [erkamyaman/rust-anything](https://github.com/erkamyaman/rust-anything)의
 > 설계 개념(record → port → check → lift)을 참조해 Zig용으로 새로 만든 것이다.
 > 그 프로젝트, Zig Software Foundation과 관계가 없다.
 
-**English summary.** zig-anything records what an existing program does and checks a Zig
-rewrite against that recording, case by case. It is written in Zig with no dependencies.
-Today it supports whole-program (CLI) mode: `app record` and `app replay`.
-Function-level ports for Python, C and JS/TS are on the roadmap.
+**English summary.** zig-anything records what existing code does and checks a Zig
+rewrite against that recording, case by case, before callers switch over. It works on
+single functions (Python, C, TypeScript/JavaScript, Go, Ruby, Java) and on whole CLI or
+HTTP programs. It ships as one dependency-free Zig binary with an MCP server and an
+agent skill. See [docs/real-world.md](docs/real-world.md) for verified ports of
+CPython's `colorsys` and Ruby's `shellwords`.
 
-## 상태
+## 무엇을 할 수 있나
 
-| 단계 | 상태 |
-|---|---|
-| M0 골격·CI·픽스처 | 완료 |
-| M1 whole-app 기록 (`app record`) | 완료 |
-| M2 whole-app 대조 (`app replay`, 보고서) | 완료 |
-| M3 unit 모드 핵심 (값 코덱, 엣지 케이스 생성기, C ABI 런타임) | 예정 |
-| M4–M6 Python · C · TS/JS 브리지 | 예정 |
-| M7 gate · fuzz · bench · report | 예정 |
-| M8 `go`, MCP 서버, 에이전트 setup | 예정 |
-| M9 front door · wire · lift · HTTP | 예정 |
-| M10 Go · Ruby · Java | 예정 |
-| M11 릴리스 · 실사례 | 예정 |
+| 모드 | 대상 | 원본 기록 | 포트 연결 |
+|---|---|---|---|
+| unit | Python 모듈 함수 | Python 드라이버 | ctypes 래퍼, `enable`로 원본 파일에 연결 |
+| unit | C 함수 | `zig cc`로 빌드, 호출마다 fork (크래시도 기록) | 같은 심볼의 `export fn`, 링크만 바꾸면 된다 |
+| unit | TypeScript/JavaScript | Node 드라이버 (`.ts` 바로 실행) | wasm32 모듈, `enable`로 `export function` 재지정 |
+| unit | Go 패키지 함수 | 생성된 Go 드라이버 | 원래 서명의 타입 있는 cgo 래퍼 `zigport` |
+| unit | Ruby 모듈 함수 | Ruby 드라이버 | Fiddle 래퍼, `enable`로 별칭까지 prepend |
+| unit | Java static 메서드 | 생성된 Java 드라이버 | 원래 서명의 `zigport.ZigPort` (JNI) |
+| app | CLI 프로그램 | 샌드박스에서 두 번 실행 | front door → wire → lift |
+| app | HTTP 서버 | 요청을 두 번 보냄 | 대상 서버를 띄워 대조 |
 
-자세한 계획은 Linear 프로젝트 "zig-anything"의 마일스톤 ZA-M0 … ZA-M11에 있다.
+모든 언어 브리지의 바탕은 Zig가 내보내는 C ABI 하나(`za_call`)다.
 
 ## 설치
 
@@ -40,72 +41,126 @@ Zig 0.17.1이 필요하다.
 zig build -Doptimize=ReleaseSafe
 ```
 
-바이너리는 `zig-out/bin/zig-anything`이다. 다른 플랫폼용은 `-Dtarget=aarch64-macos`
-처럼 크로스 컴파일한다.
+바이너리는 `zig-out/bin/zig-anything`이다. 태그를 달면 릴리스 워크플로가 Linux,
+macOS, Windows(x86_64, aarch64)용 바이너리와 SHA256SUMS를 만든다. 언어별 도구가
+있는지 확인한다.
 
-## 빠른 시작: CLI 앱 하나 옮기기
+```bash
+zig-anything doctor
+```
 
-1. 입력을 쓴다. 한 줄에 JSON 하나 (`docs/case-format.md` 참고).
+## 빠른 시작: 함수 단위 (unit 모드)
 
-   ```json
-   {"name":"div-neg","args":["div","-7","2"]}
-   {"name":"words","args":["words"],"stdin":"the cat and the hat\n"}
-   ```
-
-2. 원본을 기록한다. 케이스마다 두 번 실행해서, 실행마다 바뀌는 값은 와일드카드로 바꾼다.
+1. 유닛을 만든다. 함수, 매개변수 타입, 위험 요소(I/O, 전역 상태, 비결정성)를 보여 준다.
 
    ```bash
-   zig-anything app record --inputs inputs.jsonl --traps -- python3 tcli.py
+   zig-anything bridge colorsys.py
    ```
 
-3. Zig 포트를 쓴다 (사람 또는 에이전트).
-
-4. 포트를 기록과 대조한다.
+2. 원본을 기록한다. 타입에 맞는 엣지 케이스(NaN, ±inf, -0, 경계 정수, Unicode 함정,
+   따옴표·역슬래시)를 만들어 두 번 실행하고, 두 번 다르면 flaky로 표시한다. 오류
+   경로에 닿는 입력은 `--inputs`로 더한다.
 
    ```bash
-   zig-anything app replay -- ./zig-out/bin/tcli
+   zig-anything record colorsys --inputs inputs.jsonl
    ```
 
-   아래는 저장소의 `tcli` 픽스처에서 나눗셈을 일부러 틀리게 만든 포트(`tcli-bug`,
-   Python `//` 대신 절삭 나눗셈)를 대조한 실제 출력이다. 두 번째 실패는 `--traps`가
-   만든 케이스(`-7 // " 42 "`)에서 나왔다.
+3. `zig/colorsys/src/port.zig`를 쓴다(사람 또는 에이전트).
 
-   ```
-   FAIL div-neg: stdout line 1
-     expected: -4
-     actual:   -3
-   FAIL div-neg_trap2-space: stdout line 1
-     expected: -1
-     actual:   0
-   180/182 cases match (2 failed)
+4. 대조한다. 호출자가 쓰는 래퍼를 그대로 거친다.
+
+   ```bash
+   zig-anything diff colorsys
    ```
 
-   결과는 `zig-anything/replay-report.md`에도 쓴다. `--json`이면 기계용 결과를 낸다.
+5. 관문을 통과시키고, 무작위 입력으로 더 찾고, 속도를 본다.
 
-## 기록하는 것
+   ```bash
+   zig-anything gate colorsys
+   ```
 
-* stdout, stderr (텍스트는 패턴, 바이너리는 바이트 그대로)
-* 종료 코드, 신호, 시간 초과
-* 프로그램이 샌드박스 폴더에 쓴 파일
-* 비결정 값: 두 번 실행해서 다른 토큰은 `{{*}}`, 줄 수가 다르면 `...`
-* 정규화기: `timestamp`, `uuid` (기본), `epoch`, `hexaddr`, `--normalize 이름=정규식`
-* `--traps`: Unicode(ß, İ, ı, KELVIN SIGN, 이모지), 숫자(`-0`, `NaN`, `1e309`, `" 42 "`),
-  빈 값, 긴 값으로 바꾼 입력 변형
+   ```bash
+   zig-anything fuzz colorsys --time 30 --keep
+   ```
 
-## 기록하지 않는 것
+   ```bash
+   zig-anything bench colorsys
+   ```
 
-시간·메모리 성능, 동시성, 네트워크, 샌드박스 밖에 쓴 파일. 기록이 다루는 범위가
-증명의 한계다. 입력을 많이, 다양하게 넣을수록 증명이 강해진다.
+6. 호출자를 전환한다(Python, JS, Ruby). 되돌릴 때는 `disable`.
+
+   ```bash
+   zig-anything enable colorsys
+   ```
+
+   실행 중 전환: `ZIG_ANYTHING_MODE=old|shadow|new`(기본 new),
+   유닛별 끄기 `ZIG_ANYTHING_UNIT_COLORSYS=original`, 라이브러리를 못 실으면 원본으로
+   돌아가고 `ZIG_ANYTHING_FALLBACK_LOG`에 남긴다.
+
+7. 배포한다: `zig-anything package colorsys` → `dist/colorsys-zig/` (pip/npm 설치 가능).
+
+`zig-anything go colorsys.py`는 1, 2, 4, 5, 6을 묶고, 포트가 덜 됐으면
+`TASK.md`를 써서 멈추거나 `--agent claude|codex|gemini|opencode`로 에이전트를 돌린다.
+
+## 빠른 시작: 프로그램 전체 (app 모드)
+
+```bash
+zig-anything app record --inputs inputs.jsonl --traps -- python3 tcli.py
+```
+
+```bash
+zig-anything app front-door -- python3 tcli.py
+```
+
+front door는 처음엔 모든 명령을 원본으로 넘긴다(100% fallback). `handlers.zig`에
+서브커맨드를 하나씩 옮기고 표시한다.
+
+```bash
+zig-anything app wire --commands upper len
+```
+
+```bash
+zig-anything app replay -- ./zig/app/zig-out/bin/app
+```
+
+모든 케이스가 일치하고 fallback이 0%가 되면 원본 없이 도는 프로그램을 만든다.
+
+```bash
+zig-anything app lift
+```
+
+HTTP 서버는 `app record --http PORT -- <서버 명령>`으로 같은 흐름을 쓴다.
+
+## 에이전트와 함께
+
+```bash
+zig-anything setup
+```
+
+Claude Code, Codex, Cursor, Gemini CLI, OpenCode 설정에 MCP 서버(`zig-anything mcp`)와
+스킬을 등록한다. 자기 항목만 건드리고 백업을 남기며, `--remove`로 되돌린다. 저장소에는
+Claude Code 플러그인 매니페스트(`.claude-plugin/`)와 스킬(`skills/zig-anything/`)이 있다.
+도구 목록: [docs/tools.md](docs/tools.md).
+
+## 기록하는 것과 하지 않는 것
+
+* 기록한다: 반환값(정수와 실수 구분, 키 순서, NaN·-0), 오류 타입(Go는 메시지까지),
+  C 크래시 신호, CLI의 stdout·stderr·종료 코드·쓴 파일, HTTP 상태·content-type·본문.
+* 기록하지 않는다: 시간·메모리 성능, 동시성, 기록 범위 밖의 입력. **기록이 증명의 한계다.**
+  입력이 많고 다양할수록 증명이 강해진다. `gate`는 포트가 낼 수 있는 오류마다 기록된
+  케이스가 있는지 확인한다.
 
 > [!WARNING]
-> `app record`와 `app replay`는 명령을 실제로 실행한다. 프로젝트 사본에서, 시험용
-> 데이터와 함께 실행한다. 운영 자격 증명을 환경에 두지 않는다.
+> `record`, `app record`, `app replay`는 원본과 포트를 실제로 실행한다. 프로젝트 사본에서
+> 시험용 데이터로 실행한다. 운영 자격 증명을 환경에 두지 않는다.
 
 ## 문서
 
-* [기록 형식과 패턴 문법](docs/case-format.md)
-* [설계 결정](docs/DECISIONS.md)
-* [기여 안내](CONTRIBUTING.md)
+* [실사례: colorsys, shellwords](docs/real-world.md)
+* [상태와 한계](docs/STATUS.md) · [FAQ](docs/FAQ.md)
+* [도구 목록 (CLI와 MCP)](docs/tools.md)
+* [app 모드 기록 형식](docs/case-format.md)
+* [설계 결정](docs/DECISIONS.md) · [기여 안내](CONTRIBUTING.md)
 
 ## 라이선스
 
