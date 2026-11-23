@@ -1,0 +1,168 @@
+# zig-anything Python driver. The codec is prepended when the file is written.
+#
+#   driver.py analyze <file.py>          print analyze@1 JSON
+#   driver.py original <unit.json>       JSONL requests on stdin -> outcomes
+#   driver.py port <unit.json>           same, through the generated wrapper
+#   driver.py bench <unit.json> <cases.jsonl> <ms>   time original and port
+import ast
+import importlib.util
+import io
+import json
+import os
+import sys
+import time
+
+
+def _analyze(path):
+    src = open(path, encoding="utf-8").read()
+    tree = ast.parse(src, filename=path)
+    functions, risks = [], []
+    module_globals = set()
+
+    def risk(node, kind, detail):
+        risks.append({"line": getattr(node, "lineno", 0), "kind": kind, "detail": detail})
+
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            for t in (node.targets if isinstance(node, ast.Assign) else [node.target]):
+                if isinstance(t, ast.Name):
+                    module_globals.add(t.id)
+    for node in tree.body:
+        if isinstance(node, ast.AsyncFunctionDef):
+            risk(node, "async", "async def %s cannot be ported as a plain function" % node.name)
+            continue
+        if not isinstance(node, ast.FunctionDef) or node.name.startswith("_"):
+            continue
+        a = node.args
+        params = []
+        positional = a.posonlyargs + a.args
+        defaults = [None] * (len(positional) - len(a.defaults)) + list(a.defaults)
+        for arg, default in zip(positional, defaults):
+            if arg.annotation is not None:
+                t = ast.unparse(arg.annotation)
+            elif isinstance(default, ast.Constant) and default.value is not None:
+                t = {bool: "bool", int: "int", float: "float", str: "str", bytes: "bytes"}.get(type(default.value), "num")
+            else:
+                t = "num"
+            params.append({"name": arg.arg, "type": t})
+        if a.vararg or a.kwarg or a.kwonlyargs:
+            risk(node, "signature", "%s takes *args, **kwargs or keyword-only arguments; only positional ones are recorded" % node.name)
+        returns = ast.unparse(node.returns) if node.returns is not None else "any"
+        functions.append({"name": node.name, "params": params, "returns": returns, "line": node.lineno})
+        for sub in ast.walk(node):
+            if isinstance(sub, (ast.Global, ast.Nonlocal)):
+                risk(sub, "state", "%s changes outer state (%s)" % (node.name, ", ".join(sub.names)))
+            elif isinstance(sub, (ast.Yield, ast.YieldFrom)):
+                risk(sub, "generator", "%s is a generator" % node.name)
+            elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                n = sub.func.id
+                if n in ("open", "input", "print"):
+                    risk(sub, "io", "%s calls %s()" % (node.name, n))
+                elif n in ("eval", "exec", "compile", "__import__"):
+                    risk(sub, "dynamic", "%s calls %s()" % (node.name, n))
+            elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name):
+                if sub.value.id in ("random", "time", "datetime", "os", "uuid", "secrets"):
+                    risk(sub, "nondeterministic", "%s uses %s.%s" % (node.name, sub.value.id, sub.attr))
+    print(json.dumps({"schema": "zig-anything/analyze@1", "lang": "python", "source": path,
+                      "functions": functions, "risks": risks}, ensure_ascii=False))
+
+
+def _load_source(unit):
+    os.environ["ZIG_ANYTHING_IMPORTING"] = "1"
+    try:
+        spec = importlib.util.spec_from_file_location("_za_original_" + unit["name"], unit["source"])
+        mod = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, os.path.dirname(os.path.abspath(unit["source"])))
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        del os.environ["ZIG_ANYTHING_IMPORTING"]
+
+
+def _load_wrapper(unit):
+    os.environ["ZIG_ANYTHING_MODE"] = "new"
+    os.environ["ZIG_ANYTHING_STRICT"] = "1"
+    spec = importlib.util.spec_from_file_location("_za_wrapper_" + unit["name"], unit["wrapper"])
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _call(fn, args):
+    try:
+        out = fn(*args)
+        return {"ok": _za_enc(out)}
+    except Exception as e:  # noqa: BLE001 - any exception is a recorded outcome
+        return {"err": {"type": type(e).__name__, "message": str(e)}}
+
+
+def _serve(mod, out):
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        fn = getattr(mod, req["fn"], None)
+        if fn is None:
+            res = {"err": {"type": "ZartUnknownFunction", "message": req["fn"]}}
+        else:
+            res = _call(fn, [_za_dec(a) for a in req["args"]])
+        sys.stdout = io.StringIO()
+        out.write(_za_dumps(res) + "\n")
+        out.flush()
+
+
+def _bench(unit, cases_path, min_ms, out):
+    orig = _load_source(unit)
+    port = _load_wrapper(unit)
+    cases = {}
+    with open(cases_path, encoding="utf-8") as f:
+        for line in f:
+            c = json.loads(line)
+            if not c.get("flaky"):
+                cases.setdefault(c["fn"], []).append([_za_dec(a) for a in c["args"]])
+    result = []
+    for name, arglist in sorted(cases.items()):
+        row = {"fn": name, "calls": len(arglist)}
+        for side, mod in (("original", orig), ("port", port)):
+            fn = getattr(mod, name)
+            rounds, start = 0, time.perf_counter()
+            while True:
+                for a in arglist:
+                    try:
+                        fn(*a)
+                    except Exception:  # noqa: BLE001
+                        pass
+                rounds += 1
+                elapsed = time.perf_counter() - start
+                if elapsed * 1000 >= min_ms:
+                    break
+            row[side + "_ns"] = int(elapsed * 1e9 / (rounds * max(1, len(arglist))))
+        result.append(row)
+    out.write(json.dumps({"schema": "zig-anything/bench@1", "functions": result}) + "\n")
+
+
+def main(argv):
+    mode = argv[1]
+    if mode == "analyze":
+        _analyze(argv[2])
+        return 0
+    unit = json.load(open(argv[2], encoding="utf-8"))
+    # Printing inside the unit (also at import time) must not corrupt the
+    # protocol stream on stdout.
+    out = sys.stdout
+    sys.stdout = io.StringIO()
+    if mode == "original":
+        _serve(_load_source(unit), out)
+    elif mode == "port":
+        _serve(_load_wrapper(unit), out)
+    elif mode == "bench":
+        _bench(unit, argv[3], int(argv[4]), out)
+    else:
+        print("unknown mode " + mode, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -7,15 +7,28 @@ const normalize = @import("normalize.zig");
 const record = @import("record.zig");
 const replay = @import("replay.zig");
 const case = @import("case.zig");
+const unitcmd = @import("unitcmd.zig");
 
 pub const version = options.version;
 
 const usage =
     \\zig-anything — rewrite your app in Zig, and prove it still behaves the same.
     \\
-    \\Usage:
+    \\Usage (whole app):
     \\  zig-anything app record [options] -- <original command...>
     \\  zig-anything app replay [options] -- <command to check...>
+    \\
+    \\Usage (one unit = functions of one source file):
+    \\  zig-anything analyze <file> [--lang L]          list portable functions and risks
+    \\  zig-anything bridge <file> [--fn F]... [--name N] [--force]
+    \\                                                  create unit.json, zig/<unit>/ and the wrapper
+    \\  zig-anything refresh <unit>                     regenerate bridge, runtime and wrapper
+    \\  zig-anything record <unit> [--count N] [--seed S] [--inputs FILE]
+    \\  zig-anything build <unit> [--optimize MODE]
+    \\  zig-anything diff <unit> [--float-tolerance X] [--ignore-key-order] [--messages] [--json]
+    \\  zig-anything enable <unit> [--force]            route callers to the port (Python, JS, Ruby)
+    \\  zig-anything disable <unit>
+    \\
     \\  zig-anything help
     \\  zig-anything --version
     \\
@@ -78,6 +91,21 @@ fn dispatch(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args:
     if (eql(cmd, "help") or eql(cmd, "--help") or eql(cmd, "-h")) {
         try out.writeAll(usage);
         return 0;
+    }
+    const ctx: unitcmd.Ctx = .{ .arena = arena, .io = io, .env = env, .out = out, .err = err };
+    const rest: []const []const u8 = @ptrCast(args[1..]);
+    const unit_cmds = .{
+        .{ "analyze", unitcmd.cmdAnalyze },
+        .{ "bridge", unitcmd.cmdBridge },
+        .{ "refresh", unitcmd.cmdRefresh },
+        .{ "record", unitcmd.cmdRecord },
+        .{ "build", unitcmd.cmdBuild },
+        .{ "diff", unitcmd.cmdDiff },
+        .{ "enable", unitcmd.cmdEnable },
+        .{ "disable", unitcmd.cmdDisable },
+    };
+    inline for (unit_cmds) |uc| {
+        if (eql(cmd, uc[0])) return uc[1](ctx, rest);
     }
     if (eql(cmd, "app")) {
         if (args.len < 2) {
@@ -256,4 +284,9 @@ test {
     _ = @import("value.zig");
     _ = @import("gen.zig");
     _ = @import("runtime/zart.zig");
+    _ = @import("unit.zig");
+    _ = @import("scaffold.zig");
+    _ = @import("lang.zig");
+    _ = @import("unitcmd.zig");
+    _ = @import("exec.zig");
 }

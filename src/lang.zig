@@ -1,0 +1,323 @@
+//! Language plugins for unit mode.
+//!
+//! Every language has a driver program that speaks one protocol: JSONL
+//! requests `{"fn":..,"args":[..]}` on stdin, one outcome line per request on
+//! stdout. Modes: `analyze <source>`, `original <unit.json>`,
+//! `port <unit.json>`, `bench <unit.json> <cases.jsonl> <ms>`.
+//! The driver files are embedded here and written to
+//! `zig-anything/.drivers/` when needed.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const unit_mod = @import("unit.zig");
+const scaffold = @import("scaffold.zig");
+
+pub const Lang = enum {
+    python,
+    c,
+    js,
+    go,
+    ruby,
+    java,
+
+    pub fn fromName(name: []const u8) ?Lang {
+        if (std.mem.eql(u8, name, "ts") or std.mem.eql(u8, name, "typescript") or std.mem.eql(u8, name, "javascript")) return .js;
+        if (std.mem.eql(u8, name, "py")) return .python;
+        if (std.mem.eql(u8, name, "rb")) return .ruby;
+        return std.meta.stringToEnum(Lang, name);
+    }
+
+    pub fn detect(path: []const u8) ?Lang {
+        const ext = std.fs.path.extension(path);
+        const table = [_]struct { []const u8, Lang }{
+            .{ ".py", .python }, .{ ".c", .c },   .{ ".h", .c },    .{ ".js", .js }, .{ ".mjs", .js },
+            .{ ".cjs", .js },    .{ ".ts", .js }, .{ ".mts", .js }, .{ ".go", .go }, .{ ".rb", .ruby },
+            .{ ".java", .java },
+        };
+        for (table) |e| if (std.mem.eql(u8, ext, e[0])) return e[1];
+        return null;
+    }
+
+    pub fn target(l: Lang) scaffold.Target {
+        return if (l == .js) .wasm else .native;
+    }
+
+    pub fn defaultInterpreter(l: Lang) []const u8 {
+        return switch (l) {
+            .python, .c => "python3",
+            .js => "node",
+            .go => "go",
+            .ruby => "ruby",
+            .java => "java",
+        };
+    }
+};
+
+const python_codec = @embedFile("lang/python/codec.py");
+const python_driver = @embedFile("lang/python/driver.py");
+const python_wrapper = @embedFile("lang/python/wrapper.py");
+const c_driver = @embedFile("lang/c/driver.py");
+const js_codec = @embedFile("lang/js/codec.mjs");
+const js_driver = @embedFile("lang/js/driver.mjs");
+const js_wrapper = @embedFile("lang/js/wrapper.mjs");
+const ruby_codec = @embedFile("lang/ruby/codec.rb");
+const ruby_driver = @embedFile("lang/ruby/driver.rb");
+const ruby_wrapper = @embedFile("lang/ruby/wrapper.rb");
+pub const go_driver = @embedFile("lang/go/driver.go");
+pub const go_wrapper = @embedFile("lang/go/wrapper.go");
+pub const java_driver = @embedFile("lang/java/Driver.java");
+pub const java_wrapper = @embedFile("lang/java/Wrapper.java");
+
+pub const drivers_dir = unit_mod.root_dir ++ "/.drivers";
+
+/// Writes the driver and returns the command prefix to run it.
+pub fn driverArgv(arena: Allocator, io: Io, l: Lang, interpreter: []const u8) ![]const []const u8 {
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, drivers_dir);
+    switch (l) {
+        .python, .c => {
+            const name = if (l == .python) "python_driver.py" else "c_driver.py";
+            const path = try std.fs.path.join(arena, &.{ drivers_dir, name });
+            const body = if (l == .python) python_driver else c_driver;
+            try cwd.writeFile(io, .{ .sub_path = path, .data = try std.mem.concat(arena, u8, &.{ python_codec, "\n", body }) });
+            return arena.dupe([]const u8, &.{ interpreter, "-I", path });
+        },
+        .js => {
+            const path = try std.fs.path.join(arena, &.{ drivers_dir, "js_driver.mjs" });
+            try cwd.writeFile(io, .{ .sub_path = path, .data = try std.mem.concat(arena, u8, &.{ js_codec, "\n", js_driver }) });
+            return arena.dupe([]const u8, &.{ interpreter, path });
+        },
+        .ruby => {
+            const path = try std.fs.path.join(arena, &.{ drivers_dir, "ruby_driver.rb" });
+            try cwd.writeFile(io, .{ .sub_path = path, .data = try std.mem.concat(arena, u8, &.{ ruby_codec, "\n", ruby_driver }) });
+            return arena.dupe([]const u8, &.{ interpreter, path });
+        },
+        .go, .java => return error.DriverIsPerUnit,
+    }
+}
+
+/// Where the wrapper goes for a new unit.
+pub fn wrapperPath(arena: Allocator, l: Lang, port_dir: []const u8, name: []const u8) ![]const u8 {
+    return switch (l) {
+        .python => std.fmt.allocPrint(arena, "{s}/python/{s}_zig.py", .{ port_dir, name }),
+        .c => std.fmt.allocPrint(arena, "{s}/c/{s}_zig.h", .{ port_dir, name }),
+        .js => std.fmt.allocPrint(arena, "{s}/js/{s}.zig.mjs", .{ port_dir, name }),
+        .ruby => std.fmt.allocPrint(arena, "{s}/ruby/{s}_zig.rb", .{ port_dir, name }),
+        .go => std.fmt.allocPrint(arena, "{s}/go/zigport/zigport.go", .{port_dir}),
+        .java => std.fmt.allocPrint(arena, "{s}/java/ZigPort.java", .{port_dir}),
+    };
+}
+
+/// `std.fs.path.relative` from the folder of `from_file` to `to`, with `/`.
+pub fn relFromFile(arena: Allocator, io: Io, env: *const std.process.Environ.Map, from_file: []const u8, to: []const u8) ![]const u8 {
+    const cwd = try std.process.currentPathAlloc(io, arena);
+    const from_dir = std.fs.path.dirname(from_file) orelse ".";
+    const rel = try std.fs.path.relativeAlloc(arena, cwd, env, from_dir, to);
+    return if (rel.len == 0) "." else rel;
+}
+
+fn jsonString(arena: Allocator, s: []const u8) ![]const u8 {
+    var aw: Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.encodeJsonString(s, .{}, &aw.writer);
+    return aw.toOwnedSlice();
+}
+
+fn upperName(arena: Allocator, name: []const u8) ![]const u8 {
+    return std.ascii.allocUpperString(arena, name);
+}
+
+fn functionList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
+    var aw: Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    try w.writeByte('[');
+    for (u.functions, 0..) |f, i| {
+        if (i > 0) try w.writeAll(", ");
+        try std.json.Stringify.encodeJsonString(f.name, .{}, w);
+    }
+    try w.writeByte(']');
+    return aw.toOwnedSlice();
+}
+
+fn replaceAll(arena: Allocator, text: []const u8, pairs: []const [2][]const u8) ![]u8 {
+    var s: []u8 = try arena.dupe(u8, text);
+    for (pairs) |p| s = try std.mem.replaceOwned(u8, arena, s, p[0], p[1]);
+    return s;
+}
+
+/// Writes the caller-facing wrapper of a unit.
+pub fn writeWrapper(arena: Allocator, io: Io, env: *const std.process.Environ.Map, l: Lang, u: unit_mod.Unit) !void {
+    const cwd = Io.Dir.cwd();
+    if (std.fs.path.dirname(u.wrapper)) |d| try cwd.createDirPath(io, d);
+    const lib_dir = try std.fs.path.join(arena, &.{ u.port_dir, "zig-out", if (l == .js) "bin" else "lib" });
+    const pairs = [_][2][]const u8{
+        .{ "__UNITENV__", try upperName(arena, u.name) },
+        .{ "__UNIT__", u.name },
+        .{ "__FUNCTIONS__", try functionList(arena, u) },
+        .{ "__SOURCE_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, u.source)) },
+        .{ "__LIB_DIR_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, lib_dir)) },
+        .{ "__LIB_BASE__", u.lib_base },
+    };
+    const text: []const u8 = switch (l) {
+        .python => try std.mem.concat(arena, u8, &.{ python_codec, try replaceAll(arena, python_wrapper, &pairs) }),
+        .js => try std.mem.concat(arena, u8, &.{ js_codec, try replaceAll(arena, js_wrapper, &pairs) }),
+        .ruby => try std.mem.concat(arena, u8, &.{ ruby_codec, try replaceAll(arena, ruby_wrapper, &pairs) }),
+        .c => try cHeader(arena, u),
+        .go => try replaceAll(arena, go_wrapper, &pairs),
+        .java => try replaceAll(arena, java_wrapper, &pairs),
+    };
+    try cwd.writeFile(io, .{ .sub_path = u.wrapper, .data = text });
+}
+
+/// C units: the port exports the original symbols, so the "wrapper" is a
+/// header with the same prototypes, for linking the port instead.
+fn cHeader(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
+    var aw: Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    try w.print(
+        \\/* Generated by zig-anything for unit "{s}". Prototypes exported by the
+        \\ * Zig port (lib{s}); link it instead of {s}. */
+        \\#pragma once
+        \\#include <stdbool.h>
+        \\#include <stddef.h>
+        \\#include <stdint.h>
+        \\
+    , .{ u.name, u.lib_base, u.source });
+    for (u.functions) |f| {
+        try w.print("{s} {s}(", .{ f.creturns orelse "int", f.name });
+        if (f.params.len == 0) try w.writeAll("void");
+        for (f.params, 0..) |p, i| {
+            if (i > 0) try w.writeAll(", ");
+            try w.print("{s} {s}", .{ p.ctype orelse "int", p.name });
+        }
+        try w.writeAll(");\n");
+    }
+    return aw.toOwnedSlice();
+}
+
+// ------------------------------------------------------------ enable/disable
+
+fn markers(arena: Allocator, l: Lang, name: []const u8) !struct { start: []const u8, end: []const u8 } {
+    const c = switch (l) {
+        .python, .ruby => "#",
+        else => "//",
+    };
+    return .{
+        .start = try std.fmt.allocPrint(arena, "{s} >>> zig-anything:{s} >>>", .{ c, name }),
+        .end = try std.fmt.allocPrint(arena, "{s} <<< zig-anything:{s} <<<", .{ c, name }),
+    };
+}
+
+pub fn supportsEnable(l: Lang) bool {
+    return l == .python or l == .js or l == .ruby;
+}
+
+pub fn isEnabled(arena: Allocator, io: Io, l: Lang, u: unit_mod.Unit) !bool {
+    const m = try markers(arena, l, u.name);
+    const text = try Io.Dir.cwd().readFileAlloc(io, u.source, arena, .limited(512 << 20));
+    return std.mem.indexOf(u8, text, m.start) != null;
+}
+
+/// Appends one marked block to the original source that rebinds the ported
+/// functions to the wrapper. Load failures keep the original functions.
+pub fn enable(arena: Allocator, io: Io, env: *const std.process.Environ.Map, l: Lang, u: unit_mod.Unit) !void {
+    const cwd = Io.Dir.cwd();
+    const m = try markers(arena, l, u.name);
+    const text = try cwd.readFileAlloc(io, u.source, arena, .limited(512 << 20));
+    if (std.mem.indexOf(u8, text, m.start) != null) return error.AlreadyEnabled;
+    const rel = try jsonString(arena, try relFromFile(arena, io, env, u.source, u.wrapper));
+    const body = switch (l) {
+        .python => try std.fmt.allocPrint(arena,
+            \\# Generated by `zig-anything enable {[n]s}`. Remove with `zig-anything disable {[n]s}`.
+            \\def _za_enable_{[n]s}():
+            \\    import importlib.util, os
+            \\    if os.environ.get("ZIG_ANYTHING_IMPORTING"):
+            \\        return
+            \\    try:
+            \\        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), {[r]s})
+            \\        spec = importlib.util.spec_from_file_location("_za_wrapper_{[n]s}", path)
+            \\        mod = importlib.util.module_from_spec(spec)
+            \\        spec.loader.exec_module(mod)
+            \\        mod.install(globals())
+            \\    except Exception:
+            \\        pass
+            \\_za_enable_{[n]s}()
+            \\del _za_enable_{[n]s}
+            \\
+        , .{ .n = u.name, .r = rel }),
+        .js => try jsEnableBlock(arena, u, rel),
+        .ruby => try std.fmt.allocPrint(arena,
+            \\# Generated by `zig-anything enable {[n]s}`. Remove with `zig-anything disable {[n]s}`.
+            \\unless ENV["ZIG_ANYTHING_IMPORTING"]
+            \\  begin
+            \\    require File.expand_path({[r]s}, __dir__)
+            \\    ZigAnything_{[n]s}.install
+            \\  rescue LoadError, StandardError
+            \\  end
+            \\end
+            \\
+        , .{ .n = u.name, .r = rel }),
+        else => return error.EnableNotSupported,
+    };
+    const sep: []const u8 = if (text.len > 0 and text[text.len - 1] != '\n') "\n\n" else "\n";
+    const new = try std.mem.concat(arena, u8, &.{ text, sep, m.start, "\n", body, m.end, "\n" });
+    try cwd.writeFile(io, .{ .sub_path = u.source, .data = new });
+}
+
+/// JS: ES module exports are live bindings that other modules cannot
+/// reassign, so the block wraps each exported function in place through a
+/// mutable dispatch table. See lang/js/wrapper.mjs.
+fn jsEnableBlock(arena: Allocator, u: unit_mod.Unit, rel: []const u8) ![]const u8 {
+    _ = rel;
+    return std.fmt.allocPrint(arena,
+        \\// Generated by `zig-anything enable {[n]s}`. Remove with `zig-anything disable {[n]s}`.
+        \\// Functions are routed through the Zig port; the original stays the fallback.
+        \\await (async () => {{
+        \\  if (globalThis.process?.env?.ZIG_ANYTHING_IMPORTING) return;
+        \\  try {{
+        \\    const za = await import(new URL("{[w]s}", import.meta.url).href);
+        \\    za.install(__za_table_{[n]s});
+        \\  }} catch {{}}
+        \\}})();
+        \\
+    , .{ .n = u.name, .w = u.wrapper });
+}
+
+/// Source text without the zig-anything block (what was recorded).
+pub fn strippedSource(arena: Allocator, io: Io, l: Lang, u: unit_mod.Unit) ![]const u8 {
+    const m = try markers(arena, l, u.name);
+    const text = try Io.Dir.cwd().readFileAlloc(io, u.source, arena, .limited(512 << 20));
+    const s = std.mem.indexOf(u8, text, m.start) orelse return text;
+    const e_rel = std.mem.indexOf(u8, text[s..], m.end) orelse return text;
+    var e = s + e_rel + m.end.len;
+    if (e < text.len and text[e] == '\n') e += 1;
+    var start = s;
+    if (start >= 1 and text[start - 1] == '\n') start -= 1;
+    if (start >= 2 and text[start - 1] == '\n' and text[start - 2] == '\n') start -= 1;
+    return std.mem.concat(arena, u8, &.{ text[0..start], text[e..] });
+}
+
+/// Removes exactly the block that `enable` added.
+pub fn disable(arena: Allocator, io: Io, l: Lang, u: unit_mod.Unit) !void {
+    const cwd = Io.Dir.cwd();
+    const m = try markers(arena, l, u.name);
+    const text = try cwd.readFileAlloc(io, u.source, arena, .limited(512 << 20));
+    const s = std.mem.indexOf(u8, text, m.start) orelse return error.NotEnabled;
+    const e_rel = std.mem.indexOf(u8, text[s..], m.end) orelse return error.BrokenBlock;
+    var e = s + e_rel + m.end.len;
+    if (e < text.len and text[e] == '\n') e += 1;
+    var start = s;
+    // Also remove the blank line `enable` put in front.
+    if (start >= 1 and text[start - 1] == '\n') start -= 1;
+    if (start >= 1 and text[start - 1] == '\n' and start >= 2 and text[start - 2] == '\n') start -= 1;
+    const new = try std.mem.concat(arena, u8, &.{ text[0..start], text[e..] });
+    try cwd.writeFile(io, .{ .sub_path = u.source, .data = new });
+}
+
+test "detect languages" {
+    try std.testing.expectEqual(Lang.python, Lang.detect("a/b.py").?);
+    try std.testing.expectEqual(Lang.js, Lang.detect("x.ts").?);
+    try std.testing.expectEqual(Lang.c, Lang.detect("x.c").?);
+    try std.testing.expect(Lang.detect("x.txt") == null);
+    try std.testing.expectEqual(Lang.js, Lang.fromName("typescript").?);
+}

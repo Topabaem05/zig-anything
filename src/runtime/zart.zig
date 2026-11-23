@@ -21,6 +21,9 @@
 //!   bool, any integer, f32/f64, []const u8 (text), zart.Bytes, ?T,
 //!   []const T (list), tuple structs (→ $tuple), plain structs (→ object),
 //!   enums (→ tag name), void (→ null), std.json.Value (raw).
+//! A type can define its own codec form with
+//!   pub fn zartEncode(self: T, w: *std.Io.Writer) std.Io.Writer.Error!void
+//!   pub fn zartDecode(arena: Allocator, v: zart.Value) zart.DecodeError!T
 //! A first parameter of type std.mem.Allocator receives a per-call arena.
 //! Return an error to raise in the caller: the error name is the exception
 //! type (name your errors after the original's exceptions, e.g.
@@ -136,6 +139,7 @@ pub fn encode(w: *Writer, value: anytype) Writer.Error!void {
     const T = @TypeOf(value);
     if (T == Value) return writeValue(w, value);
     if (T == Bytes) return writeBytes(w, value.data);
+    if (comptime hasHook(T, "zartEncode")) return value.zartEncode(w);
     switch (@typeInfo(T)) {
         .void, .null => try w.writeAll("null"),
         .bool => try w.writeAll(if (value) "true" else "false"),
@@ -193,8 +197,17 @@ pub fn marker(v: Value, key: []const u8) ?Value {
     return v.object.get(key);
 }
 
+/// True when T is a container type that declares `name`.
+fn hasHook(comptime T: type, comptime name: []const u8) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(T, name),
+        else => false,
+    };
+}
+
 pub fn decode(comptime T: type, arena: Allocator, v: Value) DecodeError!T {
     if (T == Value) return v;
+    if (comptime hasHook(T, "zartDecode")) return T.zartDecode(arena, v);
     if (T == Bytes) {
         const b = marker(v, "$bytes") orelse return error.TypeError;
         if (b != .string) return error.TypeError;

@@ -46,7 +46,15 @@ pub fn build(b: *std.Build) void {
     e2e.addArtifactArg(tcli);
     e2e.addArtifactArg(tcli_bug);
     e2e.has_side_effects = true;
-    b.step("e2e", "Record tcli (Python) and replay the Zig port").dependOn(&e2e.step);
+    const e2e_step = b.step("e2e", "End-to-end tests (whole app and unit mode)");
+    e2e_step.dependOn(&e2e.step);
+
+    const e2e_py = b.addSystemCommand(&.{ "sh", "tests/e2e_unit_python.sh" });
+    e2e_py.addArtifactArg(exe);
+    e2e_py.setEnvironmentVariable("ZIG", b.graph.zig_exe);
+    e2e_py.has_side_effects = true;
+    e2e_step.dependOn(&e2e_py.step);
+    b.step("e2e-python", "Unit mode end-to-end test for Python").dependOn(&e2e_py.step);
 }
 
 fn addTcli(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, bug: bool) *std.Build.Step.Compile {
