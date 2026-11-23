@@ -1,10 +1,9 @@
 const std = @import("std");
 
-const version = "0.1.0-dev";
-
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const version = b.option([]const u8, "version", "Version string (release builds pass the tag)") orelse "0.1.0-dev";
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", version);
@@ -48,6 +47,7 @@ pub fn build(b: *std.Build) void {
     e2e.has_side_effects = true;
     const e2e_step = b.step("e2e", "End-to-end tests (whole app and unit mode)");
     e2e_step.dependOn(&e2e.step);
+    b.step("e2e-app", "Whole-app end-to-end test (tcli)").dependOn(&e2e.step);
 
     const e2e_py = b.addSystemCommand(&.{ "sh", "tests/e2e_unit_python.sh" });
     e2e_py.addArtifactArg(exe);

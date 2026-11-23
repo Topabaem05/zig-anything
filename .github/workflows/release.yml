@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zig
+        run: |
+          name="zig-x86_64-linux-${ZIG_VERSION}"
+          curl -sSfL "https://ziglang.org/download/${ZIG_VERSION}/${name}.tar.xz" -o zig.tar.xz
+          tar xf zig.tar.xz
+          echo "$PWD/${name}" >> "$GITHUB_PATH"
+      - name: Test
+        run: zig build test
+      - name: Build release binaries
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          for t in x86_64-linux aarch64-linux x86_64-macos aarch64-macos x86_64-windows aarch64-windows; do
+            zig build -Doptimize=ReleaseSafe -Dtarget="$t" -Dversion="$version" --prefix "out/$t"
+            name="zig-anything-${version}-${t}"
+            mkdir -p "pkg/$name"
+            cp out/$t/bin/* README.md LICENSE "pkg/$name/"
+            if [ "${t#*windows}" != "$t" ]; then
+              (cd pkg && zip -qr "../dist/$name.zip" "$name")
+            else
+              tar -C pkg -czf "dist/$name.tar.gz" "$name"
+            fi
+          done
+          (cd dist && sha256sum * > SHA256SUMS)
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "zig-anything $GITHUB_REF_NAME" --generate-notes
