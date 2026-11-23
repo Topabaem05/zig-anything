@@ -151,15 +151,14 @@ fn jniLibName(arena: Allocator, u: Unit) ![]const u8 {
 fn wrapperSource(arena: Allocator, u: Unit) ![]const u8 {
     var aw: Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
-    for (u.functions) |f| {
+    for (u.functions, 0..) |f, fi| {
         const rt = f.creturns orelse "void";
         try w.print("\n    public static {s} {s}(", .{ rt, f.name });
         for (f.params, 0..) |p, i| {
             if (i > 0) try w.writeAll(", ");
             try w.print("{s} {s}", .{ p.ctype orelse "int", p.name });
         }
-        try w.writeAll(") {\n        Object r = call(\"");
-        try w.print("{s}\", new Object[] {{", .{f.name});
+        try w.print(") {{\n        Object r = call({d}, \"{s}\", new Object[] {{", .{ fi, f.name });
         for (f.params, 0..) |p, i| {
             if (i > 0) try w.writeAll(", ");
             try w.writeAll(p.name);
@@ -171,7 +170,13 @@ fn wrapperSource(arena: Allocator, u: Unit) ![]const u8 {
             try w.print("        return ({s}) ZaJson.decode(r, {s}.class);\n    }}\n", .{ boxed(rt), rt });
         }
     }
+    var names: Io.Writer.Allocating = .init(arena);
+    for (u.functions, 0..) |f, i| {
+        if (i > 0) try names.writer.writeAll(", ");
+        try std.json.Stringify.encodeJsonString(f.name, .{}, &names.writer);
+    }
     var s = try std.mem.replaceOwned(u8, arena, lang_mod.java_wrapper, "__FUNCS__", aw.written());
+    s = try std.mem.replaceOwned(u8, arena, s, "__NAMES__", names.written());
     var lit: Io.Writer.Allocating = .init(arena);
     try std.json.Stringify.encodeJsonString(try jniLibName(arena, u), .{}, &lit.writer);
     s = try std.mem.replaceOwned(u8, arena, s, "__JNI_LIB__", lit.written());

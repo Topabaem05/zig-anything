@@ -1,10 +1,20 @@
 /* zig-anything JNI shim for unit "__UNIT__". Generated; do not edit.
- * Forwards zigport.ZigPort.call0(name, args) to za_call in lib__LIB_BASE__. */
+ * Forwards zigport.ZigPort's native methods to the C ABI of lib__LIB_BASE__:
+ * call0 -> za_call (by name), callId -> za_call_id (by index, tagged result),
+ * and the za_fn_* / za_stats* helpers. */
 #include <jni.h>
 #include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
 
 extern char *za_call(const char *name, size_t name_len, const char *args, size_t args_len, size_t *out_len);
 extern void za_free(char *ptr, size_t len);
+extern int32_t za_call_id(uint32_t id, const char *args, uint32_t args_len, char *out, uint32_t out_cap);
+extern uint32_t za_fetch_tagged(char *out, uint32_t out_cap);
+extern uint32_t za_fn_count(void);
+extern int32_t za_fn_name(uint32_t i, char *out, uint32_t cap);
+extern void za_stats(uint64_t *out);
+extern void za_stats_reset(void);
 
 JNIEXPORT jbyteArray JNICALL Java_zigport_ZigPort_call0(JNIEnv *env, jclass cls, jbyteArray name, jbyteArray args) {
     (void)cls;
@@ -21,4 +31,59 @@ JNIEXPORT jbyteArray JNICALL Java_zigport_ZigPort_call0(JNIEnv *env, jclass cls,
     if (out != NULL) (*env)->SetByteArrayRegion(env, out, 0, (jsize)out_len, (const jbyte *)r);
     za_free(r, out_len);
     return out;
+}
+
+/* Result buffer reused by each thread; larger results are fetched once. */
+static _Thread_local char za_buf[1 << 16];
+
+JNIEXPORT jbyteArray JNICALL Java_zigport_ZigPort_callId(JNIEnv *env, jclass cls, jint id, jbyteArray args) {
+    (void)cls;
+    jsize al = (*env)->GetArrayLength(env, args);
+    void *a = (*env)->GetPrimitiveArrayCritical(env, args, NULL);
+    if (a == NULL) return NULL;
+    int32_t n = za_call_id((uint32_t)id, (const char *)a, (uint32_t)al, za_buf, (uint32_t)sizeof za_buf);
+    (*env)->ReleasePrimitiveArrayCritical(env, args, a, JNI_ABORT);
+    if (n == INT32_MIN) return NULL;
+    char *src = za_buf;
+    char *heap = NULL;
+    if (n < 0) {
+        heap = malloc((size_t)(-(int64_t)n));
+        if (heap == NULL) return NULL;
+        n = (int32_t)za_fetch_tagged(heap, (uint32_t)(-(int64_t)n));
+        src = heap;
+    }
+    jbyteArray out = (*env)->NewByteArray(env, (jsize)n);
+    if (out != NULL) (*env)->SetByteArrayRegion(env, out, 0, (jsize)n, (const jbyte *)src);
+    free(heap);
+    return out;
+}
+
+JNIEXPORT jint JNICALL Java_zigport_ZigPort_fnCount(JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+    return (jint)za_fn_count();
+}
+
+JNIEXPORT jstring JNICALL Java_zigport_ZigPort_fnName(JNIEnv *env, jclass cls, jint i) {
+    (void)cls;
+    char buf[512];
+    int32_t n = za_fn_name((uint32_t)i, buf, (uint32_t)sizeof buf - 1);
+    if (n < 0) return NULL;
+    buf[n] = 0;
+    return (*env)->NewStringUTF(env, buf);
+}
+
+JNIEXPORT void JNICALL Java_zigport_ZigPort_stats0(JNIEnv *env, jclass cls, jlongArray out) {
+    (void)cls;
+    uint64_t s[5];
+    za_stats(s);
+    jlong v[5];
+    for (int i = 0; i < 5; i++) v[i] = (jlong)s[i];
+    (*env)->SetLongArrayRegion(env, out, 0, 5, v);
+}
+
+JNIEXPORT void JNICALL Java_zigport_ZigPort_statsReset0(JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+    za_stats_reset();
 }

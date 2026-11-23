@@ -18,6 +18,13 @@ expect_fail "$ZA" diff textops
 cp "$ROOT/tests/fixtures/jkit/port.zig" zig/textops/src/port.zig
 "$ZA" diff textops
 "$ZA" gate textops
+echo "-- bench and tune measure the Java port (za_call_id path)"
+"$ZA" bench textops --min-ms 20
+grep -q '"port_native_allocs"' zig-anything/units/textops/bench.json
+grep -q '"original_host_bytes"' zig-anything/units/textops/bench.json
+grep -q 'FAST = checkIds()' zig/textops/java/zigport/ZigPort.java
+"$ZA" tune textops --optimize ReleaseSafe --cpu baseline --allocator smp --min-ms 5 --repeat 1 >tune.txt
+grep -q "best for speed" tune.txt
 
 echo "-- a Java caller uses the generated wrapper"
 mkdir -p caller
@@ -32,12 +39,12 @@ public class Caller {
         } catch (ArithmeticException e) {
             System.out.print(" ArithmeticException");
         }
-        System.out.println();
+        System.out.println(" fast=" + ZigPort.zaFastPath());
     }
 }
 JEOF
 javac -nowarn -d caller/classes caller/Caller.java zig/textops/java/zigport/ZigPort.java zig/textops/java/zigport/ZaJson.java
-test "$(java -cp caller/classes Caller 2>/dev/null)" = "2 [2147483647, -2147483648] 2 ArithmeticException"
+test "$(java -cp caller/classes Caller 2>/dev/null)" = "2 [2147483647, -2147483648] 2 ArithmeticException fast=true"
 
 echo "-- mutation: truncating remainder is caught in floorMod only"
 sed 's/return @mod(a, b);/return @rem(a, b);/' "$ROOT/tests/fixtures/jkit/port.zig" > zig/textops/src/port.zig

@@ -16,7 +16,7 @@
 | Go unit | `gokit.go` | 849/849, Go 호출자가 생성 래퍼 사용 |
 | Java unit | `TextOps.java` (JNI) | 842/842, Java 호출자가 생성 래퍼 사용 |
 | gate / fuzz / bench / report | colorsys, shellwords, gokit, textops | gate 통과, stub·미기록 오류 경로에서 실패 확인 |
-| bench 메모리 / tune | colorsys | `za_stats` 값이 bench.json에 있음, `tune --apply`가 고른 설정을 저장, 틀린 포트는 어떤 빌드도 고르지 않음 |
+| bench 메모리 / tune | colorsys, gokit, textops | 7개 언어 모두 bench가 시간과 메모리를 잼, `tune --apply`가 고른 설정을 저장, 틀린 포트는 어떤 빌드도 고르지 않음 |
 | go / mcp / setup | textkit, 임시 HOME | 0/890 → 890/890 → enable, MCP 19개 이상 도구, setup 되돌림 |
 
 모든 언어에서 돌연변이(일부러 넣은 버그 하나)가 그 함수에서만 불일치로 잡히는 것을 확인한다.
@@ -33,8 +33,6 @@
   JSON 브리지이기 때문이다. 계산이 큰 함수에서만 CPU 모델 차이가 보일 것이다(미측정).
 * 실제 코딩 에이전트(claude/codex CLI)로 `go --agent`를 돌린 시험은 없다. `--agent-cmd`
   시뮬레이션으로만 확인했다.
-* `bench`, `tune`의 측정: Python, C, JS, Ruby만. Go와 Java는 아직 없다(`tune`은 빌드와
-  일치만 확인한다).
 * `enable`: Python, JS(`export function`만), Ruby. C·Go·Java는 래퍼를 링크하거나 import해서
   전환한다.
 
@@ -43,7 +41,6 @@
 * 기록이 증명의 한계다. 생성기와 `--inputs`가 닿지 않은 입력은 확인하지 않는다.
 * 호출당 JSON 브리지 비용(이 컨테이너에서 Python 약 6~8 µs, JS 약 1.5 µs, Ruby 약 5 µs,
   Go 약 3 µs). 수백 ns짜리 함수는 옮겨도 빨라지지 않는다. `bench`가 이것을 판정한다.
-* Java 래퍼는 아직 이름으로 부르는 `za_call` 경로를 쓴다(JNI 비용이 더 크다).
 * C: 포인터+길이 버퍼, 출력 인자, 구조체는 지원하지 않는다(risk로 보고).
 * JS: N-API 경로 없이 wasm32만 쓴다. `export const` 함수는 enable할 수 없다.
 * Go: 구조체·포인터·인터페이스 타입, 메서드, 제네릭은 건너뛴다.

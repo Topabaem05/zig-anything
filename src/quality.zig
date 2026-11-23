@@ -302,9 +302,12 @@ pub const BenchRow = struct {
     /// Host heap peak of one pass in bytes (Python tracemalloc).
     original_host_peak: ?u64 = null,
     port_host_peak: ?u64 = null,
-    /// Host objects allocated per call (Ruby GC.stat).
+    /// Host objects allocated per call (Ruby GC.stat, Go mallocs).
     original_host_objects: ?f64 = null,
     port_host_objects: ?f64 = null,
+    /// Host heap bytes allocated per call (Java thread allocation counter).
+    original_host_bytes: ?f64 = null,
+    port_host_bytes: ?f64 = null,
 };
 
 fn optBytes(buf: []u8, v: ?u64) []const u8 {
@@ -376,13 +379,26 @@ pub fn cmdBench(ctx: Ctx, args: []const []const u8) !u8 {
         var b4: [32]u8 = undefined;
         const host_o, const host_p = if (row.original_host_objects != null or row.port_host_objects != null)
             .{ optNum(&b3, row.original_host_objects), optNum(&b4, row.port_host_objects) }
+        else if (row.original_host_bytes != null or row.port_host_bytes != null)
+            .{ optNum(&b3, row.original_host_bytes), optNum(&b4, row.port_host_bytes) }
         else
             .{ optBytes(&b3, row.original_host_peak), optBytes(&b4, row.port_host_peak) };
         try ctx.out.print("{s:<24} {d:>6}   {d:>10} ns  {d:>8} ns   {d:>6.2}x   {s:>11}   {s:>11}   {s} / {s}\n", .{
             row.@"fn", row.calls, row.original_ns, row.port_ns, sp, optNum(&b1, row.port_native_allocs), optBytes(&b2, row.port_native_peak), host_o, host_p,
         });
     }
-    if (b.functions.len > 0 and b.functions[0].original_host_objects != null) try ctx.out.writeAll("(host column: objects allocated per call: Ruby objects, Go mallocs, Java bytes)\n");
+    if (b.functions.len > 0) {
+        const r0 = b.functions[0];
+        const note: ?[]const u8 = if (r0.original_host_objects != null)
+            "host column: objects allocated per call (Ruby objects, Go mallocs)"
+        else if (r0.original_host_bytes != null)
+            "host column: heap bytes allocated per call"
+        else if (r0.original_host_peak != null)
+            "host column: heap peak of one pass over the cases"
+        else
+            null;
+        if (note) |n| try ctx.out.print("({s})\n", .{n});
+    }
     try ctx.out.print("verdict: {s}\n", .{verdict});
     return 0;
 }

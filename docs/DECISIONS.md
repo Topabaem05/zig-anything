@@ -92,6 +92,12 @@
 * **L6. Java는 FFM 대신 JNI 심을 쓴다.** 이유: FFM은 JDK 21에서 preview이고 22에서 API가
   바뀌었다. JNI는 21+에서 모두 같다.
 * **L7. 래퍼는 원래 서명을 유지한다(Go, Java).** 이유: 호출자는 import 경로만 바꾼다.
+* **L8. Go와 Java bench는 원본과 래퍼를 같은 리플렉션 경로로 부른다.** Go는 생성된
+  `bin/bench`, Java는 `Driver bench`다. 이유: 리플렉션 비용이 양쪽에 같게 들어가 비율이 공정하다.
+  호스트 쪽 메모리는 Go `runtime.MemStats.Mallocs`, Java 스레드 할당 바이트로 잰다.
+* **L9. Java 래퍼도 `za_call_id`를 쓴다.** JNI 심이 스레드별 64 KiB 버퍼로 결과를 받는다.
+  인자는 `GetPrimitiveArrayCritical`로 복사 없이 넘긴다. 불러올 때 `za_fn_name`으로 순서를
+  확인하고(`ZigPort.zaFastPath()`), 다르면 `za_call` 경로로 돌아간다.
 
 ## app 모드 (M9)
 
