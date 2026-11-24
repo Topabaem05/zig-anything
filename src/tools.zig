@@ -33,7 +33,12 @@ const lang_p: Param = .{ .name = "lang", .kind = .string, .desc = "Language when
 const fn_p: Param = .{ .name = "fn", .kind = .strings, .desc = "Only these functions (default: every portable one)." };
 
 pub const all = [_]Tool{
-    .{ .name = "analyze", .cli = &.{"analyze"}, .desc = "List the portable functions of a source file with parameter types, and risks (I/O, global state, nondeterminism) with file:line.", .params = &.{ source_p, lang_p } },
+    .{ .name = "analyze", .cli = &.{"analyze"}, .desc = "List the portable functions of a source file with parameter types, and risks (I/O, global state, nondeterminism) with file:line. Given a folder: a port plan for the whole repository: every source file analyzed, files that import each other grouped into pieces, pieces in dependency order.", .params = &.{
+        .{ .name = "source", .kind = .string, .required = true, .positional = true, .desc = "A source file, or a folder for a port plan." },
+        lang_p,
+        .{ .name = "write", .kind = .boolean, .desc = "Folder: also save zig-anything/PLAN.md." },
+        .{ .name = "json", .kind = .boolean, .desc = "Folder: print the plan as JSON." },
+    } },
     .{ .name = "bridge", .cli = &.{"bridge"}, .desc = "Create a unit: zig-anything/units/<unit>/unit.json, the Zig port project zig/<unit>/ (port.zig stubs, generated bridge) and the caller-facing wrapper. Refuses a non-empty port folder unless force.", .params = &.{
         source_p,                                                                        fn_p,                                                                                                lang_p,
         .{ .name = "name", .kind = .string, .desc = "Unit name (default: file stem)." }, .{ .name = "force", .kind = .boolean, .desc = "Regenerate the generated files; port.zig is kept." }, batch_p,

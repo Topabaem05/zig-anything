@@ -195,4 +195,20 @@ echo "-- a port that ignores the pinned random numbers fails"
 sed 's/return x + zart.random();/return x + 0.5;/' "$ROOT/tests/fixtures/clockkit/port.zig" > zig/clockkit/src/port.zig
 expect_fail "$ZA" diff clockkit
 grep -q "MISMATCH jitter" "$WORK/out.txt"
+echo "-- analyze <folder>: a port plan in dependency order, cycles as one piece"
+mkdir -p plan/app/util plan/tests && cd plan
+printf 'def slug(s: str) -> str:\n    return "-".join(s.lower().split())\n' > app/util/text.py
+printf 'from app.util import text\nfrom .stats import mean\n\ndef title(s: str) -> str:\n    return text.slug(s).upper()\n' > app/report.py
+printf 'from . import report\n\ndef mean(xs: list[float]) -> float:\n    return sum(xs) / len(xs)\n' > app/stats.py
+printf 'from app.report import title\nprint(title("a b"))\n' > app/main.py
+printf 'def test_x():\n    pass\n' > tests/test_text.py
+"$ZA" analyze . --write > plan.txt
+cat plan.txt
+grep -q '^| 1 | `app/util/text.py` | 1 | 0 | - |$' plan.txt
+grep -q '^| 2 | `app/report.py`, `app/stats.py` | 2 | 0 | 1 |$' plan.txt
+grep -q '^| 3 | `app/main.py` | 0 | 0 | 2 |$' plan.txt
+! grep -q test_text plan.txt
+test -f zig-anything/PLAN.md
+"$ZA" analyze . --json | $PY -c 'import json,sys; p=json.load(sys.stdin); assert len(p["pieces"]) == 3, p["pieces"]'
+cd ..
 echo "e2e unit python OK"

@@ -34,6 +34,7 @@ const usage =
     \\Usage (one unit = functions of one source file):
     \\  zig-anything profile [--top N] -- <command...>  where the time goes (Python, Node, Ruby) and what to port first
     \\  zig-anything analyze <file> [--lang L]          list portable functions and risks
+    \\  zig-anything analyze <folder> [--write] [--json] port plan: pieces in dependency order
     \\  zig-anything bridge <file> [--fn F]... [--name N] [--batch FN:PARAM]... [--force]
     \\                                                  create unit.json, zig/<unit>/ and the wrapper
     \\  zig-anything refresh <unit> [--batch FN:PARAM]...
@@ -374,6 +375,7 @@ test {
     _ = @import("profile.zig");
     _ = @import("effects.zig");
     _ = @import("fromtests.zig");
+    _ = @import("plan.zig");
     _ = @import("tools.zig");
     _ = @import("mcp.zig");
     _ = @import("agent.zig");

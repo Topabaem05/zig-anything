@@ -6,14 +6,16 @@ Every command is available on the command line and as an MCP tool
 
 ## `analyze`
 
-CLI: `zig-anything analyze <source> [--lang …]`
+CLI: `zig-anything analyze <source> [--lang …] [--write] [--json]`
 
-List the portable functions of a source file with parameter types, and risks (I/O, global state, nondeterminism) with file:line.
+List the portable functions of a source file with parameter types, and risks (I/O, global state, nondeterminism) with file:line. Given a folder: a port plan for the whole repository: every source file analyzed, files that import each other grouped into pieces, pieces in dependency order.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java, .kt, .php). |
+| `source` | string | yes | A source file, or a folder for a port plan. |
 | `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java, kotlin, php. |
+| `write` | boolean |  | Folder: also save zig-anything/PLAN.md. |
+| `json` | boolean |  | Folder: print the plan as JSON. |
 
 ## `bridge`
 

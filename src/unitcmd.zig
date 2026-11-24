@@ -195,11 +195,14 @@ fn detectLang(ctx: Ctx, a: Args, source: []const u8) !Lang {
 // ------------------------------------------------------------ analyze
 
 pub fn cmdAnalyze(ctx: Ctx, args: []const []const u8) !u8 {
-    const a = try parseArgs(ctx, args, &.{"lang"}, &.{});
+    const a = try parseArgs(ctx, args, &.{"lang"}, &.{ "json", "write" });
     if (a.positional.len != 1) {
-        try ctx.err.writeAll("error: give one source file\n");
+        try ctx.err.writeAll("error: give one source file, or a folder for a port plan\n");
         return error.Usage;
     }
+    if (Io.Dir.cwd().statFile(ctx.io, a.positional[0], .{})) |st| {
+        if (st.kind == .directory) return @import("plan.zig").cmdPlan(ctx, a.positional[0], a.has("json"), a.has("write"));
+    } else |_| {}
     const l = try detectLang(ctx, a, a.positional[0]);
     const res = try analyzeSource(ctx, l, a.positional[0], null);
     try ctx.out.print("{s}\n", .{res.json});
