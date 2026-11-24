@@ -9,6 +9,8 @@
 //!   app-cases/<name>/stdout      stdout pattern
 //!   app-cases/<name>/stderr      stderr pattern
 //!   app-cases/<name>/out/...     patterns of files the program wrote
+//!   app-cases/<name>/effects     pattern of the email and webhooks it sent
+//!                                (only with `--effects`)
 //!
 //! See docs/case-format.md.
 
@@ -52,6 +54,8 @@ pub const AppConfig = struct {
     timeout_ms: u64 = 30_000,
     /// HTTP mode: the port the server listens on (it gets PORT=<port>).
     http_port: ?u16 = null,
+    /// Side effects recorded per case: "smtp", "http" (see effects.zig).
+    effects: []const []const u8 = &.{},
 };
 
 pub const Case = struct {
@@ -79,6 +83,8 @@ pub const Case = struct {
     http_headers: []const [2][]const u8 = &.{},
     http_status: ?u16 = null,
     http_content_type: ?[]const u8 = null,
+    /// The `effects` sidecar holds what the program sent.
+    effects: bool = false,
 };
 
 pub fn parseInputs(arena: Allocator, text: []const u8) ![]Input {

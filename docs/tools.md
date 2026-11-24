@@ -232,9 +232,9 @@ Run the whole loop for a source file: bridge, record, diff, and gate + enable on
 
 ## `app_record`
 
-CLI: `zig-anything app record [--inputs …] [--out …] [--traps] [--http …] [--timeout …] [--normalize …] [--env …] -- <command…>`
+CLI: `zig-anything app record [--inputs …] [--out …] [--traps] [--http …] [--effects …] [--timeout …] [--normalize …] [--env …] -- <command…>`
 
-Whole-app mode: run a CLI program on every input twice in a sandbox and record stdout, stderr, exit status and written files.
+Whole-app mode: run a CLI program on every input twice in a sandbox and record stdout, stderr, exit status and written files (and with effects, the email and webhooks it sends).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -243,6 +243,7 @@ Whole-app mode: run a CLI program on every input twice in a sandbox and record s
 | `out` | string |  | Recording folder (default zig-anything). |
 | `traps` | boolean |  | Add trap variants of every input. |
 | `http` | integer |  | HTTP mode: the server's port; inputs are requests {method, path, headers, body}. |
+| `effects` | string |  | smtp, http or smtp,http: run local sinks (SMTP_HOST/SMTP_PORT, WEBHOOK_URL) and record what the program sends; replay compares it. |
 | `timeout` | integer |  | Seconds per run (default 30). |
 | `normalize` | string[] |  | Normalizers: built-in names or name=regex. |
 | `env` | string[] |  | Environment for every run: KEY or KEY=VALUE. |

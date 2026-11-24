@@ -1,0 +1,2 @@
+{"name":"health","method":"GET","path":"/health"}
+{"name":"signup-cy","method":"POST","path":"/signup?user=cy","body":""}

@@ -106,12 +106,13 @@ pub const all = [_]Tool{
         source_p,                                                   fn_p,                                                                   lang_p,
         .{ .name = "name", .kind = .string, .desc = "Unit name." }, .{ .name = "no_enable", .kind = .boolean, .desc = "Stop after gate." },
     } },
-    .{ .name = "app_record", .cli = &.{ "app", "record" }, .desc = "Whole-app mode: run a CLI program on every input twice in a sandbox and record stdout, stderr, exit status and written files.", .params = &.{
+    .{ .name = "app_record", .cli = &.{ "app", "record" }, .desc = "Whole-app mode: run a CLI program on every input twice in a sandbox and record stdout, stderr, exit status and written files (and with effects, the email and webhooks it sends).", .params = &.{
         .{ .name = "command", .kind = .strings, .required = true, .command = true, .desc = "The original program and its fixed arguments, e.g. [\"python3\", \"app.py\"]." },
         .{ .name = "inputs", .kind = .string, .desc = "inputs.jsonl (default <out>/inputs.jsonl)." },
         .{ .name = "out", .kind = .string, .desc = "Recording folder (default zig-anything)." },
         .{ .name = "traps", .kind = .boolean, .desc = "Add trap variants of every input." },
         .{ .name = "http", .kind = .integer, .desc = "HTTP mode: the server's port; inputs are requests {method, path, headers, body}." },
+        .{ .name = "effects", .kind = .string, .desc = "smtp, http or smtp,http: run local sinks (SMTP_HOST/SMTP_PORT, WEBHOOK_URL) and record what the program sends; replay compares it." },
         .{ .name = "timeout", .kind = .integer, .desc = "Seconds per run (default 30)." },
         .{ .name = "normalize", .kind = .strings, .desc = "Normalizers: built-in names or name=regex." },
         .{ .name = "env", .kind = .strings, .desc = "Environment for every run: KEY or KEY=VALUE." },

@@ -119,6 +119,12 @@ pub fn build(b: *std.Build) void {
     e2e_step.dependOn(&e2e_php.step);
     b.step("e2e-php", "Unit mode end-to-end test for PHP").dependOn(&e2e_php.step);
 
+    const e2e_fx = b.addSystemCommand(&.{ "sh", "tests/e2e_effects.sh" });
+    e2e_fx.addArtifactArg(exe);
+    e2e_fx.has_side_effects = true;
+    e2e_step.dependOn(&e2e_fx.step);
+    b.step("e2e-effects", "End-to-end test for side-effect recording (SMTP, webhooks)").dependOn(&e2e_fx.step);
+
     const e2e_kt = b.addSystemCommand(&.{ "sh", "tests/e2e_unit_kotlin.sh" });
     e2e_kt.addArtifactArg(exe);
     e2e_kt.setEnvironmentVariable("ZIG", b.graph.zig_exe);

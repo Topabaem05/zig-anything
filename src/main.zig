@@ -73,6 +73,8 @@ const usage =
     \\  --traps                    add trap variants of every input (Unicode, numbers, empty, long)
     \\  --http PORT                HTTP mode: start the server (PORT=<port>) and send each input
     \\                             {"method","path","headers","body"} as a request
+    \\  --effects smtp,http        also record the email (SMTP) and webhooks (HTTP) it sends,
+    \\                             through local sinks given as SMTP_HOST/SMTP_PORT and WEBHOOK_URL
     \\  --timeout SECS             time limit per run (default: 30)
     \\  --normalize NAME[=REGEX]   add a normalizer (built-in: timestamp, uuid, epoch, hexaddr)
     \\  --no-default-normalizers   do not apply timestamp and uuid by default
@@ -244,6 +246,12 @@ fn appRecord(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args
                 try err.print("error: --http needs a port number, got {s}\n", .{v});
                 return error.Usage;
             };
+        } else if (eql(a, "--effects")) {
+            const v = try value(split.opts, &i, err);
+            o.effects = @import("effects.zig").parseKinds(v) orelse {
+                try err.print("error: --effects takes smtp, http or smtp,http, got {s}\n", .{v});
+                return error.Usage;
+            };
         } else if (eql(a, "--timeout")) {
             o.timeout_ms = try seconds(try value(split.opts, &i, err), err);
         } else if (eql(a, "--no-default-normalizers")) {
@@ -362,6 +370,7 @@ test {
     _ = @import("tune.zig");
     _ = @import("map.zig");
     _ = @import("profile.zig");
+    _ = @import("effects.zig");
     _ = @import("tools.zig");
     _ = @import("mcp.zig");
     _ = @import("agent.zig");

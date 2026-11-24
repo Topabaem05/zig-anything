@@ -8,6 +8,7 @@
 |---|---|---|
 | app record/replay (CLI) | Python `tcli` → Zig 포트, `--traps` 182케이스 | 182/182, 버그 포트는 해당 2케이스만 실패, 재기록이 바이트 단위로 같음 |
 | app front-door/wire/lift | `tcli` | 100% → 70% fallback(lift 거부) → 0%, lifted 17/17 |
+| app 부수효과 | `signup.py`(CLI), `server.py`(HTTP) | 메일·웹훅 기록, 원본 재생 통과, 메일을 두 번 보내는 재작성은 해당 케이스의 effects에서만 실패 |
 | app HTTP | Python `http.server` → Zig TCP 서버 | 11/11, 돌연변이는 `div-neg`만 |
 | Python unit | CPython `colorsys`, `textkit` | 1182/1182, 890/890, enable/disable/shadow/fallback, package(pip) |
 | C unit | `mathx.c` | 1216/1216 (SEGV 포함), 원본·Zig 라이브러리 링크 결과 같음 |
@@ -50,4 +51,5 @@
 * JS: N-API 경로 없이 wasm32만 쓴다. `export const` 함수는 enable할 수 없다.
 * Go: 구조체·포인터·인터페이스 타입, 메서드, 제네릭은 건너뛴다.
 * Java: 객체 타입·컬렉션·오버로드(첫 번째만)·varargs는 건너뛴다.
-* app 모드: 샌드박스 밖에 쓰는 파일, 네트워크 부수효과, DB 상태는 기록하지 않는다.
+* app 모드: 샌드박스 밖에 쓰는 파일과 DB 상태는 기록하지 않는다. 네트워크 부수효과는
+  `--effects`로 SMTP와 HTTP(웹훅)만 기록한다. 프로그램이 주소를 환경 변수에서 읽어야 한다.

@@ -1,0 +1,4 @@
+{"name":"signup-ada","args":["signup","ada"]}
+{"name":"signup-bob","args":["signup","bob"]}
+{"name":"count","args":["count","a","b"]}
+{"name":"usage","args":[]}

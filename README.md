@@ -180,6 +180,20 @@ zig-anything app lift
 
 HTTP 서버는 `app record --http PORT -- <서버 명령>`으로 같은 흐름을 쓴다.
 
+### 부수효과: 이메일과 웹훅
+
+출력이 같아도 메일을 두 번 보내는 재작성은 틀렸다. `--effects`로 그것까지 기록한다.
+
+```bash
+zig-anything app record --effects smtp,http --inputs inputs.jsonl -- python3 app.py
+```
+
+기록과 재생 동안 zig-anything이 127.0.0.1에 SMTP 서버와 HTTP 서버를 띄우고, 프로그램에
+`SMTP_HOST`/`SMTP_PORT`와 `WEBHOOK_URL`로 알려 준다. 케이스마다 보낸 메시지(봉투, 헤더, 본문)와
+요청(메서드, 경로, content-type, 본문)이 `effects` 파일에 남고, `app replay`가 stdout처럼
+비교한다. 개수가 다르면 `effects:count`로 먼저 알려 준다(예: `smtp 1, http 1` → `smtp 2, http 1`).
+HTTP 모드(`--http`)에서도 요청마다 같다. DB 상태는 아직 기록하지 않는다.
+
 ## 에이전트와 함께
 
 ```bash
