@@ -115,7 +115,7 @@ pub fn loadUnit(ctx: Ctx, ref: []const u8) !struct { unit: Unit, paths: unit_mod
 pub fn driverCommand(ctx: Ctx, l: Lang, u: ?Unit) ![]const []const u8 {
     return switch (l) {
         .go => try @import("lang_go.zig").driverArgv(ctx, u orelse return error.NeedUnit),
-        .java => try @import("lang_java.zig").driverArgv(ctx, u orelse return error.NeedUnit),
+        .java, .kotlin => try @import("lang_java.zig").driverArgv(ctx, u orelse return error.NeedUnit),
         else => try lang_mod.driverArgv(ctx.arena, ctx.io, l, if (u) |x| x.interpreter else l.defaultInterpreter()),
     };
 }
@@ -157,7 +157,7 @@ pub fn analyzeSource(ctx: Ctx, l: Lang, source: []const u8, interpreter: ?[]cons
         const json = try cdecl.analyze(ctx.arena, ctx.io, source);
         return .{ .json = json, .analysis = try std.json.parseFromSliceLeaky(Analysis, ctx.arena, json, .{ .ignore_unknown_fields = true }) };
     }
-    if (l == .go or l == .java) {
+    if (l == .go or l.isJvm()) {
         const json = switch (l) {
             .go => try @import("lang_go.zig").analyze(ctx, source),
             else => try @import("lang_java.zig").analyze(ctx, source),
@@ -183,7 +183,7 @@ pub fn analyzeSource(ctx: Ctx, l: Lang, source: []const u8, interpreter: ?[]cons
 
 fn detectLang(ctx: Ctx, a: Args, source: []const u8) !Lang {
     if (a.get("lang")) |n| return Lang.fromName(n) orelse {
-        try ctx.err.print("error: unknown --lang {s} (python, c, js, go, ruby, java, php)\n", .{n});
+        try ctx.err.print("error: unknown --lang {s} (python, c, js, go, ruby, java, php, kotlin)\n", .{n});
         return error.Usage;
     };
     return Lang.detect(source) orelse {
@@ -302,7 +302,7 @@ pub fn cmdBridge(ctx: Ctx, args: []const []const u8) !u8 {
     const w = try scaffold.write(ctx.arena, ctx.io, u, l.target(), builtin.zig_version_string);
     try lang_mod.writeWrapper(ctx.arena, ctx.io, ctx.env, l, u);
     if (l == .go) try @import("lang_go.zig").writeDriver(ctx, u);
-    if (l == .java) try @import("lang_java.zig").writeDriver(ctx, u);
+    if (l.isJvm()) try @import("lang_java.zig").writeDriver(ctx, u);
 
     try ctx.out.print("unit {s}: {d} function(s) from {s} ({s})\n", .{ name, u.functions.len, source, @tagName(l) });
     for (u.functions) |f| {
@@ -359,7 +359,7 @@ pub fn cmdRefresh(ctx: Ctx, args: []const []const u8) !u8 {
     _ = try scaffold.write(ctx.arena, ctx.io, lu.unit, lu.lang.target(), builtin.zig_version_string);
     try lang_mod.writeWrapper(ctx.arena, ctx.io, ctx.env, lu.lang, lu.unit);
     if (lu.lang == .go) try @import("lang_go.zig").writeDriver(ctx, lu.unit);
-    if (lu.lang == .java) try @import("lang_java.zig").writeDriver(ctx, lu.unit);
+    if (lu.lang.isJvm()) try @import("lang_java.zig").writeDriver(ctx, lu.unit);
     try ctx.out.print("refreshed bridge.zig, zart.zig and the wrapper of {s} (port.zig untouched)\n", .{lu.unit.name});
     return 0;
 }
@@ -492,7 +492,7 @@ pub fn buildPort(ctx: Ctx, u: Unit, l: Lang, optimize: []const u8) !bool {
         return false;
     }
     if (l == .go) try @import("lang_go.zig").afterBuild(ctx, u);
-    if (l == .java) try @import("lang_java.zig").afterBuild(ctx, u);
+    if (l.isJvm()) try @import("lang_java.zig").afterBuild(ctx, u);
     return true;
 }
 

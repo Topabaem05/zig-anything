@@ -13,7 +13,7 @@ zig-anything은 "같은가?"에 답한다. 도구 자체도 Zig로 썼고 외부
 
 **English summary.** zig-anything records what existing code does and checks a Zig
 rewrite against that recording, case by case, before callers switch over. It works on
-single functions (Python, C, TypeScript/JavaScript, Go, Ruby, Java, PHP) and on whole CLI or
+single functions (Python, C, TypeScript/JavaScript, Go, Ruby, Java, Kotlin, PHP) and on whole CLI or
 HTTP programs. It ships as one dependency-free Zig binary with an MCP server and an
 agent skill. See [docs/real-world.md](docs/real-world.md) for verified ports of
 CPython's `colorsys` and Ruby's `shellwords`.
@@ -29,6 +29,7 @@ CPython's `colorsys` and Ruby's `shellwords`.
 | unit | Ruby 모듈 함수 | Ruby 드라이버 | Fiddle 래퍼, `enable`로 별칭까지 prepend |
 | unit | PHP 최상위 함수(네임스페이스 포함) | PHP 드라이버(`token_get_all` 분석) | `ext-ffi` 래퍼: 원본 대신 `require`하면 같은 함수를 선언하고, 포트를 못 실으면 원본을 `require`한다 |
 | unit | Java static 메서드 | 생성된 Java 드라이버 | 원래 서명의 `zigport.ZigPort` (JNI) |
+| unit | Kotlin 최상위 함수 | `kotlinc`로 컴파일, Java 드라이버(`<File>Kt` 클래스) | Java와 같은 `zigport.ZigPort` (JNI), Kotlin에서 그대로 부른다 |
 | app | CLI 프로그램 | 샌드박스에서 두 번 실행 | front door → wire → lift |
 | app | HTTP 서버 | 요청을 두 번 보냄 | 대상 서버를 띄워 대조 |
 

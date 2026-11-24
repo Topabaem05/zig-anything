@@ -4,6 +4,11 @@
 //! original and the wrapper into classes/). The caller-facing wrapper is
 //! zig/<unit>/java/zigport/ZigPort.java, which calls the port through a
 //! small JNI shim (libza_<unit>_jni) built with `zig cc` after `zig build`.
+//!
+//! Kotlin units reuse all of it: top-level functions of a .kt file compile
+//! to static methods of `<package>.<File>Kt`, which the driver calls by
+//! reflection like a Java class. The source is compiled with kotlinc
+//! (cached by its hash) and runs with kotlin-stdlib on the class path.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -132,7 +137,130 @@ pub fn analyzeText(arena: Allocator, path: []const u8, src: []const u8) ![]const
 
 pub fn analyze(ctx: Ctx, source: []const u8) ![]const u8 {
     const src = try Io.Dir.cwd().readFileAlloc(ctx.io, source, ctx.arena, .limited(64 << 20));
+    if (std.mem.endsWith(u8, source, ".kt")) return analyzeKotlin(ctx.arena, source, src);
     return analyzeText(ctx.arena, source, src);
+}
+
+/// Kotlin type -> the Java type of the compiled static method, or null.
+fn kotlinToJava(t: []const u8) ?[]const u8 {
+    const table = [_][2][]const u8{
+        .{ "Int", "int" },            .{ "Long", "long" },              .{ "Short", "short" },            .{ "Byte", "byte" },
+        .{ "Double", "double" },      .{ "Float", "float" },            .{ "Boolean", "boolean" },        .{ "String", "String" },
+        .{ "Unit", "void" },          .{ "IntArray", "int[]" },         .{ "LongArray", "long[]" },       .{ "DoubleArray", "double[]" },
+        .{ "ByteArray", "byte[]" },   .{ "BooleanArray", "boolean[]" }, .{ "Array<String>", "String[]" }, .{ "FloatArray", "float[]" },
+        .{ "ShortArray", "short[]" },
+    };
+    for (table) |e| if (std.mem.eql(u8, t, e[0])) return e[1];
+    return null;
+}
+
+/// File facade class name: TextKit.kt -> TextKitKt, unless @file:JvmName.
+fn kotlinFacade(arena: Allocator, path: []const u8, src: []const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, src, "@file:JvmName(\"")) |p| {
+        const b = p + "@file:JvmName(\"".len;
+        if (std.mem.indexOfScalarPos(u8, src, b, '"')) |e| return arena.dupe(u8, src[b..e]);
+    }
+    const stem = std.fs.path.stem(path);
+    if (stem.len == 0) return "Kt";
+    return std.fmt.allocPrint(arena, "{c}{s}Kt", .{ std.ascii.toUpper(stem[0]), stem[1..] });
+}
+
+pub fn analyzeKotlin(arena: Allocator, path: []const u8, src: []const u8) ![]const u8 {
+    const s = try lang_go.strip(arena, src);
+    var pkg: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, s, '\n');
+    while (lines.next()) |l| {
+        const t = std.mem.trim(u8, l, " \t\r");
+        if (std.mem.startsWith(u8, t, "package ")) {
+            pkg = std.mem.trim(u8, t["package ".len..], " ;");
+            break;
+        }
+    }
+    const Param = struct { name: []const u8, type: []const u8, ctype: []const u8 };
+    const Func = struct { name: []const u8, params: []const Param, returns: []const u8, creturns: []const u8, line: u32 };
+    const Risk = struct { line: u32, kind: []const u8, detail: []const u8 };
+    var funcs: std.ArrayList(Func) = .empty;
+    var risks: std.ArrayList(Risk) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == '{') depth += 1 else if (s[i] == '}') depth -|= 1;
+        if (depth != 0) continue;
+        if (!std.mem.startsWith(u8, s[i..], "fun ") or (i > 0 and isIdent(s[i - 1]))) continue;
+        // Modifiers on the same line before `fun`.
+        const ls = if (std.mem.lastIndexOfScalar(u8, s[0..i], '\n')) |n| n + 1 else 0;
+        const mods = std.mem.trim(u8, s[ls..i], " \t");
+        const line: u32 = @intCast(std.mem.count(u8, s[0..i], "\n") + 1);
+        if (std.mem.indexOf(u8, mods, "private") != null or std.mem.indexOf(u8, mods, "internal") != null) continue;
+        if (std.mem.indexOf(u8, mods, "suspend") != null or std.mem.indexOf(u8, mods, "inline") != null or std.mem.indexOf(u8, mods, "operator") != null) {
+            try risks.append(arena, .{ .line = line, .kind = "signature", .detail = try std.fmt.allocPrint(arena, "'{s}' function; skipped", .{mods}) });
+            continue;
+        }
+        const k = i + "fun ".len;
+        const paren = std.mem.indexOfScalarPos(u8, s, k, '(') orelse continue;
+        const name = std.mem.trim(u8, s[k..paren], " \t");
+        if (name.len == 0 or name[0] == '<' or std.mem.indexOfScalar(u8, name, '.') != null) {
+            try risks.append(arena, .{ .line = line, .kind = "signature", .detail = try std.fmt.allocPrint(arena, "generic or extension function '{s}'; skipped", .{name}) });
+            continue;
+        }
+        if (std.mem.eql(u8, name, "main")) continue;
+        // Matching close paren (types like Array<String> have no parens).
+        const close = std.mem.indexOfScalarPos(u8, s, paren, ')') orelse continue;
+        // Return type: `): T {`, `): T =`, or nothing (Unit with a block).
+        var j = close + 1;
+        while (j < s.len and (s[j] == ' ' or s[j] == '\t')) j += 1;
+        var rtype: []const u8 = "Unit";
+        if (j < s.len and s[j] == ':') {
+            const e = std.mem.indexOfAnyPos(u8, s, j + 1, "{=\n") orelse s.len;
+            rtype = std.mem.trim(u8, s[j + 1 .. e], " \t\r");
+        } else if (j < s.len and s[j] == '=') {
+            try risks.append(arena, .{ .line = line, .kind = "type", .detail = try std.fmt.allocPrint(arena, "{s}: expression body without a declared return type; declare it to port", .{name}) });
+            continue;
+        }
+        const jret = kotlinToJava(rtype) orelse {
+            try risks.append(arena, .{ .line = line, .kind = "type", .detail = try std.fmt.allocPrint(arena, "{s}: unsupported return type '{s}'; skipped", .{ name, rtype }) });
+            continue;
+        };
+        if (seen.contains(name)) {
+            try risks.append(arena, .{ .line = line, .kind = "overload", .detail = try std.fmt.allocPrint(arena, "{s} is overloaded; only the first one is ported", .{name}) });
+            continue;
+        }
+        var params: std.ArrayList(Param) = .empty;
+        var ok = true;
+        var it = std.mem.splitScalar(u8, s[paren + 1 .. close], ',');
+        while (it.next()) |raw| {
+            const p = std.mem.trim(u8, raw, " \t\r\n");
+            if (p.len == 0) continue;
+            const colon = std.mem.indexOfScalar(u8, p, ':') orelse {
+                ok = false;
+                break;
+            };
+            if (std.mem.indexOfScalar(u8, p, '=') != null or std.mem.startsWith(u8, p, "vararg ")) {
+                try risks.append(arena, .{ .line = line, .kind = "signature", .detail = try std.fmt.allocPrint(arena, "{s}: default or vararg parameter '{s}'; skipped", .{ name, p }) });
+                ok = false;
+                break;
+            }
+            const pname = std.mem.trim(u8, p[0..colon], " \t");
+            const ptype = std.mem.trim(u8, p[colon + 1 ..], " \t");
+            const jt = kotlinToJava(ptype);
+            const pd = if (jt) |x| try dialect(arena, x) else null;
+            if (pd == null or std.mem.eql(u8, pd.?, "None")) {
+                try risks.append(arena, .{ .line = line, .kind = "type", .detail = try std.fmt.allocPrint(arena, "{s}: unsupported parameter type '{s}'; skipped", .{ name, ptype }) });
+                ok = false;
+                break;
+            }
+            try params.append(arena, .{ .name = pname, .type = pd.?, .ctype = jt.? });
+        }
+        if (!ok) continue;
+        try seen.put(arena, name, {});
+        try funcs.append(arena, .{ .name = name, .params = params.items, .returns = (try dialect(arena, jret)).?, .creturns = jret, .line = line });
+    }
+    const facade = try kotlinFacade(arena, path, src);
+    const module = if (pkg) |p| try std.fmt.allocPrint(arena, "{s}.{s}", .{ p, facade }) else facade;
+    var aw: Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(.{ .schema = "zig-anything/analyze@1", .lang = "kotlin", .source = path, .module = module, .functions = funcs.items, .risks = risks.items }, .{}, &aw.writer);
+    return aw.toOwnedSlice();
 }
 
 // ------------------------------------------------------------ generation
@@ -218,11 +346,48 @@ fn run(ctx: Ctx, argv: []const []const u8, what: []const u8) !void {
     }
 }
 
+/// kotlin-stdlib.jar: $KOTLIN_HOME/lib, else next to kotlinc on PATH.
+fn kotlinStdlib(ctx: Ctx) ![]const u8 {
+    if (ctx.env.get("KOTLIN_HOME")) |h| if (h.len > 0) return std.fs.path.join(ctx.arena, &.{ h, "lib", "kotlin-stdlib.jar" });
+    const path = ctx.env.get("PATH") orelse "";
+    var it = std.mem.tokenizeScalar(u8, path, ':');
+    while (it.next()) |dir| {
+        const k = try std.fs.path.join(ctx.arena, &.{ dir, "kotlinc" });
+        const real = Io.Dir.cwd().realPathFileAlloc(ctx.io, k, ctx.arena) catch continue;
+        const home = std.fs.path.dirname(std.fs.path.dirname(real) orelse continue) orelse continue;
+        return std.fs.path.join(ctx.arena, &.{ home, "lib", "kotlin-stdlib.jar" });
+    }
+    try ctx.err.writeAll("error: cannot find kotlinc (put it on PATH or set KOTLIN_HOME)\n");
+    return error.Reported;
+}
+
+/// Compiles the Kotlin original into `classes` unless that build is of the
+/// same source (kotlinc takes seconds).
+fn compileKotlin(ctx: Ctx, u: Unit, classes: []const u8) !void {
+    const sha = try unit_mod.sha256File(ctx.arena, ctx.io, u.source);
+    const stamp = try std.fs.path.join(ctx.arena, &.{ classes, ".kotlin-source.sha256" });
+    if (Io.Dir.cwd().readFileAlloc(ctx.io, stamp, ctx.arena, .limited(128))) |old| {
+        if (std.mem.eql(u8, old, sha)) return;
+    } else |_| {}
+    try run(ctx, &.{ "kotlinc", "-nowarn", u.source, "-d", classes }, "kotlinc");
+    try Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = stamp, .data = sha });
+}
+
 /// Compiles the driver, the wrapper and the original into classes/.
 pub fn driverArgv(ctx: Ctx, u: Unit) ![]const []const u8 {
     const d = try driverDir(ctx.arena, u);
     const classes = try std.fs.path.join(ctx.arena, &.{ d, "classes" });
     const wdir = std.fs.path.dirname(u.wrapper).?;
+    if (std.mem.eql(u8, u.lang, "kotlin")) {
+        try Io.Dir.cwd().createDirPath(ctx.io, classes);
+        try compileKotlin(ctx, u, classes);
+        const cp = try std.fmt.allocPrint(ctx.arena, "{s}:{s}", .{ classes, try kotlinStdlib(ctx) });
+        try run(ctx, &.{
+            "javac",                                                 "-nowarn",                                                  "-encoding", "UTF-8", "-cp", cp, "-d", classes,
+            try std.fs.path.join(ctx.arena, &.{ d, "Driver.java" }), try std.fs.path.join(ctx.arena, &.{ wdir, "ZaJson.java" }), u.wrapper,
+        }, "javac");
+        return ctx.arena.dupe([]const u8, &.{ "java", "-Dfile.encoding=UTF-8", "-cp", cp, "Driver" });
+    }
     try run(ctx, &.{
         "javac",                                                 "-nowarn",                                                  "-encoding", "UTF-8",  "-d", classes,
         try std.fs.path.join(ctx.arena, &.{ d, "Driver.java" }), try std.fs.path.join(ctx.arena, &.{ wdir, "ZaJson.java" }), u.wrapper,   u.source,

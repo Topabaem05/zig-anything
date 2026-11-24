@@ -12,8 +12,8 @@ List the portable functions of a source file with parameter types, and risks (I/
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java). |
-| `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java. |
+| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java, .kt, .php). |
+| `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java, kotlin, php. |
 
 ## `bridge`
 
@@ -23,9 +23,9 @@ Create a unit: zig-anything/units/<unit>/unit.json, the Zig port project zig/<un
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java). |
+| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java, .kt, .php). |
 | `fn` | string[] |  | Only these functions (default: every portable one). |
-| `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java. |
+| `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java, kotlin, php. |
 | `name` | string |  | Unit name (default: file stem). |
 | `force` | boolean |  | Regenerate the generated files; port.zig is kept. |
 | `batch` | string |  | FUNCTION:PARAMETER (Python, JS, Ruby): add a batch class, e.g. SlugBatch(items).run(...), that keeps the items in Zig and runs the function over all of them per call, on all cores (JS: one thread). Replaces the unit's batches. |
@@ -224,9 +224,9 @@ Run the whole loop for a source file: bridge, record, diff, and gate + enable on
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java). |
+| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java, .kt, .php). |
 | `fn` | string[] |  | Only these functions (default: every portable one). |
-| `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java. |
+| `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java, kotlin, php. |
 | `name` | string |  | Unit name. |
 | `no_enable` | boolean |  | Stop after gate. |
 
@@ -298,5 +298,5 @@ Whole-app mode: copy the front door to a standalone Zig program without the fall
 
 CLI: `zig-anything doctor`
 
-Show which toolchains are available (zig, python3, node, go, ruby, java).
+Show which toolchains are available (zig, python3, node, go, ruby, java, kotlinc, php).
 

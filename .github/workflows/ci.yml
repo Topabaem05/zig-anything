@@ -37,6 +37,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      - name: Install kotlinc
+        run: |
+          curl -sSfL https://github.com/JetBrains/kotlin/releases/download/v2.0.21/kotlin-compiler-2.0.21.zip -o kotlin.zip
+          unzip -q kotlin.zip
+          echo "$PWD/kotlinc/bin" >> "$GITHUB_PATH"
       - uses: shivammathur/setup-php@v2
         with:
           php-version: "8.3"

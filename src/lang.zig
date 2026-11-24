@@ -21,23 +21,30 @@ pub const Lang = enum {
     ruby,
     java,
     php,
+    kotlin,
 
     pub fn fromName(name: []const u8) ?Lang {
         if (std.mem.eql(u8, name, "ts") or std.mem.eql(u8, name, "typescript") or std.mem.eql(u8, name, "javascript")) return .js;
         if (std.mem.eql(u8, name, "py")) return .python;
         if (std.mem.eql(u8, name, "rb")) return .ruby;
+        if (std.mem.eql(u8, name, "kt")) return .kotlin;
         return std.meta.stringToEnum(Lang, name);
     }
 
     pub fn detect(path: []const u8) ?Lang {
         const ext = std.fs.path.extension(path);
         const table = [_]struct { []const u8, Lang }{
-            .{ ".py", .python }, .{ ".c", .c },     .{ ".h", .c },    .{ ".js", .js }, .{ ".mjs", .js },
-            .{ ".cjs", .js },    .{ ".ts", .js },   .{ ".mts", .js }, .{ ".go", .go }, .{ ".rb", .ruby },
-            .{ ".java", .java }, .{ ".php", .php },
+            .{ ".py", .python }, .{ ".c", .c },     .{ ".h", .c },       .{ ".js", .js }, .{ ".mjs", .js },
+            .{ ".cjs", .js },    .{ ".ts", .js },   .{ ".mts", .js },    .{ ".go", .go }, .{ ".rb", .ruby },
+            .{ ".java", .java }, .{ ".php", .php }, .{ ".kt", .kotlin },
         };
         for (table) |e| if (std.mem.eql(u8, ext, e[0])) return e[1];
         return null;
+    }
+
+    /// Java and Kotlin share the JVM bridge.
+    pub fn isJvm(l: Lang) bool {
+        return l == .java or l == .kotlin;
     }
 
     pub fn target(l: Lang) scaffold.Target {
@@ -52,6 +59,7 @@ pub const Lang = enum {
             .ruby => "ruby",
             .java => "java",
             .php => "php",
+            .kotlin => "java",
         };
     }
 };
@@ -105,7 +113,7 @@ pub fn driverArgv(arena: Allocator, io: Io, l: Lang, interpreter: []const u8) ![
             try cwd.writeFile(io, .{ .sub_path = path, .data = try std.mem.concat(arena, u8, &.{ "<?php\n", codec, "\n", php_driver }) });
             return arena.dupe([]const u8, &.{ interpreter, "-d", "ffi.enable=1", "-d", "display_errors=stderr", path });
         },
-        .go, .java => return error.DriverIsPerUnit,
+        .go, .java, .kotlin => return error.DriverIsPerUnit,
     }
 }
 
@@ -117,7 +125,7 @@ pub fn wrapperPath(arena: Allocator, l: Lang, port_dir: []const u8, name: []cons
         .js => std.fmt.allocPrint(arena, "{s}/js/{s}.zig.mjs", .{ port_dir, name }),
         .ruby => std.fmt.allocPrint(arena, "{s}/ruby/{s}_zig.rb", .{ port_dir, name }),
         .go => std.fmt.allocPrint(arena, "{s}/go/zigport/zigport.go", .{port_dir}),
-        .java => std.fmt.allocPrint(arena, "{s}/java/zigport/ZigPort.java", .{port_dir}),
+        .java, .kotlin => std.fmt.allocPrint(arena, "{s}/java/zigport/ZigPort.java", .{port_dir}),
         .php => std.fmt.allocPrint(arena, "{s}/php/{s}_zig.php", .{ port_dir, name }),
     };
 }
@@ -204,7 +212,7 @@ pub fn writeWrapperWith(arena: Allocator, io: Io, env: *const std.process.Enviro
         .ruby => try std.mem.concat(arena, u8, &.{ ruby_codec, try replaceAll(arena, ruby_wrapper, &pairs) }),
         .c => try cHeader(arena, u),
         .go => try replaceAll(arena, go_wrapper, &pairs),
-        .java => try replaceAll(arena, java_wrapper, &pairs),
+        .java, .kotlin => try replaceAll(arena, java_wrapper, &pairs),
         .php => try phpWrapper(arena, io, env, u, lib_dir),
     };
     try cwd.writeFile(io, .{ .sub_path = u.wrapper, .data = text });

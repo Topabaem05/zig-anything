@@ -14,6 +14,7 @@
 | TS/JS unit | `jskit.ts` (wasm32) | 881/881, enable, package(npm) |
 | Ruby unit | Ruby `shellwords` | 494/494, 별칭 포함 enable |
 | Go unit | `gokit.go` | 849/849, Go 호출자가 생성 래퍼 사용 |
+| Kotlin unit | `TextKit.kt` (kotlinc, JNI) | 1070/1070, Kotlin 호출자가 빠른 경로로 사용, 제네릭·확장 함수는 risk로 건너뜀, 돌연변이 |
 | PHP unit | `phpkit.php` (ext-ffi, 네임스페이스) | 898/898, 래퍼 호출자, 라이브러리 없을 때 원본으로, strict 거부, 배치, 돌연변이 |
 | Java unit | `TextOps.java` (JNI) | 842/842, Java 호출자가 생성 래퍼 사용 |
 | gate / fuzz / bench / report | colorsys, shellwords, gokit, textops | gate 통과, stub·미기록 오류 경로에서 실패 확인 |

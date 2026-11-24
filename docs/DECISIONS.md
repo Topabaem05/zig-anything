@@ -95,6 +95,10 @@
 * **L8. Go와 Java bench는 원본과 래퍼를 같은 리플렉션 경로로 부른다.** Go는 생성된
   `bin/bench`, Java는 `Driver bench`다. 이유: 리플렉션 비용이 양쪽에 같게 들어가 비율이 공정하다.
   호스트 쪽 메모리는 Go `runtime.MemStats.Mallocs`, Java 스레드 할당 바이트로 잰다.
+* **L11. Kotlin은 Java 브리지를 그대로 쓴다.** 최상위 함수는 `<package>.<File>Kt`의 static
+  메서드로 컴파일되므로, 분석기가 Kotlin 타입을 Java 타입으로 옮기면 래퍼·드라이버·JNI 심이 같다.
+  `kotlinc`는 몇 초 걸려서 소스 해시가 같으면 다시 컴파일하지 않는다. 기본값·vararg·제네릭·확장·
+  suspend 함수와 nullable 타입은 risk로 보고 건너뛴다.
 * **L10. PHP 래퍼는 원본 대신 `require`하는 파일이다.** PHP는 함수를 다시 선언할 수 없어서
   `enable`과 shadow 모드가 없다. 래퍼는 같은 네임스페이스에 같은 서명(원문 매개변수와 반환
   타입)으로 함수를 조건부 선언한다. 포트를 못 실으면(또는 old 모드) 원본을 `require`한다.

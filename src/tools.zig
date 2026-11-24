@@ -28,8 +28,8 @@ pub const Tool = struct {
 
 const unit_p: Param = .{ .name = "unit", .kind = .string, .required = true, .positional = true, .desc = "Unit name (or path to its unit.json)." };
 const batch_p: Param = .{ .name = "batch", .kind = .string, .desc = "FUNCTION:PARAMETER (Python, JS, Ruby): add a batch class, e.g. SlugBatch(items).run(...), that keeps the items in Zig and runs the function over all of them per call, on all cores (JS: one thread). Replaces the unit's batches." };
-const source_p: Param = .{ .name = "source", .kind = .string, .required = true, .positional = true, .desc = "Source file of the original (.py, .c, .js/.ts, .go, .rb, .java, .php)." };
-const lang_p: Param = .{ .name = "lang", .kind = .string, .desc = "Language when the extension does not tell: python, c, js, go, ruby, java, php." };
+const source_p: Param = .{ .name = "source", .kind = .string, .required = true, .positional = true, .desc = "Source file of the original (.py, .c, .js/.ts, .go, .rb, .java, .kt, .php)." };
+const lang_p: Param = .{ .name = "lang", .kind = .string, .desc = "Language when the extension does not tell: python, c, js, go, ruby, java, kotlin, php." };
 const fn_p: Param = .{ .name = "fn", .kind = .strings, .desc = "Only these functions (default: every portable one)." };
 
 pub const all = [_]Tool{
@@ -133,7 +133,7 @@ pub const all = [_]Tool{
         .{ .name = "out", .kind = .string, .desc = "Recording folder (default zig-anything)." },
     } },
     .{ .name = "app_lift", .cli = &.{ "app", "lift" }, .desc = "Whole-app mode: copy the front door to a standalone Zig program without the fallback; refuses until replay passes with 0% fallback.", .params = &.{.{ .name = "out", .kind = .string, .desc = "Recording folder (default zig-anything)." }} },
-    .{ .name = "doctor", .cli = &.{"doctor"}, .desc = "Show which toolchains are available (zig, python3, node, go, ruby, java, php)." },
+    .{ .name = "doctor", .cli = &.{"doctor"}, .desc = "Show which toolchains are available (zig, python3, node, go, ruby, java, kotlinc, php)." },
 };
 
 pub fn flagName(arena: Allocator, name: []const u8) ![]const u8 {
