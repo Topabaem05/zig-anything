@@ -44,8 +44,9 @@ fun main() {
 }
 KTEOF
 CLASSES=zig-anything/units/ktkit/java/classes
-STDLIB=$(dirname "$(dirname "$(readlink -f "$(command -v kotlinc)")")")/lib/kotlin-stdlib.jar
-kotlinc -nowarn caller/Caller.kt -cp "$CLASSES" -d caller/out 2>/dev/null
+if [ -n "${KOTLIN_HOME:-}" ]; then KOTLINC="$KOTLIN_HOME/bin/kotlinc"; else KOTLINC=$(command -v kotlinc); fi
+STDLIB=$(dirname "$(dirname "$(readlink -f "$KOTLINC")")")/lib/kotlin-stdlib.jar
+"$KOTLINC" -nowarn caller/Caller.kt -cp "$CLASSES" -d caller/out 2>/dev/null
 test "$(java -cp "caller/out:$CLASSES:$STDLIB" CallerKt 2>/dev/null)" = "2 2147483647,-2147483648 2 ababab ArithmeticException:long overflow IllegalArgumentException:lo > hi fast=true"
 
 echo "-- mutation: truncating remainder is caught in floorMod only"

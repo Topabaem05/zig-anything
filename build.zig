@@ -49,72 +49,64 @@ pub fn build(b: *std.Build) void {
     e2e_step.dependOn(&e2e.step);
     b.step("e2e-app", "Whole-app end-to-end test (tcli)").dependOn(&e2e.step);
 
-    const e2e_py = b.addSystemCommand(&.{ "sh", "tests/e2e_unit_python.sh" });
+    // ZIG goes in through `env`: setting it on the step would freeze the
+    // whole environment at configure time (Zig caches it).
+    const e2e_py = b.addSystemCommand(&.{ "env", b.fmt("ZIG={s}", .{b.graph.zig_exe}), "sh", "tests/e2e_unit_python.sh" });
     e2e_py.addArtifactArg(exe);
-    e2e_py.setEnvironmentVariable("ZIG", b.graph.zig_exe);
     e2e_py.has_side_effects = true;
     e2e_step.dependOn(&e2e_py.step);
     b.step("e2e-python", "Unit mode end-to-end test for Python").dependOn(&e2e_py.step);
 
-    const e2e_c = b.addSystemCommand(&.{ "sh", "tests/e2e_unit_c.sh" });
+    const e2e_c = b.addSystemCommand(&.{ "env", b.fmt("ZIG={s}", .{b.graph.zig_exe}), "sh", "tests/e2e_unit_c.sh" });
     e2e_c.addArtifactArg(exe);
-    e2e_c.setEnvironmentVariable("ZIG", b.graph.zig_exe);
     e2e_c.has_side_effects = true;
     e2e_step.dependOn(&e2e_c.step);
     b.step("e2e-c", "Unit mode end-to-end test for C").dependOn(&e2e_c.step);
 
-    const e2e_js = b.addSystemCommand(&.{ "sh", "tests/e2e_unit_js.sh" });
+    const e2e_js = b.addSystemCommand(&.{ "env", b.fmt("ZIG={s}", .{b.graph.zig_exe}), "sh", "tests/e2e_unit_js.sh" });
     e2e_js.addArtifactArg(exe);
-    e2e_js.setEnvironmentVariable("ZIG", b.graph.zig_exe);
     e2e_js.has_side_effects = true;
     e2e_step.dependOn(&e2e_js.step);
     b.step("e2e-js", "Unit mode end-to-end test for TypeScript/JavaScript").dependOn(&e2e_js.step);
 
-    const e2e_agent = b.addSystemCommand(&.{ "sh", "tests/e2e_agent.sh" });
+    const e2e_agent = b.addSystemCommand(&.{ "env", b.fmt("ZIG={s}", .{b.graph.zig_exe}), "sh", "tests/e2e_agent.sh" });
     e2e_agent.addArtifactArg(exe);
-    e2e_agent.setEnvironmentVariable("ZIG", b.graph.zig_exe);
     e2e_agent.has_side_effects = true;
     e2e_step.dependOn(&e2e_agent.step);
     b.step("e2e-agent", "End-to-end test for go, mcp and setup").dependOn(&e2e_agent.step);
 
-    const e2e_fd = b.addSystemCommand(&.{ "sh", "tests/e2e_frontdoor.sh" });
+    const e2e_fd = b.addSystemCommand(&.{ "env", b.fmt("ZIG={s}", .{b.graph.zig_exe}), "sh", "tests/e2e_frontdoor.sh" });
     e2e_fd.addArtifactArg(exe);
-    e2e_fd.setEnvironmentVariable("ZIG", b.graph.zig_exe);
     e2e_fd.has_side_effects = true;
     e2e_step.dependOn(&e2e_fd.step);
     b.step("e2e-frontdoor", "End-to-end test for app front-door, wire and lift").dependOn(&e2e_fd.step);
 
-    const e2e_http = b.addSystemCommand(&.{ "sh", "tests/e2e_http.sh" });
+    const e2e_http = b.addSystemCommand(&.{ "env", b.fmt("ZIG={s}", .{b.graph.zig_exe}), "sh", "tests/e2e_http.sh" });
     e2e_http.addArtifactArg(exe);
-    e2e_http.setEnvironmentVariable("ZIG", b.graph.zig_exe);
     e2e_http.has_side_effects = true;
     e2e_step.dependOn(&e2e_http.step);
     b.step("e2e-http", "End-to-end test for HTTP mode").dependOn(&e2e_http.step);
 
-    const e2e_rb = b.addSystemCommand(&.{ "sh", "tests/e2e_unit_ruby.sh" });
+    const e2e_rb = b.addSystemCommand(&.{ "env", b.fmt("ZIG={s}", .{b.graph.zig_exe}), "sh", "tests/e2e_unit_ruby.sh" });
     e2e_rb.addArtifactArg(exe);
-    e2e_rb.setEnvironmentVariable("ZIG", b.graph.zig_exe);
     e2e_rb.has_side_effects = true;
     e2e_step.dependOn(&e2e_rb.step);
     b.step("e2e-ruby", "Unit mode end-to-end test for Ruby").dependOn(&e2e_rb.step);
 
-    const e2e_go = b.addSystemCommand(&.{ "sh", "tests/e2e_unit_go.sh" });
+    const e2e_go = b.addSystemCommand(&.{ "env", b.fmt("ZIG={s}", .{b.graph.zig_exe}), "sh", "tests/e2e_unit_go.sh" });
     e2e_go.addArtifactArg(exe);
-    e2e_go.setEnvironmentVariable("ZIG", b.graph.zig_exe);
     e2e_go.has_side_effects = true;
     e2e_step.dependOn(&e2e_go.step);
     b.step("e2e-go", "Unit mode end-to-end test for Go").dependOn(&e2e_go.step);
 
-    const e2e_java = b.addSystemCommand(&.{ "sh", "tests/e2e_unit_java.sh" });
+    const e2e_java = b.addSystemCommand(&.{ "env", b.fmt("ZIG={s}", .{b.graph.zig_exe}), "sh", "tests/e2e_unit_java.sh" });
     e2e_java.addArtifactArg(exe);
-    e2e_java.setEnvironmentVariable("ZIG", b.graph.zig_exe);
     e2e_java.has_side_effects = true;
     e2e_step.dependOn(&e2e_java.step);
     b.step("e2e-java", "Unit mode end-to-end test for Java").dependOn(&e2e_java.step);
 
-    const e2e_php = b.addSystemCommand(&.{ "sh", "tests/e2e_unit_php.sh" });
+    const e2e_php = b.addSystemCommand(&.{ "env", b.fmt("ZIG={s}", .{b.graph.zig_exe}), "sh", "tests/e2e_unit_php.sh" });
     e2e_php.addArtifactArg(exe);
-    e2e_php.setEnvironmentVariable("ZIG", b.graph.zig_exe);
     e2e_php.has_side_effects = true;
     e2e_step.dependOn(&e2e_php.step);
     b.step("e2e-php", "Unit mode end-to-end test for PHP").dependOn(&e2e_php.step);
@@ -125,9 +117,8 @@ pub fn build(b: *std.Build) void {
     e2e_step.dependOn(&e2e_fx.step);
     b.step("e2e-effects", "End-to-end test for side-effect recording (SMTP, webhooks)").dependOn(&e2e_fx.step);
 
-    const e2e_kt = b.addSystemCommand(&.{ "sh", "tests/e2e_unit_kotlin.sh" });
+    const e2e_kt = b.addSystemCommand(&.{ "env", b.fmt("ZIG={s}", .{b.graph.zig_exe}), "sh", "tests/e2e_unit_kotlin.sh" });
     e2e_kt.addArtifactArg(exe);
-    e2e_kt.setEnvironmentVariable("ZIG", b.graph.zig_exe);
     e2e_kt.has_side_effects = true;
     e2e_step.dependOn(&e2e_kt.step);
     b.step("e2e-kotlin", "Unit mode end-to-end test for Kotlin").dependOn(&e2e_kt.step);

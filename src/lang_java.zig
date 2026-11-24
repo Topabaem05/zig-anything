@@ -335,7 +335,8 @@ pub fn writeDriver(ctx: Ctx, u: Unit) !void {
 fn run(ctx: Ctx, argv: []const []const u8, what: []const u8) !void {
     const r = exec.run(ctx.arena, ctx.io, ctx.env, .{ .argv = argv }) catch |e| switch (e) {
         error.CommandNotFound => {
-            try ctx.err.print("error: cannot run {s} (install a JDK 21+)\n", .{argv[0]});
+            const hint: []const u8 = if (std.mem.endsWith(u8, argv[0], "kotlinc")) "put kotlinc on PATH or set KOTLIN_HOME" else "install a JDK 21+";
+            try ctx.err.print("error: cannot run {s} ({s})\n", .{ argv[0], hint });
             return error.Reported;
         },
         else => return e,
@@ -361,6 +362,12 @@ fn kotlinStdlib(ctx: Ctx) ![]const u8 {
     return error.Reported;
 }
 
+/// $KOTLIN_HOME/bin/kotlinc when set, else kotlinc from PATH.
+fn kotlinc(ctx: Ctx) ![]const u8 {
+    if (ctx.env.get("KOTLIN_HOME")) |h| if (h.len > 0) return std.fs.path.join(ctx.arena, &.{ h, "bin", "kotlinc" });
+    return "kotlinc";
+}
+
 /// Compiles the Kotlin original into `classes` unless that build is of the
 /// same source (kotlinc takes seconds).
 fn compileKotlin(ctx: Ctx, u: Unit, classes: []const u8) !void {
@@ -369,7 +376,7 @@ fn compileKotlin(ctx: Ctx, u: Unit, classes: []const u8) !void {
     if (Io.Dir.cwd().readFileAlloc(ctx.io, stamp, ctx.arena, .limited(128))) |old| {
         if (std.mem.eql(u8, old, sha)) return;
     } else |_| {}
-    try run(ctx, &.{ "kotlinc", "-nowarn", u.source, "-d", classes }, "kotlinc");
+    try run(ctx, &.{ try kotlinc(ctx), "-nowarn", u.source, "-d", classes }, "kotlinc");
     try Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = stamp, .data = sha });
 }
 
