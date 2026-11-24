@@ -1,0 +1,4 @@
+{"fn":"poly","args":[2.0],"kwargs":{"b":0.5}}
+{"fn":"clamp","args":[150],"kwargs":{"hi":120}}
+{"fn":"clamp","args":[5],"kwargs":{"lo":9,"hi":1}}
+{"fn":"clamp","args":[],"kwargs":{"nope":1}}

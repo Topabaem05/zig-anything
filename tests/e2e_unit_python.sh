@@ -211,4 +211,31 @@ grep -q '^| 3 | `app/main.py` | 0 | 0 | 2 |$' plan.txt
 test -f zig-anything/PLAN.md
 "$ZA" analyze . --json | $PY -c 'import json,sys; p=json.load(sys.stdin); assert len(p["pieces"]) == 3, p["pieces"]'
 cd ..
+echo "== kwkit: keyword-only and default parameters, keyword --inputs"
+mkdir -p "$WORK/kw" && cd "$WORK/kw"
+cp "$ROOT/tests/fixtures/kwkit/kwkit.py" "$ROOT/tests/fixtures/kwkit/in.jsonl" .
+"$ZA" bridge kwkit.py >/dev/null
+cp "$ROOT/tests/fixtures/kwkit/port.zig" zig/kwkit/src/port.zig
+"$ZA" record kwkit --inputs in.jsonl | tail -1
+grep -q '{"fn":"poly","args":\[2.0,1.0,0.5\],"ok":2.5}' zig-anything/units/kwkit/cases.jsonl
+grep -q "got an unexpected keyword argument 'nope'" zig-anything/units/kwkit/cases.jsonl
+"$ZA" diff kwkit | tail -1
+$PY - <<'PYEOF'
+import sys
+sys.path.insert(0, "."); sys.path.insert(0, "zig/kwkit/python")
+import kwkit, kwkit_zig as w
+calls = [("poly", (2.0,), {}), ("poly", (2.0,), {"b": 1.5}), ("poly", (), {"x": 1.0, "a": 2.0, "b": 3.0}),
+         ("poly", (1.0, 2.0, 3.0), {}), ("poly", (1.0,), {"c": 1}), ("clamp", (500,), {"hi": 200}),
+         ("clamp", (5, 9), {"hi": 1}), ("clamp", (1, 2, 3, 4), {}), ("clamp", (), {"x": 7, "lo": 1, "hi": 3})]
+def run(f, a, k):
+    try:
+        return ("ok", f(*a, **k))
+    except Exception as e:
+        return ("err", type(e).__name__, str(e))
+for name, a, k in calls:
+    want, got = run(getattr(kwkit, name), a, k), run(getattr(w, name), a, k)
+    assert want == got, (name, a, k, want, got)
+print("keyword calls match the original, errors included")
+PYEOF
+cd "$WORK"
 echo "e2e unit python OK"

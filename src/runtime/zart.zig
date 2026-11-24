@@ -834,6 +834,7 @@ const PyMethodDef = extern struct {
 };
 
 const METH_FASTCALL: c_int = 0x0080;
+const METH_KEYWORDS: c_int = 0x0002;
 
 var py: PyApi = undefined;
 var py_ready = false;
@@ -1008,11 +1009,18 @@ fn pyEncode(value: anytype) ?*PyObject {
     }
 }
 
-/// `self` of every native function: a tuple (json_path, raise_error) from
-/// the wrapper.
+/// `self` of every native function: a tuple (json_path, raise_error,
+/// binder) from the wrapper.
 fn pyFallback(self: *PyObject, args: [*]const *PyObject, nargs: isize) ?*PyObject {
     const json_path = py.tuple_get(self, 0) orelse return null;
     return py.vectorcall(json_path, args, @intCast(nargs), null);
+}
+
+/// A call with keywords or another argument count: the wrapper's binder
+/// fills it in as the original would, then calls back with every argument.
+fn pyBind(self: *PyObject, args: [*]const *PyObject, nargs: isize, kwnames: ?*PyObject) ?*PyObject {
+    const binder = py.tuple_get(self, 2) orelse return null;
+    return py.vectorcall(binder, args, @intCast(nargs), kwnames);
 }
 
 fn pyRaise(self: *PyObject, name: []const u8, msg: []const u8) ?*PyObject {
@@ -1032,14 +1040,14 @@ fn PyEntry(comptime D: type, comptime k: usize) type {
     return struct {
         const f = @field(D.PortType, D.functions[k]);
         const name_z: [:0]const u8 = (D.functions[k] ++ "\x00")[0..D.functions[k].len :0];
-        var def: PyMethodDef = .{ .name = name_z.ptr, .meth = @ptrCast(&call), .flags = METH_FASTCALL, .doc = null };
+        var def: PyMethodDef = .{ .name = name_z.ptr, .meth = @ptrCast(&call), .flags = METH_FASTCALL | METH_KEYWORDS, .doc = null };
 
-        fn call(self: ?*PyObject, args: [*]const *PyObject, nargs: isize) callconv(.c) ?*PyObject {
+        fn call(self: ?*PyObject, args: [*]const *PyObject, nargs: isize, kwnames: ?*PyObject) callconv(.c) ?*PyObject {
             const me = self orelse return null;
             const info = @typeInfo(@TypeOf(f)).@"fn";
             const takes_alloc = info.param_types.len > 0 and info.param_types[0].? == Allocator;
             const first = if (takes_alloc) 1 else 0;
-            if (nargs != info.param_types.len - first) return pyFallback(me, args, nargs);
+            if (kwnames != null or nargs != info.param_types.len - first) return pyBind(me, args, nargs, kwnames);
             const s = scratchState();
             _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
             const arena = s.arena.allocator();

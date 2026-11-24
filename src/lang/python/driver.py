@@ -7,6 +7,7 @@
 import ast
 import ctypes
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -39,16 +40,23 @@ def _analyze(path):
         params = []
         positional = a.posonlyargs + a.args
         defaults = [None] * (len(positional) - len(a.defaults)) + list(a.defaults)
-        for arg, default in zip(positional, defaults):
+        # Keyword-only parameters follow the positional ones in the port.
+        kinds = [None] * len(positional) + ["kw"] * len(a.kwonlyargs)
+        for arg, default, kind in zip(positional + a.kwonlyargs, defaults + list(a.kw_defaults), kinds):
             if arg.annotation is not None:
                 t = ast.unparse(arg.annotation)
             elif isinstance(default, ast.Constant) and default.value is not None:
                 t = {bool: "bool", int: "int", float: "float", str: "str", bytes: "bytes"}.get(type(default.value), "num")
             else:
                 t = "num"
-            params.append({"name": arg.arg, "type": t})
-        if a.vararg or a.kwarg or a.kwonlyargs:
-            risk(node, "signature", "%s takes *args, **kwargs or keyword-only arguments; only positional ones are recorded" % node.name)
+            p = {"name": arg.arg, "type": t}
+            if kind:
+                p["kind"] = kind
+            if default is not None:
+                p["optional"] = True
+            params.append(p)
+        if a.vararg or a.kwarg:
+            risk(node, "signature", "%s takes *args or **kwargs; only the named parameters are recorded" % node.name)
         returns = ast.unparse(node.returns) if node.returns is not None else "any"
         functions.append({"name": node.name, "params": params, "returns": returns, "line": node.lineno})
         for sub in ast.walk(node):
@@ -138,19 +146,35 @@ def _pin_original(mod):
     _pinned[0] = True
 
 
-def _call(fn, args):
+def _call(fn, args, kw_names=()):
+    """Calls fn with a case's full argument list: the last len(kw_names)
+    arguments go by name (keyword-only parameters)."""
     if _pinned[0]:
         import random
 
         random.seed(0)
     try:
-        out = fn(*args)
+        if kw_names:
+            n = len(args) - len(kw_names)
+            out = fn(*args[:n], **dict(zip(kw_names, args[n:])))
+        else:
+            out = fn(*args)
         return {"ok": _za_enc(out)}
     except Exception as e:  # noqa: BLE001 - any exception is a recorded outcome
         return {"err": {"type": type(e).__name__, "message": str(e)}}
 
 
-def _serve(mod, out):
+def _bind_request(original, params, args, kwargs):
+    """--inputs line with "kwargs": the full argument list in the unit's
+    parameter order (defaults filled in), as the original binds it."""
+    ba = inspect.signature(original).bind(*args, **kwargs)
+    ba.apply_defaults()
+    return [ba.arguments[p["name"]] for p in params]
+
+
+def _serve(mod, out, unit, original=None):
+    params = {f["name"]: f.get("params", []) for f in unit.get("functions", [])}
+    kw = {name: tuple(p["name"] for p in ps if p.get("kind") == "kw") for name, ps in params.items()}
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -159,8 +183,21 @@ def _serve(mod, out):
         fn = getattr(mod, req["fn"], None)
         if fn is None:
             res = {"err": {"type": "ZartUnknownFunction", "message": req["fn"]}}
+        elif "kwargs" in req:
+            args = [_za_dec(a) for a in req["args"]]
+            kwargs = {k: _za_dec(v) for k, v in req["kwargs"].items()}
+            try:
+                full = _bind_request(getattr(original or mod, req["fn"]), params.get(req["fn"], []), args, kwargs)
+            except TypeError:
+                # The call itself is invalid: record the original's own error.
+                try:
+                    res = {"ok": _za_enc(fn(*args, **kwargs))}
+                except Exception as e:  # noqa: BLE001
+                    res = {"err": {"type": type(e).__name__, "message": str(e)}}
+            else:
+                res = dict({"args": [_za_enc(a) for a in full]}, **_call(fn, full, kw.get(req["fn"], ())))
         else:
-            res = _call(fn, [_za_dec(a) for a in req["args"]])
+            res = _call(fn, [_za_dec(a) for a in req["args"]], kw.get(req["fn"], ()))
         sys.stdout = io.StringIO()
         out.write(_za_dumps(res) + "\n")
         out.flush()
@@ -257,12 +294,12 @@ def main(argv):
         mod = _load_source(unit)
         if unit.get("pin_clock"):
             _pin_original(mod)
-        _serve(mod, out)
+        _serve(mod, out, unit)
     elif mode == "port":
         mod = _load_wrapper(unit)
         if unit.get("pin_clock"):
             mod._load().za_pin(1)
-        _serve(mod, out)
+        _serve(mod, out, unit)
     elif mode == "bench":
         _bench(unit, argv[3], int(argv[4]), out)
     else:

@@ -159,6 +159,14 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   which the batch object keeps; the GIL stays held, so nothing frees them during a run), decode the other arguments
   once per run, and call the function on threads with no JSON; they need const slices and a bool or number result,
   otherwise the K6 batch is used.
+* **B7. Python keyword arguments and defaults (2026-11-24).** Keyword-only parameters join the unit after the
+  positional ones (`"kind": "kw"`), and parameters with a default are `"optional"`. The port always gets the full
+  argument list in that order. The wrapper (and a native function, through METH_KEYWORDS and a binder in its
+  `self`) binds a call with keywords or another argument count with the original's own `inspect.signature`,
+  fills in the defaults, and calls the port; an invalid call raises the original's own TypeError. `--inputs` lines
+  may carry `"kwargs"`: the driver binds them and the case stores the full argument list. Functions with
+  keyword-only parameters stay Python wrappers in the namespace (the binding is needed on every call). `*args` and
+  `**kwargs` stay a risk.
 ## Build settings and memory (2026-11-23)
 
 * **T1. Build settings live in unit.json (`optimize`, `cpu`, `allocator`).** Without values, behavior is the same as

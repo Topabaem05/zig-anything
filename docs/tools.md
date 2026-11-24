@@ -54,7 +54,7 @@ Run the original on generated edge cases (and optional inputs) twice and save th
 | `unit` | string | yes | Unit name (or path to its unit.json). |
 | `count` | integer |  | Generated cases per function (default 200). |
 | `seed` | integer |  | Generator seed (default 1). |
-| `inputs` | string |  | Extra inputs: JSONL with {"fn": name, "args": [...]} per line. |
+| `inputs` | string |  | Extra inputs: JSONL with {"fn": name, "args": [...]} per line, plus "kwargs": {...} for Python keyword arguments. |
 | `pin_clock` | boolean |  | Python and JS: fix the clock (2023-11-14T22:13:20Z) and random numbers (CPython seed(0), per call) for the original; the port reads the same values from zart.time(), zart.timeMs(), zart.random() and zart.randint(). Saved in unit.json. |
 | `from_tests` | boolean |  | Run the project's own test command (Python, Ruby, JS) with a tracer and add every distinct call of a ported function as an input. |
 | `command` | string[] |  | With from_tests: the test command, e.g. ["python3", "-m", "pytest"]. |

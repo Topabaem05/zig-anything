@@ -24,6 +24,11 @@ pub const Param = struct {
     type: []const u8 = "num",
     /// C units: the declared C type, e.g. "const char *".
     ctype: ?[]const u8 = null,
+    /// "kw": keyword-only (Python). Callers pass it by name; the port gets
+    /// it in this position like the others.
+    kind: ?[]const u8 = null,
+    /// The original declares a default; callers may leave it out.
+    optional: bool = false,
 };
 
 pub const Function = struct {
@@ -171,6 +176,18 @@ pub fn writeCase(w: *Io.Writer, func: []const u8, args_json: []const u8, outcome
         try w.writeAll(inner[1 .. inner.len - 1]);
     }
     if (flaky) try w.writeAll(",\"flaky\":true");
+    try w.writeAll("}\n");
+}
+
+/// Request line with keyword arguments (Python --inputs): the driver binds
+/// them and answers with the full "args" next to the outcome.
+pub fn writeRequestKw(w: *Io.Writer, func: []const u8, args_json: []const u8, kwargs_json: []const u8) !void {
+    try w.writeAll("{\"fn\":");
+    try std.json.Stringify.encodeJsonString(func, .{}, w);
+    try w.writeAll(",\"args\":");
+    try w.writeAll(args_json);
+    try w.writeAll(",\"kwargs\":");
+    try w.writeAll(kwargs_json);
     try w.writeAll("}\n");
 }
 

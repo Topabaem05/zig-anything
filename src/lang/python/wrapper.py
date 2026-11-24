@@ -15,12 +15,15 @@ import builtins as _za_builtins
 import ctypes as _za_ctypes
 import operator as _za_operator
 import importlib.util as _za_util
+import inspect as _za_inspect
 import os as _za_os
 import sys as _za_sys
 import threading as _za_threading
 
 UNIT = "__UNIT__"
 FUNCTIONS = __FUNCTIONS__
+# name -> [parameter names in port order, how many trailing ones are keyword-only].
+SIGNATURES = __SIGNATURES__
 # Batch classes: [class name, function, position of the batched parameter].
 BATCHES = __BATCHES__
 _HERE = _za_os.path.dirname(_za_os.path.abspath(__file__))
@@ -58,7 +61,8 @@ _bindings = []
 
 def _rebind():
     for ns, name, fid, f in _bindings:
-        nf = _native.get(fid) if _fast[0] else None
+        # Keyword-only parameters need the wrapper's binding on every call.
+        nf = _native.get(fid) if _fast[0] and not SIGNATURES[name][1] else None
         ns[name] = nf if nf is not None else f
 
 
@@ -205,7 +209,7 @@ def _load_native():
     make.argtypes = [c.c_uint32, c.py_object]
     make.restype = c.py_object
     for i in range(len(FUNCTIONS)):
-        nf = make(i, (_json_path(i), _raise_error))
+        nf = make(i, (_json_path(i), _raise_error, _wrappers[i]))
         if nf is not None:
             _native[i] = nf
     global _py_batch_new, _py_batch_free
@@ -309,8 +313,10 @@ def _pack(a):
     """(key, bytes) for a list (or tuple) of at least _PACK_MIN items that are
     all floats ("$f64") or all ints within int64 ("$i64"), else None. The
     port gets the same values as through JSON, without per-item text."""
+    if type(a) is not list and type(a) is not tuple:
+        return None
     n = len(a)
-    if (type(a) is not list and type(a) is not tuple) or n < _PACK_MIN:
+    if n < _PACK_MIN:
         return None
     # Exact types: bool (an int subclass) and other subclasses go as JSON.
     t = type(a[0])
@@ -474,6 +480,44 @@ def _call(nb, args):
     raise _exc_type(err["type"])(err["message"])
 
 
+# Function index -> this module's Python wrapper: native functions hand it
+# calls with keywords or a different argument count (it binds them).
+_wrappers = {}
+
+
+def _call_original(fn, name, args):
+    """Calls an original with a full argument list (port order): the
+    keyword-only parameters go by name."""
+    names, kw = SIGNATURES[name]
+    if kw:
+        n = len(args) - kw
+        return fn(*args[:n], **dict(zip(names[n:], args[n:])))
+    return fn(*args)
+
+
+def _binder(name, original):
+    """bind(args, kwargs) -> the full argument list in port order, defaults
+    filled in, exactly as the original binds a call. An invalid call raises
+    the original's own TypeError."""
+    names = SIGNATURES[name][0]
+    sig = []
+
+    def bind(args, kwargs):
+        fn = original or _original(name)
+        if not sig:
+            sig.append(_za_inspect.signature(fn))
+        try:
+            ba = sig[0].bind(*args, **kwargs)
+        except TypeError:
+            fn(*args, **kwargs)  # raises the original's message
+            raise
+        ba.apply_defaults()
+        a = ba.arguments
+        return tuple(a[p] for p in names)
+
+    return bind
+
+
 def _original(name):
     global _original_mod
     if _original_mod is None:
@@ -497,14 +541,20 @@ def _log(path, text):
 def _make(name, original):
     nb = name.encode()
     fid = FUNCTIONS.index(name)
+    n = len(SIGNATURES[name][0])
+    kwonly = SIGNATURES[name][1]
+    bind = _binder(name, original)
 
     def port(args):
+        nf = _native.get(fid)
+        if nf is not None:
+            return nf(*args)
         if _call_id is not None:
             return _call_fast(fid, args)
         return _call(nb, args)
 
     def orig(*args):
-        return (original or _original(name))(*args)
+        return _call_original(original or _original(name), name, args)
 
     def slow(args):
         if _cfg["mode"] == "old" or _cfg["off"]:
@@ -533,7 +583,9 @@ def _make(name, original):
             return _za_dec(want[1])
         return port(args)
 
-    def f(*args):
+    def f(*args, **kwargs):
+        if kwargs or kwonly or len(args) != n:
+            args = bind(args, kwargs)
         if _fast[0]:
             return port(args)
         return slow(args)
@@ -541,6 +593,7 @@ def _make(name, original):
     f.__name__ = name
     f.__qualname__ = name
     f.__wrapped__ = original
+    _wrappers.setdefault(fid, f)
     return f
 
 
@@ -610,6 +663,8 @@ class _ZaBatch:
         f = _original(self._fn)
         p = self._param
         before, after = args[:p], args[p:]
+        if SIGNATURES[self._fn][1]:
+            return [_call_original(f, self._fn, (*before, x, *after)) for x in self.items]
         return [f(*before, x, *after) for x in self.items]
 
     def _port(self, args):

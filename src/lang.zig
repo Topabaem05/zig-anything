@@ -160,6 +160,30 @@ fn functionList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
     return aw.toOwnedSlice();
 }
 
+/// {"f": [["a", "b"], 1], ...}: each function's parameter names in port
+/// order and how many of them (the last ones) are keyword-only.
+fn signatureList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
+    var aw: Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    try w.writeByte('{');
+    for (u.functions, 0..) |f, i| {
+        if (i > 0) try w.writeAll(", ");
+        try std.json.Stringify.encodeJsonString(f.name, .{}, w);
+        try w.writeAll(": [[");
+        var kw: usize = 0;
+        for (f.params, 0..) |p, j| {
+            if (j > 0) try w.writeAll(", ");
+            try std.json.Stringify.encodeJsonString(p.name, .{}, w);
+            if (p.kind) |k| if (std.mem.eql(u8, k, "kw")) {
+                kw += 1;
+            };
+        }
+        try w.print("], {d}]", .{kw});
+    }
+    try w.writeByte('}');
+    return aw.toOwnedSlice();
+}
+
 /// [["RgbToHsvBatch", "rgb_to_hsv", 0], ...]: class, function, position.
 fn batchList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
     var aw: Io.Writer.Allocating = .init(arena);
@@ -200,6 +224,7 @@ pub fn writeWrapperWith(arena: Allocator, io: Io, env: *const std.process.Enviro
         .{ "__UNITENV__", try upperName(arena, u.name) },
         .{ "__UNIT__", u.name },
         .{ "__FUNCTIONS__", try functionList(arena, u) },
+        .{ "__SIGNATURES__", try signatureList(arena, u) },
         .{ "__BATCHES__", try batchList(arena, u) },
         .{ "__SOURCE_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, u.source)) },
         .{ "__LIB_DIR_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, lib_dir)) },

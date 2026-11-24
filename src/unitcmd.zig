@@ -414,12 +414,29 @@ pub fn buildRequests(ctx: Ctx, u: Unit, count: usize, seed: u64, inputs_path: ?[
                 return error.Reported;
             }
             const args_json = try value.render(ctx.arena, ar.?);
-            try unit_mod.writeRequest(&aw.writer, f.?.string, args_json);
+            if (v.object.get("kwargs")) |kw| {
+                if (kw != .object or !std.mem.eql(u8, u.lang, "python")) {
+                    try ctx.err.print("error: {s}:{d}: \"kwargs\" (an object) is for Python units\n", .{ ip, line_no });
+                    return error.Reported;
+                }
+                try unit_mod.writeRequestKw(&aw.writer, f.?.string, args_json, try value.render(ctx.arena, kw));
+            } else try unit_mod.writeRequest(&aw.writer, f.?.string, args_json);
             try funcs.append(ctx.arena, f.?.string);
             try argl.append(ctx.arena, args_json);
         }
     }
     return .{ .text = aw.written(), .funcs = funcs.items, .args = argl.items };
+}
+
+/// Splits {"args":[...], ...outcome} (a bound keyword request) into the
+/// args text and the outcome without them.
+fn boundArgs(arena: Allocator, outcome_json: []const u8) !struct { args: ?[]const u8, outcome: []const u8 } {
+    if (std.mem.indexOf(u8, outcome_json, "\"args\"") == null) return .{ .args = null, .outcome = outcome_json };
+    var v = value.parse(arena, outcome_json) catch return .{ .args = null, .outcome = outcome_json };
+    if (v != .object) return .{ .args = null, .outcome = outcome_json };
+    const a = v.object.get("args") orelse return .{ .args = null, .outcome = outcome_json };
+    _ = v.object.orderedRemove("args");
+    return .{ .args = try value.render(arena, a), .outcome = try value.render(arena, v) };
 }
 
 pub fn cmdRecord(ctx: Ctx, args: []const []const u8) !u8 {
@@ -468,9 +485,14 @@ pub fn cmdRecord(ctx: Ctx, args: []const []const u8) !u8 {
     var aw: Io.Writer.Allocating = .init(ctx.arena);
     var flaky: usize = 0;
     var errors: usize = 0;
-    for (req.funcs, req.args, run1, run2) |f, ar, o1, o2| {
+    for (req.funcs, req.args, run1, run2) |f, ar0, o1_raw, o2_raw| {
+        // A keyword request comes back with the bound "args": the case keeps those.
+        const b1 = try boundArgs(ctx.arena, o1_raw);
+        const b2 = try boundArgs(ctx.arena, o2_raw);
+        const ar = b1.args orelse ar0;
+        const o1 = b1.outcome;
         const v1 = try value.outcome(try value.parse(ctx.arena, o1));
-        const v2 = try value.outcome(try value.parse(ctx.arena, o2));
+        const v2 = try value.outcome(try value.parse(ctx.arena, b2.outcome));
         const same = value.outcomesEqual(v1, v2, .{ .messages = true });
         if (!same) flaky += 1;
         if (v1 != .ok) errors += 1;
