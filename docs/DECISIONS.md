@@ -181,3 +181,21 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
 * **P4. Only calls into compiled code that take 50 µs or more per call count as "already compiled code".** Reason:
   small builtin calls such as `list.append` are interpreter cost, and the port removes it. Wait time (wall clock −
   CPU time) is excluded here.
+
+## Recording from tests, pinned clocks, plans and types (2026-11-24)
+
+* **F1. `record --from-tests` keeps only arguments.** The tracer (sitecustomize on PYTHONPATH, RUBYOPT=-r with a
+  TracePoint, NODE_OPTIONS=--import with a module hook) writes each distinct call; `record` then runs the original on
+  those arguments twice like any input. Reason: outcomes come from the same driver as every other case, so flaky
+  results still show.
+* **F2. `--pin-clock` restarts random numbers at every call.** The original gets `random.seed(0)` (Python) or the same
+  MT19937 (JS) before each call, and zart restarts its copy of CPython's MT19937 at each call while `za_pin` is on.
+  Reason: a case then does not depend on the order of the cases. Outside a check the port uses the real clock.
+* **F3. `analyze <folder>` groups files that import each other.** Strongly connected files form one piece, pieces come in
+  dependency order, and inside a level the most portable, least risky piece comes first.
+* **F4. Records are a type of their own (`{x: float, y: float}`).** Go structs map to them; zart carries Zig structs as
+  JSON objects with the field names, so a port declares a struct with the same field names.
+* **F5. Java and Kotlin boxed types are nullable; collection elements are not.** Reason: generated null elements inside
+  lists mostly test NullPointerExceptions, not the function.
+* **F6. PHP shadow loads a namespace copy of the original.** The copy's namespace ends in `__za_original` (in the
+  temporary folder), and `__DIR__`/`__FILE__` keep pointing at the original. Reason: PHP cannot declare a function twice.

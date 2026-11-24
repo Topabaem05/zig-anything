@@ -52,11 +52,11 @@ safe way to switch it on, and a gate that says when the port is done.
 | Python | module functions | Python driver | ctypes wrapper; `enable` hooks it into the original module |
 | C | `.c` functions | the original built with `zig cc`, one fork per call (crashes are recorded too) | `export fn` with the original symbols: relink and you are done |
 | TypeScript / JavaScript | module functions (`.ts` runs directly) | Node driver | wasm32 module; `enable` rebinds `export function`s |
-| Go | package functions | generated Go driver module | typed cgo wrapper package `zigport` with the original signatures |
+| Go | package functions, structs included | generated Go driver module | typed cgo wrapper package `zigport` with the original signatures and struct types |
 | Ruby | module functions | Ruby driver | Fiddle wrapper; `enable` prepends it, aliases included |
 | Java | `public static` methods | generated reflection driver | `zigport.ZigPort` with the original signatures (JNI) |
-| Kotlin | top-level functions | `kotlinc`, then the Java driver on `<File>Kt` | the same `zigport.ZigPort` (JNI), callable from Kotlin |
-| PHP | top-level functions, namespaces included | PHP driver (`token_get_all`) | `ext-ffi` wrapper that you `require` in place of the original |
+| Kotlin | top-level functions (nullable types, `List`, `Map`) | `kotlinc`, then the Java driver on `<File>Kt` | the same `zigport.ZigPort` (JNI), callable from Kotlin |
+| PHP | top-level functions, namespaces included | PHP driver (`token_get_all`) | `ext-ffi` wrapper that you `require` in place of the original; shadow mode runs both |
 | Whole CLI | any program | two runs in a sandbox: stdout, stderr, exit code, written files | front door → wire → lift |
 | Whole HTTP server | any server | two server runs, each request sent | replay against the new server |
 
@@ -110,9 +110,10 @@ zig-anything enable colorsys                     # callers now get the port
 
 | Step | What it does |
 | --- | --- |
+| `analyze <folder>` | A port plan for the whole repository: files that import each other form one piece, and pieces come in dependency order. |
 | `profile` | Runs a workload under cProfile, `node --cpu-prof` or a Ruby tracer. Lists functions by inclusive time with their callers and picks the outermost portable one. Suggests `--batch` for many short calls, and flags time spent in compiled code or waiting, which a port does not shorten. |
 | `bridge` | Finds portable functions and their types and reports risks (I/O, global state, nondeterminism, loose comparison). Writes the port project with stubs and the caller-facing wrapper. |
-| `record` | Runs the original twice on generated and given inputs and writes `cases.jsonl`. Results whose two runs differ are marked flaky. |
+| `record` | Runs the original twice on generated and given inputs and writes `cases.jsonl`. Results whose two runs differ are marked flaky. `--from-tests -- pytest` also records every call your own test suite makes; `--pin-clock` fixes time and random numbers (Python, JS), and zart gives the port the same values. |
 | `diff` | Replays every case through the same wrapper your callers use. |
 | `gate` | Checks fmt, no unsafe code, no stubs, the API, tests, the build, a fresh recording, all cases matching, and a recorded case for every error the port can return. |
 | `fuzz` / `bench` / `tune` | Fresh random inputs; time and memory per call; the best build settings. |
@@ -188,7 +189,8 @@ slugs = SlugBatch(titles).run()      # same as [slug(t) for t in titles], errors
 - **Recorded:** return values (ints vs floats, key order, NaN and -0), error types (Go: messages
   too), C crash signals, a CLI's stdout, stderr, exit code and written files, HTTP status, content
   type and body, and with `--effects`, email and webhooks.
-- **Not recorded:** timing, concurrency, database state, and inputs outside the recording.
+- **Not recorded:** timing, concurrency, database state, and inputs outside the recording. Code that reads the
+  clock or random numbers needs `--pin-clock` (Python, JS) to record deterministically.
   **The recording is the limit of the proof.** More and more varied inputs make it stronger, and
   `gate` requires a recorded case for every error the port can return.
 

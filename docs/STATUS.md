@@ -1,4 +1,4 @@
-# Status (2026-11-23)
+# Status (2026-11-24)
 
 ## Verified end to end
 
@@ -23,6 +23,12 @@
 | profile | textkit (Python cProfile), jskit (Node --cpu-prof), shellwords (Ruby tracer) | picks the function inside the loop to port first and suggests `--batch`; does not pick functions in the entry script or functions without arguments |
 | batch | textkit (Python), jskit (JS), shellwords (Ruby) | with 1 and N threads, results and the first error match the original loop; old mode runs the original loop |
 | map / clean | colorsys | after a change to the original, `map --check` fails and shows "changed"; `build` after `clean` recovers |
+| record --from-tests | textkit (unittest), jskit (node --test), shellwords (minitest) | calls the tests make (keyword arguments and error paths included) become cases; a failing test command still contributes, with a warning |
+| record --pin-clock | clockkit (Python: time, random, datetime), clockjs (JS: Date, Math.random) | without pinning 19 cases are flaky; with it 0, and 41/41 and 17/17 match; a port that ignores the pinned random numbers fails |
+| analyze <folder> | a small Python repo with a cycle | pieces in dependency order, the cycle as one piece, tests left out, PLAN.md and JSON |
+| Go structs | `geo.go` (nested structs, errors) | 596/596; a Go caller uses `zigport.Point` |
+| Kotlin nullable and collections | `Coll.kt` (Int?, String?, List, Map) | 868/868 |
+| PHP shadow | phpkit | callers get the original's result; a buggy port's mismatch is logged |
 | go / mcp / setup | textkit, temporary HOME | 0/890 → 890/890 → enable; MCP has 19 or more tools; setup is undone |
 
 In every language, the suite checks that a mutation (one bug added on purpose) shows up as a mismatch in that function only.
@@ -39,17 +45,23 @@ In every language, the suite checks that a mutation (one bug added on purpose) s
   7% faster than `baseline`, and `native` is not better (docs/real-world.md). Apple Silicon is not measured on real hardware.
 * No test runs `go --agent` with a real coding agent (claude/codex CLI). It is checked only with an `--agent-cmd`
   simulation.
-* `enable`: Python, JS (`export function` only), Ruby. C, Go and Java switch over by linking or importing
-  the wrapper.
+* `enable`: Python, JS (`export function` only), Ruby. C, Go, Java and Kotlin switch over by linking or
+  importing the wrapper; PHP callers require the wrapper in place of the original (PHP cannot redeclare a
+  function, so there is no in-place switch).
+* C#: not supported. Installing the .NET SDK was blocked in the environment where this was built.
 
 ## Known limits
 
 * The recording is the limit of the proof. Inputs that the generator and `--inputs` do not reach are not checked.
-* JSON bridge cost per call (in this container: Python about 6–8 µs, JS about 1.5 µs, Ruby about 5 µs,
+* JSON bridge cost per call (in this container: Python about 2–4 µs, JS about 1.5 µs, Ruby about 3–5 µs,
   Go about 3 µs). A function that takes a few hundred ns does not get faster when ported. `bench` gives this verdict.
 * C: pointer+length buffers, output arguments and structs are not supported (reported as risks).
 * JS: wasm32 only, no N-API path. `export const` functions cannot be enabled.
-* Go: struct, pointer and interface types, methods and generics are skipped.
-* Java: object types, collections, overloads (only the first one) and varargs are skipped.
+* Go: structs with exported fields work; pointer and interface types, methods and generics are skipped.
+* Java/Kotlin: boxed and nullable types, `List<T>` and `Map<String, T>` work; other object types,
+  overloads (only the first one), varargs, Kotlin default arguments and generics are skipped.
+* `--pin-clock`: Python (`time.time`, `time_ns`, `datetime.now/today`, `random`) and JS (`Date`,
+  `Math.random`). Other clocks (`time.monotonic`, `performance.now`) and `secrets`/`crypto` are not pinned.
+* `--from-tests`: Python, Ruby and JS. Arguments without an exact codec form (objects, functions) are skipped.
 * app mode: files written outside the sandbox and database state are not recorded. For network side effects,
   `--effects` records only SMTP and HTTP (webhooks). The program must read the addresses from environment variables.

@@ -17,6 +17,8 @@ CLI with the same names.
    function it picks; when it says to batch, add `--batch FN:PARAM` and
    change the caller's loop to the batch class. `map` shows every unit and
    which recordings went stale.
+   For a whole repository, `analyze <folder>` gives the order: port the
+   pieces in the order it lists them.
 1. `bridge <file>` (optionally `--fn NAME` to pick functions). It writes
    `zig-anything/units/<unit>/unit.json`, the port project `zig/<unit>/`
    and the wrapper callers will use. Read the risks it prints.
@@ -29,6 +31,10 @@ CLI with the same names.
    float results, error types. Return `error.<OriginalExceptionName>` to
    raise; set the text with `zart.message(...)`. No `@ptrCast`,
    `@intFromPtr`, `unreachable` or `@panic` in port.zig.
+   If the project has tests, add `--from-tests -- <test command>` to
+   record: every call the tests make becomes a case. If the code reads the
+   clock or random numbers (Python, JS), add `--pin-clock`, and in the port
+   use zart.time(), zart.timeMs(), zart.random() and zart.randint().
 4. `diff <unit>` until every case matches. Read the first mismatches; fix
    the cause, not the symptom. Never edit the recording.
 5. `gate <unit>`, then `fuzz <unit> --time 30`. If fuzz finds a mismatch,
