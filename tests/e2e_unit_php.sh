@@ -45,6 +45,17 @@ if ZIG_ANYTHING_STRICT=1 ZIG_ANYTHING_LIB_PHPKIT=/nonexistent.so php caller.php 
 fi
 test "$(ZIG_ANYTHING_MODE=old php caller.php | awk '{print $NF}')" = "original"
 
+echo "-- shadow: runs the original (namespace copy) and the port, logs mismatches"
+printf '<?php\nrequire __DIR__ . "/zig/phpkit/php/phpkit_zig.php";\nuse function App\\Text\\{int_div, slug};\necho int_div(-7, 2), " ", slug("A b"), "\\n";\n' > shadow.php
+test "$(ZIG_ANYTHING_MODE=shadow ZIG_ANYTHING_SHADOW_LOG="$WORK/shadow.log" php shadow.php)" = "-3 a-b"
+test ! -s "$WORK/shadow.log"
+sed 's/return @divTrunc(a, b);/return @divFloor(a, b);/' "$ROOT/tests/fixtures/phpkit/port.zig" > zig/phpkit/src/port.zig
+"$ZA" build phpkit >/dev/null
+test "$(ZIG_ANYTHING_MODE=shadow ZIG_ANYTHING_SHADOW_LOG="$WORK/shadow.log" php shadow.php)" = "-3 a-b"
+grep -q '"fn":"int_div","args":\[-7,2\],"original":\["ok","-3"\],"port":\["ok","-4"\]' "$WORK/shadow.log"
+cp "$ROOT/tests/fixtures/phpkit/port.zig" zig/phpkit/src/port.zig
+"$ZA" build phpkit >/dev/null
+
 echo "-- batch: SlugBatch matches the original loop on all cores"
 cat > batch.php <<'PHPEOF'
 <?php

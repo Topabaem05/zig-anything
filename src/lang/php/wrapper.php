@@ -4,17 +4,21 @@
 // functions with the same signatures and calls the Zig port through
 // ext-ffi (za_call_id). When the port cannot load, or
 // ZIG_ANYTHING_MODE=old / ZIG_ANYTHING_UNIT___UNITENV__=original, it
-// requires the original file instead. Environment:
+// requires the original file instead. ZIG_ANYTHING_MODE=shadow runs both:
+// the original is loaded from a copy under the namespace
+// <namespace>\__za_original, mismatches go to ZIG_ANYTHING_SHADOW_LOG, and
+// callers get the original's result. Environment:
 //   ZIG_ANYTHING_STRICT=1                 never fall back to the original
 //   ZIG_ANYTHING_LIB___UNITENV__=path     use another build of the library
 //   ZIG_ANYTHING_FALLBACK_LOG=file        every fallback is logged here
-// PHP cannot declare a function twice, so there is no shadow mode.
 
 final class __PORT__
 {
     const FUNCTIONS = __FUNCTIONS__;
     const BATCHES = __BATCHES__;
     public static $ffi = null;
+    /** Shadow mode: the namespace that holds the original's functions. */
+    public static $shadowNs = null;
     private static $buf = null;
     private static $cap = 0;
 
@@ -76,7 +80,60 @@ final class __PORT__
         }
         self::$cap = 1 << 16;
         self::$buf = \FFI::new('char[' . self::$cap . ']');
+        if ($mode === 'shadow') {
+            self::$shadowNs = self::loadOriginalAside();
+        }
         return self::$ffi = $ffi;
+    }
+
+    /** Requires a copy of the original whose namespace ends in __za_original. */
+    private static function loadOriginalAside(): string
+    {
+        $path = __DIR__ . '/' . __SOURCE_REL__;
+        $src = file_get_contents($path);
+        $dir = var_export(dirname(realpath($path)), true);
+        $src = str_replace(['__DIR__', '__FILE__'], [$dir, var_export(realpath($path), true)], $src);
+        if (preg_match('/^\s*namespace\s+([^;{\s]+)\s*;/m', $src, $m)) {
+            $src = preg_replace('/^(\s*)namespace\s+([^;{\s]+)\s*;/m', '$1namespace $2\\__za_original;', $src, 1);
+            $ns = $m[1] . '\\__za_original';
+        } else {
+            $src = preg_replace('/^<\?php(\s*declare\s*\([^)]*\)\s*;)?/', "<?php\$1\nnamespace __za_original___UNIT__;", $src, 1);
+            $ns = '__za_original___UNIT__';
+        }
+        $tmp = sys_get_temp_dir() . '/za_original___UNIT___' . md5($src) . '.php';
+        if (!is_file($tmp)) {
+            file_put_contents($tmp, $src);
+        }
+        require_once $tmp;
+        return $ns;
+    }
+
+    /** Runs the original and the port; logs a mismatch; acts as the original. */
+    private static function shadow(int $id, array $args)
+    {
+        $f = '\\' . self::$shadowNs . '\\' . self::FUNCTIONS[$id];
+        try {
+            $wantValue = $f(...$args);
+            $want = ['ok', __CODEC__::dumps($wantValue)];
+        } catch (\Throwable $e) {
+            $want = ['err', __CODEC__::errType($e)];
+            $wantErr = $e;
+        }
+        try {
+            $got = ['ok', __CODEC__::dumps(self::callPort($id, $args))];
+        } catch (\Throwable $e) {
+            $got = ['err', __CODEC__::errType($e)];
+        }
+        if ($want !== $got) {
+            $log = getenv('ZIG_ANYTHING_SHADOW_LOG');
+            if ($log) {
+                file_put_contents($log, json_encode(['unit' => '__UNIT__', 'fn' => self::FUNCTIONS[$id], 'args' => array_map([__CODEC__::class, 'enc'], $args), 'original' => $want, 'port' => $got], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND);
+            }
+        }
+        if (isset($wantErr)) {
+            throw $wantErr;
+        }
+        return $wantValue;
     }
 
     public static function error(string $type, string $message): \Throwable
@@ -99,6 +156,14 @@ final class __PORT__
     }
 
     public static function call(int $id, array $args)
+    {
+        if (self::$shadowNs !== null) {
+            return self::shadow($id, $args);
+        }
+        return self::callPort($id, $args);
+    }
+
+    private static function callPort(int $id, array $args)
     {
         $payload = '[' . implode(',', array_map([__CODEC__::class, 'dumps'], $args)) . ']';
         $ffi = self::$ffi;
