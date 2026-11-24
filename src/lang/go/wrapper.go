@@ -16,6 +16,8 @@ extern int32_t za_call_id(uint32_t id, const char* args, uint32_t args_len, char
 extern uint32_t za_fetch_tagged(char* out, uint32_t out_cap);
 extern uint32_t za_fn_count(void);
 extern int32_t za_fn_name(uint32_t i, char* out, uint32_t cap);
+extern void za_stats(uint64_t* out);
+extern void za_stats_reset(void);
 */
 import "C"
 
@@ -153,6 +155,22 @@ func decodeOut(name string, ok any, out []any) error {
 	}
 	return nil
 }
+
+// ZaStats returns the port's native memory counters: calls, allocations,
+// bytes allocated, live bytes, peak live bytes. Used by `zig-anything bench`.
+func ZaStats() [5]uint64 {
+	var s [5]C.uint64_t
+	C.za_stats(&s[0])
+	var out [5]uint64
+	for i, v := range s {
+		out[i] = uint64(v)
+	}
+	return out
+}
+
+// ZaStatsReset frees this thread's scratch memory and starts a new
+// measurement (za_stats_reset).
+func ZaStatsReset() { C.za_stats_reset() }
 
 func mustCall(name string, args []any, out []any) {
 	if err := call(name, args, out); err != nil {

@@ -14,6 +14,9 @@ const tools = @import("tools.zig");
 const mcp = @import("mcp.zig");
 const frontdoor = @import("frontdoor.zig");
 const package = @import("package.zig");
+const tune = @import("tune.zig");
+const portmap = @import("map.zig");
+const profile = @import("profile.zig");
 
 pub const version = options.version;
 
@@ -29,20 +32,28 @@ const usage =
     \\  zig-anything app lift                           standalone Zig program, once replay passes with 0% fallback
     \\
     \\Usage (one unit = functions of one source file):
+    \\  zig-anything profile [--top N] -- <command...>  where the time goes (Python, Node, Ruby) and what to port first
     \\  zig-anything analyze <file> [--lang L]          list portable functions and risks
-    \\  zig-anything bridge <file> [--fn F]... [--name N] [--force]
+    \\  zig-anything bridge <file> [--fn F]... [--name N] [--batch FN:PARAM]... [--force]
     \\                                                  create unit.json, zig/<unit>/ and the wrapper
-    \\  zig-anything refresh <unit>                     regenerate bridge, runtime and wrapper
+    \\  zig-anything refresh <unit> [--batch FN:PARAM]...
+    \\                                                  regenerate bridge, runtime and wrapper; --batch adds batch classes
     \\  zig-anything record <unit> [--count N] [--seed S] [--inputs FILE]
-    \\  zig-anything build <unit> [--optimize MODE]
+    \\                    [--from-tests -- <test command>]   also record the calls the project's tests make
+    \\  zig-anything build <unit> [--optimize MODE] [--cpu C]
     \\  zig-anything diff <unit> [--float-tolerance X] [--ignore-key-order] [--messages] [--json]
     \\  zig-anything enable <unit> [--force]            route callers to the port (Python, JS, Ruby)
     \\  zig-anything disable <unit>
     \\  zig-anything gate <unit> [--json]              fmt, no unsafe, implemented, API, tests, build, behavior, error paths
     \\  zig-anything fuzz <unit> [--cases N] [--seed S] [--time SECS] [--keep]
     \\  zig-anything bench <unit> [--min-ms N]          time original and port, bridge included
+    \\  zig-anything tune <unit> [--goal speed|memory|size] [--apply]
+    \\                    [--optimize A,B] [--cpu A,B] [--allocator smp,c,page] [--repeat N] [--noise PCT]
+    \\                                                 build each setting, keep those that match, pick the best
     \\  zig-anything report <unit> [--out DIR]          REPORT.md and card.svg
-    \\  zig-anything package <unit> [--out DIR] [--name N] [--version V]
+    \\  zig-anything map [--write] [--check] [--json]   every port at a glance; --check fails on stale recordings
+    \\  zig-anything clean [unit...] [--dry-run]       remove build outputs (ports rebuild them)
+    \\  zig-anything package <unit> [--out DIR] [--name N] [--version V] [--cpu C]
     \\                                                  installable Python or npm package of the port
     \\
     \\Agents:
@@ -63,6 +74,8 @@ const usage =
     \\  --traps                    add trap variants of every input (Unicode, numbers, empty, long)
     \\  --http PORT                HTTP mode: start the server (PORT=<port>) and send each input
     \\                             {"method","path","headers","body"} as a request
+    \\  --effects smtp,http        also record the email (SMTP) and webhooks (HTTP) it sends,
+    \\                             through local sinks given as SMTP_HOST/SMTP_PORT and WEBHOOK_URL
     \\  --timeout SECS             time limit per run (default: 30)
     \\  --normalize NAME[=REGEX]   add a normalizer (built-in: timestamp, uuid, epoch, hexaddr)
     \\  --no-default-normalizers   do not apply timestamp and uuid by default
@@ -133,6 +146,10 @@ pub fn dispatch(arena: Allocator, io: Io, env: *const std.process.Environ.Map, a
         .{ "gate", quality.cmdGate },
         .{ "fuzz", quality.cmdFuzz },
         .{ "bench", quality.cmdBench },
+        .{ "tune", tune.cmdTune },
+        .{ "map", portmap.cmdMap },
+        .{ "profile", profile.cmdProfile },
+        .{ "clean", portmap.cmdClean },
         .{ "report", quality.cmdReport },
         .{ "go", agent.cmdGo },
         .{ "setup", agent.cmdSetup },
@@ -228,6 +245,12 @@ fn appRecord(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args
             const v = try value(split.opts, &i, err);
             o.http_port = std.fmt.parseInt(u16, v, 10) catch {
                 try err.print("error: --http needs a port number, got {s}\n", .{v});
+                return error.Usage;
+            };
+        } else if (eql(a, "--effects")) {
+            const v = try value(split.opts, &i, err);
+            o.effects = @import("effects.zig").parseKinds(v) orelse {
+                try err.print("error: --effects takes smtp, http or smtp,http, got {s}\n", .{v});
                 return error.Usage;
             };
         } else if (eql(a, "--timeout")) {
@@ -345,6 +368,11 @@ test {
     _ = @import("exec.zig");
     _ = @import("cdecl.zig");
     _ = @import("quality.zig");
+    _ = @import("tune.zig");
+    _ = @import("map.zig");
+    _ = @import("profile.zig");
+    _ = @import("effects.zig");
+    _ = @import("fromtests.zig");
     _ = @import("tools.zig");
     _ = @import("mcp.zig");
     _ = @import("agent.zig");

@@ -138,7 +138,7 @@ pub fn cmdGo(ctx: Ctx, args: []const []const u8) !u8 {
         var details: Io.Writer.Allocating = .init(ctx.arena);
         var ok = false;
         var state: State = .waiting_for_port;
-        if (try unitcmd.buildPort(ctx, u, lu.lang, "ReleaseSafe")) {
+        if (try unitcmd.buildPort(ctx, u, lu.lang, unitcmd.optimizeFor(u, "ReleaseSafe"))) {
             const cases = try unit_mod.readCases(ctx.arena, ctx.io, lu.paths.cases);
             const res = try unitcmd.diffCases(ctx, u, lu.lang, lu.paths.unit_json, cases, try unitcmd.compareOptions(u, a));
             try unitcmd.writeDiffJson(ctx, u, lu.paths.diff, res);
@@ -386,6 +386,8 @@ pub fn cmdDoctor(ctx: Ctx, args: []const []const u8) !u8 {
         .{ .name = "go", .argv = &.{ "go", "version" }, .langs = "Go units" },
         .{ .name = "ruby", .argv = &.{ "ruby", "--version" }, .langs = "Ruby units" },
         .{ .name = "java", .argv = &.{ "java", "--version" }, .langs = "Java units (21+)" },
+        .{ .name = "php", .argv = &.{ "php", "--version" }, .langs = "PHP units (8.1+, ext-ffi)" },
+        .{ .name = "kotlinc", .argv = &.{ "kotlinc", "-version" }, .langs = "Kotlin units" },
         .{ .name = "javac", .argv = &.{ "javac", "--version" }, .langs = "Java units" },
     };
     var zig_ok = false;

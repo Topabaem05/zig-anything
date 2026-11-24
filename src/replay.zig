@@ -10,6 +10,14 @@ const normalize = @import("normalize.zig");
 const pattern = @import("pattern.zig");
 const record = @import("record.zig");
 const runner = @import("runner.zig");
+const effects = @import("effects.zig");
+
+/// Effect kinds named in app.json.
+pub fn configKinds(arena: Allocator, names: []const []const u8) ![]const effects.Kind {
+    var out: std.ArrayList(effects.Kind) = .empty;
+    for (names) |n| if (std.meta.stringToEnum(effects.Kind, n)) |k| try out.append(arena, k);
+    return out.items;
+}
 
 pub const Options = struct {
     out_dir: []const u8,
@@ -51,6 +59,15 @@ fn statusText(arena: Allocator, exit: ?u8, signal: ?[]const u8, timeout: bool) !
     if (signal) |s| return std.fmt.allocPrint(arena, "signal {s}", .{s});
     if (exit) |e| return std.fmt.allocPrint(arena, "exit {d}", .{e});
     return "unknown";
+}
+
+/// Compares the effects of a run; a different number of messages is
+/// reported first, as "effects:count".
+pub fn compareEffects(arena: Allocator, set: *const normalize.Set, expected: []const u8, actual: []const u8, sandbox: []const u8, diffs: *std.ArrayList(Diff)) !void {
+    const want = try effects.counts(arena, expected);
+    const got = try effects.counts(arena, actual);
+    if (!std.mem.eql(u8, want, got)) try diffs.append(arena, .{ .what = "effects:count", .expected = want, .actual = got });
+    try compareOutput(arena, set, "effects", false, expected, actual, sandbox, diffs);
 }
 
 pub fn compareOutput(arena: Allocator, set: *const normalize.Set, what: []const u8, binary: bool, expected: []const u8, actual: []const u8, sandbox: []const u8, diffs: *std.ArrayList(Diff)) !void {
@@ -113,6 +130,9 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
 
     var results: std.ArrayList(CaseResult) = .empty;
     var passed: usize = 0;
+    const sinks = try record.startSinks(io, try configKinds(arena, config.effects), log);
+    defer if (sinks) |s| s.stop();
+    const sink_env: []const []const u8 = if (sinks) |s| try s.env(arena) else &.{};
     if (config.http_port != null) {
         var cs: std.ArrayList(case.Case) = .empty;
         var bodies: std.ArrayList([]const u8) = .empty;
@@ -125,7 +145,7 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
             try bodies.append(arena, try dir.readFileAlloc(io, "stdout", arena, .limited(256 << 20)));
             try reqs.append(arena, if (c.stdin) try dir.readFileAlloc(io, "stdin", arena, .limited(256 << 20)) else null);
         }
-        const rs = try @import("http.zig").replayHttp(arena, io, parent_env, opts, config, &set, cs.items, bodies.items, reqs.items, log);
+        const rs = try @import("http.zig").replayHttp(arena, io, parent_env, opts, config, &set, cs.items, bodies.items, reqs.items, sinks, sink_env, log);
         for (rs) |r| {
             if (r.pass) passed += 1;
             try results.append(arena, r);
@@ -146,12 +166,13 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
         const r = try runner.run(arena, io, .{
             .command = resolved.argv,
             .args = c.args,
-            .env = try std.mem.concat(arena, []const u8, &.{ config.env, c.env, opts.extra_env }),
+            .env = try std.mem.concat(arena, []const u8, &.{ config.env, c.env, opts.extra_env, sink_env }),
             .stdin = stdin,
             .files_in = files_in.items,
             .timeout_ms = opts.timeout_ms orelse config.timeout_ms,
             .parent_env = parent_env,
         });
+        const got_effects: []const u8 = if (sinks) |s| try s.take(arena) else "";
 
         var diffs: std.ArrayList(Diff) = .empty;
         const want_status = try statusText(arena, c.exit, c.signal, c.timeout);
@@ -163,6 +184,11 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
         const want_err = try dir.readFileAlloc(io, "stderr", arena, .limited(256 << 20));
         try compareOutput(arena, &set, "stdout", c.stdout_binary, want_out, r.stdout, r.sandbox, &diffs);
         try compareOutput(arena, &set, "stderr", c.stderr_binary, want_err, r.stderr, r.sandbox, &diffs);
+
+        if (c.effects) {
+            const want_fx = try dir.readFileAlloc(io, "effects", arena, .limited(256 << 20));
+            try compareEffects(arena, &set, want_fx, got_effects, r.sandbox, &diffs);
+        }
 
         // Written files: same set of paths, then content.
         for (c.files_out) |p| {

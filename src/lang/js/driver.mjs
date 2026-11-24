@@ -157,6 +157,16 @@ async function bench(unit, casesPath, minMs) {
         if (elapsed / 1e6 >= minMs) break;
       }
       row[side + "_ns"] = Math.floor(elapsed / (rounds * Math.max(1, list.length)));
+      if (side === "port" && typeof port.__zaStats === "function") {
+        port.__zaStats(true);
+        const base = port.__zaStats();
+        if (base) {
+          for (const a of list) { try { fn(...a); } catch {} }
+          const s = port.__zaStats();
+          row.port_native_allocs = Math.round((s.allocs / Math.max(1, list.length)) * 1000) / 1000;
+          row.port_native_peak = Math.max(0, s.peak - base.live);
+        }
+      }
     }
     rows.push(row);
   }

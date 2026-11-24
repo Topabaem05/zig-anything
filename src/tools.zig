@@ -27,26 +27,30 @@ pub const Tool = struct {
 };
 
 const unit_p: Param = .{ .name = "unit", .kind = .string, .required = true, .positional = true, .desc = "Unit name (or path to its unit.json)." };
-const source_p: Param = .{ .name = "source", .kind = .string, .required = true, .positional = true, .desc = "Source file of the original (.py, .c, .js/.ts, .go, .rb, .java)." };
-const lang_p: Param = .{ .name = "lang", .kind = .string, .desc = "Language when the extension does not tell: python, c, js, go, ruby, java." };
+const batch_p: Param = .{ .name = "batch", .kind = .string, .desc = "FUNCTION:PARAMETER (Python, JS, Ruby): add a batch class, e.g. SlugBatch(items).run(...), that keeps the items in Zig and runs the function over all of them per call, on all cores (JS: one thread). Replaces the unit's batches." };
+const source_p: Param = .{ .name = "source", .kind = .string, .required = true, .positional = true, .desc = "Source file of the original (.py, .c, .js/.ts, .go, .rb, .java, .kt, .php)." };
+const lang_p: Param = .{ .name = "lang", .kind = .string, .desc = "Language when the extension does not tell: python, c, js, go, ruby, java, kotlin, php." };
 const fn_p: Param = .{ .name = "fn", .kind = .strings, .desc = "Only these functions (default: every portable one)." };
 
 pub const all = [_]Tool{
     .{ .name = "analyze", .cli = &.{"analyze"}, .desc = "List the portable functions of a source file with parameter types, and risks (I/O, global state, nondeterminism) with file:line.", .params = &.{ source_p, lang_p } },
     .{ .name = "bridge", .cli = &.{"bridge"}, .desc = "Create a unit: zig-anything/units/<unit>/unit.json, the Zig port project zig/<unit>/ (port.zig stubs, generated bridge) and the caller-facing wrapper. Refuses a non-empty port folder unless force.", .params = &.{
         source_p,                                                                        fn_p,                                                                                                lang_p,
-        .{ .name = "name", .kind = .string, .desc = "Unit name (default: file stem)." }, .{ .name = "force", .kind = .boolean, .desc = "Regenerate the generated files; port.zig is kept." },
+        .{ .name = "name", .kind = .string, .desc = "Unit name (default: file stem)." }, .{ .name = "force", .kind = .boolean, .desc = "Regenerate the generated files; port.zig is kept." }, batch_p,
     } },
-    .{ .name = "refresh", .cli = &.{"refresh"}, .desc = "Regenerate bridge.zig, zart.zig and the wrapper from unit.json (port.zig untouched).", .params = &.{unit_p} },
+    .{ .name = "refresh", .cli = &.{"refresh"}, .desc = "Regenerate bridge.zig, zart.zig and the wrapper from unit.json (port.zig untouched).", .params = &.{ unit_p, batch_p } },
     .{ .name = "record", .cli = &.{"record"}, .desc = "Run the original on generated edge cases (and optional inputs) twice and save the outcomes to cases.jsonl. Cases that differ between the runs are marked flaky.", .params = &.{
         unit_p,
         .{ .name = "count", .kind = .integer, .desc = "Generated cases per function (default 200)." },
         .{ .name = "seed", .kind = .integer, .desc = "Generator seed (default 1)." },
         .{ .name = "inputs", .kind = .string, .desc = "Extra inputs: JSONL with {\"fn\": name, \"args\": [...]} per line." },
+        .{ .name = "from_tests", .kind = .boolean, .desc = "Run the project's own test command (Python, Ruby, JS) with a tracer and add every distinct call of a ported function as an input." },
+        .{ .name = "command", .kind = .strings, .command = true, .desc = "With from_tests: the test command, e.g. [\"python3\", \"-m\", \"pytest\"]." },
     } },
     .{ .name = "build", .cli = &.{"build"}, .desc = "Build the Zig port (shared library, or wasm for JS units).", .params = &.{
         unit_p,
-        .{ .name = "optimize", .kind = .string, .desc = "Debug, ReleaseSafe (default), ReleaseFast or ReleaseSmall." },
+        .{ .name = "optimize", .kind = .string, .desc = "Debug, ReleaseSafe (default, or unit.json optimize), ReleaseFast or ReleaseSmall." },
+        .{ .name = "cpu", .kind = .string, .desc = "CPU model: native (default, or unit.json cpu), baseline, x86_64_v3, apple_m1, ..." },
     } },
     .{ .name = "diff", .cli = &.{"diff"}, .desc = "Build the port and replay every recorded case through the wrapper callers use; list mismatches. Fails on a stale recording.", .params = &.{
         unit_p,
@@ -64,13 +68,38 @@ pub const all = [_]Tool{
         .{ .name = "time", .kind = .integer, .desc = "Keep going for this many seconds." },
         .{ .name = "keep", .kind = .boolean, .desc = "Append mismatching cases to the recording." },
     } },
-    .{ .name = "bench", .cli = &.{"bench"}, .desc = "Time original and port per call, bridge included, and give a verdict.", .params = &.{ unit_p, .{ .name = "min_ms", .kind = .integer, .desc = "Minimum time per function and side (default 200)." } } },
+    .{ .name = "bench", .cli = &.{"bench"}, .desc = "Time original and port per call, bridge included, and give a verdict. Also measures memory: allocations per call and peak native bytes of the port (za_stats), and the host heap (Python bytes, Ruby objects).", .params = &.{ unit_p, .{ .name = "min_ms", .kind = .integer, .desc = "Minimum time per function and side (default 200)." } } },
+    .{ .name = "tune", .cli = &.{"tune"}, .desc = "Build the port with each optimize mode, CPU model (baseline, native, x86-64 levels, apple_m1, ...) and allocator (smp, c, page); keep the builds that still match the recording; time and measure each; pick the best for a goal. Ties within the noise go to the safest, most portable build.", .params = &.{
+        unit_p,
+        .{ .name = "goal", .kind = .string, .desc = "speed (default), memory or size." },
+        .{ .name = "optimize", .kind = .string, .desc = "Comma list (default ReleaseSafe,ReleaseFast,ReleaseSmall)." },
+        .{ .name = "cpu", .kind = .string, .desc = "Comma list of CPU models (default baseline,native, plus x86_64_v3 on AVX2 machines)." },
+        .{ .name = "allocator", .kind = .string, .desc = "Comma list (default smp,c)." },
+        .{ .name = "repeat", .kind = .integer, .desc = "Bench runs per build; the fastest counts (default 3)." },
+        .{ .name = "noise", .kind = .integer, .desc = "Percent treated as a tie (default 5)." },
+        .{ .name = "min_ms", .kind = .integer, .desc = "Minimum time per function and side (default 100)." },
+        .{ .name = "apply", .kind = .boolean, .desc = "Save the pick to unit.json and leave the port built with it." },
+    } },
+    .{ .name = "profile", .cli = &.{"profile"}, .desc = "Run a real workload under the language's profiler (Python cProfile, Node --cpu-prof, a Ruby tracer). Lists the functions of this folder by inclusive time with their callers, marks the portable ones, picks the one to port first, says when to batch it, and flags time in compiled code or spent waiting, which a port does not shorten.", .params = &.{
+        .{ .name = "command", .kind = .strings, .required = true, .command = true, .desc = "The workload, e.g. [\"python3\", \"bench.py\"]." },
+        .{ .name = "top", .kind = .integer, .desc = "Functions to list (default 10)." },
+    } },
+    .{ .name = "map", .cli = &.{"map"}, .desc = "Show the whole port: every unit with its source, port, cases, last diff, gate and enable state; the app front door; source files not ported yet; units whose original changed since record.", .params = &.{
+        .{ .name = "write", .kind = .boolean, .desc = "Also save zig/PORT_MAP.md." },
+        .{ .name = "check", .kind = .boolean, .desc = "Exit 1 while any recording is stale (for CI)." },
+        .{ .name = "json", .kind = .boolean, .desc = "Machine-readable result." },
+    } },
+    .{ .name = "clean", .cli = &.{"clean"}, .desc = "Remove build outputs of ports (zig-out, .zig-cache, driver binaries). Recordings, ports and wrappers stay.", .params = &.{
+        .{ .name = "unit", .kind = .string, .positional = true, .desc = "One unit (default: all)." },
+        .{ .name = "dry_run", .kind = .boolean, .desc = "Print what would be removed and its size." },
+    } },
     .{ .name = "report", .cli = &.{"report"}, .desc = "Write REPORT.md and card.svg from the last diff, gate and bench.", .params = &.{ unit_p, .{ .name = "out", .kind = .string, .desc = "Output folder (default zig-anything/units/<unit>/report)." } } },
     .{ .name = "package", .cli = &.{"package"}, .desc = "Make an installable Python (pyproject) or npm package of a verified port: wrapper, built library, and for Python the original as the fallback.", .params = &.{
         unit_p,
         .{ .name = "out", .kind = .string, .desc = "Output folder (default dist/<unit>-zig)." },
         .{ .name = "name", .kind = .string, .desc = "Package name (default <unit>-zig)." },
         .{ .name = "version", .kind = .string, .desc = "Package version (default 0.1.0)." },
+        .{ .name = "cpu", .kind = .string, .desc = "CPU model for the library (default: unit.json cpu, else baseline so it runs on any CPU of the arch)." },
         .{ .name = "force", .kind = .boolean, .desc = "Package even without a passing diff." },
     } },
     .{ .name = "enable", .cli = &.{"enable"}, .desc = "Route callers of the original (Python, JS, Ruby) to the port with one marked block; refuses until the last diff passed.", .params = &.{ unit_p, .{ .name = "force", .kind = .boolean, .desc = "Enable even without a passing diff." } } },
@@ -79,12 +108,13 @@ pub const all = [_]Tool{
         source_p,                                                   fn_p,                                                                   lang_p,
         .{ .name = "name", .kind = .string, .desc = "Unit name." }, .{ .name = "no_enable", .kind = .boolean, .desc = "Stop after gate." },
     } },
-    .{ .name = "app_record", .cli = &.{ "app", "record" }, .desc = "Whole-app mode: run a CLI program on every input twice in a sandbox and record stdout, stderr, exit status and written files.", .params = &.{
+    .{ .name = "app_record", .cli = &.{ "app", "record" }, .desc = "Whole-app mode: run a CLI program on every input twice in a sandbox and record stdout, stderr, exit status and written files (and with effects, the email and webhooks it sends).", .params = &.{
         .{ .name = "command", .kind = .strings, .required = true, .command = true, .desc = "The original program and its fixed arguments, e.g. [\"python3\", \"app.py\"]." },
         .{ .name = "inputs", .kind = .string, .desc = "inputs.jsonl (default <out>/inputs.jsonl)." },
         .{ .name = "out", .kind = .string, .desc = "Recording folder (default zig-anything)." },
         .{ .name = "traps", .kind = .boolean, .desc = "Add trap variants of every input." },
         .{ .name = "http", .kind = .integer, .desc = "HTTP mode: the server's port; inputs are requests {method, path, headers, body}." },
+        .{ .name = "effects", .kind = .string, .desc = "smtp, http or smtp,http: run local sinks (SMTP_HOST/SMTP_PORT, WEBHOOK_URL) and record what the program sends; replay compares it." },
         .{ .name = "timeout", .kind = .integer, .desc = "Seconds per run (default 30)." },
         .{ .name = "normalize", .kind = .strings, .desc = "Normalizers: built-in names or name=regex." },
         .{ .name = "env", .kind = .strings, .desc = "Environment for every run: KEY or KEY=VALUE." },
@@ -106,7 +136,7 @@ pub const all = [_]Tool{
         .{ .name = "out", .kind = .string, .desc = "Recording folder (default zig-anything)." },
     } },
     .{ .name = "app_lift", .cli = &.{ "app", "lift" }, .desc = "Whole-app mode: copy the front door to a standalone Zig program without the fallback; refuses until replay passes with 0% fallback.", .params = &.{.{ .name = "out", .kind = .string, .desc = "Recording folder (default zig-anything)." }} },
-    .{ .name = "doctor", .cli = &.{"doctor"}, .desc = "Show which toolchains are available (zig, python3, node, go, ruby, java)." },
+    .{ .name = "doctor", .cli = &.{"doctor"}, .desc = "Show which toolchains are available (zig, python3, node, go, ruby, java, kotlinc, php)." },
 };
 
 pub fn flagName(arena: Allocator, name: []const u8) ![]const u8 {

@@ -27,10 +27,27 @@ echo "-- recording is deterministic"
 cp zig-anything/units/colorsys/cases.jsonl cases1.jsonl
 "$ZA" record colorsys --inputs "$INPUTS" >/dev/null
 cmp cases1.jsonl zig-anything/units/colorsys/cases.jsonl
+echo "-- map: every unit at a glance, --check fails on a stale recording"
+"$ZA" map --write --check >/dev/null
+grep -q '| colorsys | python | `colorsys.py`' zig/PORT_MAP.md
+cp colorsys.py colorsys.keep
+printf '\n# upstream change\n' >> colorsys.py
+expect_fail "$ZA" map --check
+grep -q 'changed\*\*: record again' "$WORK/out.txt"
+cp colorsys.keep colorsys.py
+"$ZA" map --check >/dev/null
+echo "-- clean removes build outputs only; build brings them back"
+"$ZA" clean colorsys --dry-run | grep -q "would remove zig/colorsys/zig-out"
+"$ZA" clean colorsys >/dev/null
+test ! -e zig/colorsys/zig-out
+test -f zig/colorsys/src/port.zig
+"$ZA" build colorsys >/dev/null
 echo "-- gate, fuzz, bench, report"
 "$ZA" gate colorsys
 "$ZA" fuzz colorsys --cases 100 --seed 7 --no-build
 "$ZA" bench colorsys --min-ms 20 --no-build
+grep -q '"port_native_allocs"' zig-anything/units/colorsys/bench.json
+grep -q '"port_host_peak"' zig-anything/units/colorsys/bench.json
 "$ZA" report colorsys
 grep -q "cases match" zig-anything/units/colorsys/report/REPORT.md
 grep -q "<svg" zig-anything/units/colorsys/report/card.svg
@@ -39,6 +56,18 @@ cp zig/colorsys/src/port.zig port.keep
 printf '\npub fn extra() !void {\n    return error.NotImplementedError;\n}\n' >> zig/colorsys/src/port.zig
 expect_fail "$ZA" gate colorsys
 grep -q "FAIL implemented" "$WORK/out.txt"
+cp port.keep zig/colorsys/src/port.zig
+echo "-- tune: every build must match; --apply saves the pick"
+"$ZA" tune colorsys --optimize ReleaseSafe,ReleaseSmall --cpu baseline --allocator smp,c --min-ms 10 --repeat 1 --goal size --apply
+grep -q '"optimize": "ReleaseSmall"' zig-anything/units/colorsys/unit.json
+grep -q '"schema": "zig-anything/tune@1"' zig-anything/units/colorsys/tune.json
+grep -q 'zart.AllocatorKind = .smp;' zig/colorsys/src/bridge.zig
+"$ZA" diff colorsys --no-build >/dev/null
+echo "-- tune never picks a build that does not match"
+cp zig/colorsys/src/port.zig port.keep
+sed "s/return .{ fl(y), fl(i), fl(q) };/return .{ fl(i), fl(y), fl(q) };/" port.keep > zig/colorsys/src/port.zig
+expect_fail "$ZA" tune colorsys --optimize ReleaseSafe --cpu baseline --allocator smp --min-ms 10 --repeat 1
+grep -q "no build matched" "$WORK/out.txt"
 cp port.keep zig/colorsys/src/port.zig
 echo "-- package: pip installs the port with its library"
 "$ZA" package colorsys
@@ -73,6 +102,74 @@ cp "$ROOT/tests/fixtures/textkit/textkit.py" .
 "$ZA" record textkit
 cp "$ROOT/tests/fixtures/textkit/port.zig" zig/textkit/src/port.zig
 "$ZA" diff textkit
+echo "-- record --from-tests: calls made by the project's own tests become cases"
+cat > test_textkit.py <<'PYEOF'
+import unittest
+import textkit
+from textkit import slug, split_words
+
+
+class T(unittest.TestCase):
+    def test_slug(self):
+        self.assertEqual(slug("Tëst  Suite, 2024!"), "t-st-suite-2024")
+        self.assertEqual(textkit.slug(s="--From--Tests--"), "from-tests")
+
+    def test_split(self):
+        self.assertEqual(split_words("one two three", limit=2), ["one", "two"])
+        with self.assertRaises(ValueError):
+            split_words("x", -7)
+
+
+if __name__ == "__main__":
+    unittest.main()
+PYEOF
+"$ZA" record textkit --from-tests -- $PY -m unittest -q test_textkit > ft.txt 2>&1
+grep -q "traced 4 distinct call(s) of textkit" ft.txt
+grep -q '{"fn":"slug","args":\["--From--Tests--"\],"ok":"from-tests"}' zig-anything/units/textkit/cases.jsonl
+grep -q '{"fn":"split_words","args":\["x",-7\],"err":' zig-anything/units/textkit/cases.jsonl
+"$ZA" diff textkit | tail -1
+echo "-- profile: finds slug in the hot loop and says to batch it"
+cat > app.py <<'PYEOF'
+from textkit import slug, vowels
+
+def build(ts):
+    return {slug(t): vowels(t) for t in ts}
+
+print(len(build(["Héllo Wörld %d again and again" % i for i in range(20000)])))
+PYEOF
+"$ZA" profile -- $PY app.py > prof.txt
+cat prof.txt
+grep -q "port first: slug (textkit.py:" prof.txt
+grep -q "zig-anything bridge textkit.py --fn slug --batch slug:s" prof.txt
+grep -q '"schema": "zig-anything/profile@1"' zig-anything/profile.json
+echo "-- batch: SlugBatch and SplitWordsBatch match the original loop, errors included"
+expect_fail "$ZA" refresh textkit --batch slug:nope
+"$ZA" refresh textkit --batch slug:s --batch split_words:s >/dev/null
+"$ZA" build textkit >/dev/null
+$PY - <<'PYEOF'
+import importlib.util, sys
+sys.path.insert(0, "zig/textkit/python")
+import textkit_zig as w
+spec = importlib.util.spec_from_file_location("orig_textkit", "textkit.py")
+o = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(o)
+items = [["Héllo Wörld", "  a--b ", "日本 語", "", "x y z"][i % 5] + str(i) for i in range(3000)]
+for threads in (1, 0):
+    assert w.SlugBatch(items, threads=threads).run() == [o.slug(s) for s in items]
+    assert w.SplitWordsBatch(items, threads=threads).run(2) == [o.split_words(s, 2) for s in items]
+try:
+    w.SplitWordsBatch(items).run(-1)
+    raise SystemExit("expected ValueError")
+except ValueError as e:
+    assert str(e) == "negative limit", e
+with w.SlugBatch([]) as b:
+    assert b.run() == [] and len(b) == 0
+import os
+os.environ["ZIG_ANYTHING_MODE"] = "old"
+w.refresh_config()
+assert w.SlugBatch(items[:5]).run() == [o.slug(s) for s in items[:5]]
+print("batch OK")
+PYEOF
 echo "-- mutation: naive summation must be caught in mean() only"
 grep -v 'total += c;' "$ROOT/tests/fixtures/textkit/port.zig" > zig/textkit/src/port.zig
 expect_fail "$ZA" diff textkit --json

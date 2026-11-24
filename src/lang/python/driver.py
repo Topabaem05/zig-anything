@@ -5,12 +5,14 @@
 #   driver.py port <unit.json>           same, through the generated wrapper
 #   driver.py bench <unit.json> <cases.jsonl> <ms>   time original and port
 import ast
+import ctypes
 import importlib.util
 import io
 import json
 import os
 import sys
 import time
+import tracemalloc
 
 
 def _analyze(path):
@@ -112,6 +114,36 @@ def _serve(mod, out):
         out.flush()
 
 
+class _ZaStats(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_uint64) for n in ("calls", "allocs", "bytes", "live", "peak")]
+
+
+def _native_stats(path):
+    """za_stats of the port library (the same handle the wrapper loaded), or None."""
+    try:
+        lib = ctypes.CDLL(os.path.abspath(path))
+        read, reset = lib.za_stats, lib.za_stats_reset
+    except (OSError, AttributeError, TypeError):
+        return None
+
+    def snap():
+        s = _ZaStats()
+        read(ctypes.byref(s))
+        return s
+
+    return reset, snap
+
+
+def _native_pass(stats, run, n):
+    """Runs one pass and returns (allocations per call, peak bytes above the start)."""
+    reset, snap = stats
+    reset()
+    base = snap().live
+    run()
+    s = snap()
+    return round(s.allocs / max(1, n), 3), max(0, s.peak - base)
+
+
 def _bench(unit, cases_path, min_ms, out):
     orig = _load_source(unit)
     port = _load_wrapper(unit)
@@ -121,6 +153,7 @@ def _bench(unit, cases_path, min_ms, out):
             c = json.loads(line)
             if not c.get("flaky"):
                 cases.setdefault(c["fn"], []).append([_za_dec(a) for a in c["args"]])
+    stats = _native_stats(os.environ.get("ZIG_ANYTHING_LIB", ""))
     result = []
     for name, arglist in sorted(cases.items()):
         row = {"fn": name, "calls": len(arglist)}
@@ -138,6 +171,22 @@ def _bench(unit, cases_path, min_ms, out):
                 if elapsed * 1000 >= min_ms:
                     break
             row[side + "_ns"] = int(elapsed * 1e9 / (rounds * max(1, len(arglist))))
+
+            def one_pass(fn=fn):
+                for a in arglist:
+                    try:
+                        fn(*a)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            # Python heap peak of one pass (tracemalloc does not see the
+            # port's native memory; za_stats counts that).
+            tracemalloc.start()
+            one_pass()
+            row[side + "_host_peak"] = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+            if side == "port" and stats:
+                row["port_native_allocs"], row["port_native_peak"] = _native_pass(stats, one_pass, len(arglist))
         result.append(row)
     out.write(json.dumps({"schema": "zig-anything/bench@1", "functions": result}) + "\n")
 

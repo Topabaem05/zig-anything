@@ -37,6 +37,14 @@ pub const Function = struct {
     line: u32 = 0,
 };
 
+/// A batch class: the items of `param` cross the bridge once and stay in
+/// Zig; each run calls `fn` over all of them (on all cores) with the other
+/// arguments.
+pub const BatchSpec = struct {
+    @"fn": []const u8,
+    param: []const u8,
+};
+
 pub const Unit = struct {
     schema: []const u8 = unit_schema,
     name: []const u8,
@@ -59,6 +67,15 @@ pub const Unit = struct {
     module: ?[]const u8 = null,
     /// C units: flags for compiling the original with `zig cc`.
     cflags: []const []const u8 = &.{},
+    /// Build settings of the port (set by `tune --apply` or by hand):
+    /// CPU model for -Dcpu (null: the build machine's CPU; package uses
+    /// "baseline" unless set), optimize mode (null: ReleaseSafe for diff,
+    /// gate and package, ReleaseFast for bench), and the allocator behind
+    /// zart: "smp" (default), "c" (libc malloc) or "page".
+    cpu: ?[]const u8 = null,
+    optimize: ?[]const u8 = null,
+    allocator: []const u8 = "smp",
+    batches: []const BatchSpec = &.{},
     count: u32 = 200,
     seed: u64 = 1,
     float_tolerance: f64 = 0,
@@ -164,6 +181,32 @@ pub fn writeRequest(w: *Io.Writer, func: []const u8, args_json: []const u8) !voi
 }
 
 /// Unit names are lower-case identifiers: [a-z0-9_], not starting with a digit.
+/// Index of the batched parameter, or null when the function or the
+/// parameter is not in the unit.
+pub fn batchParam(u: Unit, b: BatchSpec) ?struct { fn_index: usize, param_index: usize } {
+    for (u.functions, 0..) |f, fi| if (std.mem.eql(u8, f.name, b.@"fn")) {
+        for (f.params, 0..) |p, pi| if (std.mem.eql(u8, p.name, b.param)) return .{ .fn_index = fi, .param_index = pi };
+        return null;
+    };
+    return null;
+}
+
+/// Class name of a batch: rgb_to_hsv -> RgbToHsvBatch, fuzzyScore -> FuzzyScoreBatch.
+pub fn batchClassName(arena: Allocator, func: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var up = true;
+    for (func) |c| {
+        if (c == '_') {
+            up = true;
+            continue;
+        }
+        try out.append(arena, if (up) std.ascii.toUpper(c) else c);
+        up = false;
+    }
+    try out.appendSlice(arena, "Batch");
+    return out.toOwnedSlice(arena);
+}
+
 pub fn sanitizeName(arena: Allocator, raw: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (raw) |c| {
@@ -190,6 +233,13 @@ test "case lines round trip" {
     const v = try value.parse(a, it.next().?);
     const o = try value.outcome(v);
     try std.testing.expect(o == .ok);
+}
+
+test "batch class names" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("RgbToHsvBatch", try batchClassName(arena.allocator(), "rgb_to_hsv"));
+    try std.testing.expectEqualStrings("FuzzyScoreBatch", try batchClassName(arena.allocator(), "fuzzyScore"));
 }
 
 test "unit names" {

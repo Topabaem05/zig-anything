@@ -82,7 +82,7 @@ pub fn buildZig(arena: Allocator, u: unit_mod.Unit, target: Target) ![]u8 {
         \\        .root_source_file = b.path("__ROOT__"),
         \\        .target = target,
         \\        .optimize = optimize,
-        \\    });
+        \\__LIBC__    });
         \\__LIBSTEP__
         \\
         \\    // Port tests run on the host.
@@ -100,6 +100,12 @@ pub fn buildZig(arena: Allocator, u: unit_mod.Unit, target: Target) ![]u8 {
     s = try std.mem.replaceOwned(u8, arena, s, "__TARGET__", default_target);
     s = try std.mem.replaceOwned(u8, arena, s, "__LIB__", u.lib_base);
     s = try std.mem.replaceOwned(u8, arena, s, "__ROOT__", root);
+    // Native ports always link libc: they are loaded into libc processes
+    // (Python, Ruby, the JVM, cgo), and batch threads must be pthreads for
+    // thread-local variables in a shared library to work. Allocator "c"
+    // needs it too. wasm has none.
+    const libc = target == .native;
+    s = try std.mem.replaceOwned(u8, arena, s, "__LIBC__", if (libc) "        .link_libc = true,\n" else "");
     return std.mem.replaceOwned(u8, arena, s, "__UNIT__", u.name);
 }
 
@@ -133,12 +139,16 @@ pub fn bridgeZig(arena: Allocator, u: unit_mod.Unit) ![]u8 {
     try out.appendSlice(arena,
         \\});
         \\
+        \\/// Allocator behind the port (unit.json "allocator").
+        \\pub const zart_allocator: zart.AllocatorKind = .__ALLOC__;
+        \\
         \\comptime {
         \\    zart.exportAbi(Dispatch);
         \\}
         \\
     );
-    return out.toOwnedSlice(arena);
+    const kind = if (std.meta.stringToEnum(enum { smp, c, page }, u.allocator) != null) u.allocator else "smp";
+    return std.mem.replaceOwned(u8, arena, out.items, "__ALLOC__", kind);
 }
 
 /// C stub: `export fn` with the original C signature for each function.

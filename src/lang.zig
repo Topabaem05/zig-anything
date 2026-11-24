@@ -20,23 +20,31 @@ pub const Lang = enum {
     go,
     ruby,
     java,
+    php,
+    kotlin,
 
     pub fn fromName(name: []const u8) ?Lang {
         if (std.mem.eql(u8, name, "ts") or std.mem.eql(u8, name, "typescript") or std.mem.eql(u8, name, "javascript")) return .js;
         if (std.mem.eql(u8, name, "py")) return .python;
         if (std.mem.eql(u8, name, "rb")) return .ruby;
+        if (std.mem.eql(u8, name, "kt")) return .kotlin;
         return std.meta.stringToEnum(Lang, name);
     }
 
     pub fn detect(path: []const u8) ?Lang {
         const ext = std.fs.path.extension(path);
         const table = [_]struct { []const u8, Lang }{
-            .{ ".py", .python }, .{ ".c", .c },   .{ ".h", .c },    .{ ".js", .js }, .{ ".mjs", .js },
-            .{ ".cjs", .js },    .{ ".ts", .js }, .{ ".mts", .js }, .{ ".go", .go }, .{ ".rb", .ruby },
-            .{ ".java", .java },
+            .{ ".py", .python }, .{ ".c", .c },     .{ ".h", .c },       .{ ".js", .js }, .{ ".mjs", .js },
+            .{ ".cjs", .js },    .{ ".ts", .js },   .{ ".mts", .js },    .{ ".go", .go }, .{ ".rb", .ruby },
+            .{ ".java", .java }, .{ ".php", .php }, .{ ".kt", .kotlin },
         };
         for (table) |e| if (std.mem.eql(u8, ext, e[0])) return e[1];
         return null;
+    }
+
+    /// Java and Kotlin share the JVM bridge.
+    pub fn isJvm(l: Lang) bool {
+        return l == .java or l == .kotlin;
     }
 
     pub fn target(l: Lang) scaffold.Target {
@@ -50,6 +58,8 @@ pub const Lang = enum {
             .go => "go",
             .ruby => "ruby",
             .java => "java",
+            .php => "php",
+            .kotlin => "java",
         };
     }
 };
@@ -66,8 +76,12 @@ const ruby_driver = @embedFile("lang/ruby/driver.rb");
 const ruby_wrapper = @embedFile("lang/ruby/wrapper.rb");
 pub const go_driver = @embedFile("lang/go/driver.go");
 pub const go_wrapper = @embedFile("lang/go/wrapper.go");
+pub const go_bench = @embedFile("lang/go/bench.go");
 pub const java_driver = @embedFile("lang/java/Driver.java");
 pub const java_wrapper = @embedFile("lang/java/Wrapper.java");
+const php_codec = @embedFile("lang/php/codec.php");
+const php_driver = @embedFile("lang/php/driver.php");
+const php_wrapper = @embedFile("lang/php/wrapper.php");
 
 pub const drivers_dir = unit_mod.root_dir ++ "/.drivers";
 
@@ -93,7 +107,13 @@ pub fn driverArgv(arena: Allocator, io: Io, l: Lang, interpreter: []const u8) ![
             try cwd.writeFile(io, .{ .sub_path = path, .data = try std.mem.concat(arena, u8, &.{ ruby_codec, "\n", ruby_driver }) });
             return arena.dupe([]const u8, &.{ interpreter, path });
         },
-        .go, .java => return error.DriverIsPerUnit,
+        .php => {
+            const path = try std.fs.path.join(arena, &.{ drivers_dir, "php_driver.php" });
+            const codec = try std.mem.replaceOwned(u8, arena, php_codec, "__CODEC__", "ZaCodec");
+            try cwd.writeFile(io, .{ .sub_path = path, .data = try std.mem.concat(arena, u8, &.{ "<?php\n", codec, "\n", php_driver }) });
+            return arena.dupe([]const u8, &.{ interpreter, "-d", "ffi.enable=1", "-d", "display_errors=stderr", path });
+        },
+        .go, .java, .kotlin => return error.DriverIsPerUnit,
     }
 }
 
@@ -105,7 +125,8 @@ pub fn wrapperPath(arena: Allocator, l: Lang, port_dir: []const u8, name: []cons
         .js => std.fmt.allocPrint(arena, "{s}/js/{s}.zig.mjs", .{ port_dir, name }),
         .ruby => std.fmt.allocPrint(arena, "{s}/ruby/{s}_zig.rb", .{ port_dir, name }),
         .go => std.fmt.allocPrint(arena, "{s}/go/zigport/zigport.go", .{port_dir}),
-        .java => std.fmt.allocPrint(arena, "{s}/java/zigport/ZigPort.java", .{port_dir}),
+        .java, .kotlin => std.fmt.allocPrint(arena, "{s}/java/zigport/ZigPort.java", .{port_dir}),
+        .php => std.fmt.allocPrint(arena, "{s}/php/{s}_zig.php", .{ port_dir, name }),
     };
 }
 
@@ -139,6 +160,26 @@ fn functionList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
     return aw.toOwnedSlice();
 }
 
+/// [["RgbToHsvBatch", "rgb_to_hsv", 0], ...]: class, function, position.
+fn batchList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
+    var aw: Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    try w.writeByte('[');
+    var n: usize = 0;
+    for (u.batches) |b| {
+        const ix = unit_mod.batchParam(u, b) orelse continue;
+        if (n > 0) try w.writeAll(", ");
+        n += 1;
+        try w.writeByte('[');
+        try std.json.Stringify.encodeJsonString(try unit_mod.batchClassName(arena, b.@"fn"), .{}, w);
+        try w.writeAll(", ");
+        try std.json.Stringify.encodeJsonString(b.@"fn", .{}, w);
+        try w.print(", {d}]", .{ix.param_index});
+    }
+    try w.writeByte(']');
+    return aw.toOwnedSlice();
+}
+
 fn replaceAll(arena: Allocator, text: []const u8, pairs: []const [2][]const u8) ![]u8 {
     var s: []u8 = try arena.dupe(u8, text);
     for (pairs) |p| s = try std.mem.replaceOwned(u8, arena, s, p[0], p[1]);
@@ -159,6 +200,7 @@ pub fn writeWrapperWith(arena: Allocator, io: Io, env: *const std.process.Enviro
         .{ "__UNITENV__", try upperName(arena, u.name) },
         .{ "__UNIT__", u.name },
         .{ "__FUNCTIONS__", try functionList(arena, u) },
+        .{ "__BATCHES__", try batchList(arena, u) },
         .{ "__SOURCE_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, u.source)) },
         .{ "__LIB_DIR_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, lib_dir)) },
         .{ "__LIB_BASE__", u.lib_base },
@@ -170,9 +212,77 @@ pub fn writeWrapperWith(arena: Allocator, io: Io, env: *const std.process.Enviro
         .ruby => try std.mem.concat(arena, u8, &.{ ruby_codec, try replaceAll(arena, ruby_wrapper, &pairs) }),
         .c => try cHeader(arena, u),
         .go => try replaceAll(arena, go_wrapper, &pairs),
-        .java => try replaceAll(arena, java_wrapper, &pairs),
+        .java, .kotlin => try replaceAll(arena, java_wrapper, &pairs),
+        .php => try phpWrapper(arena, io, env, u, lib_dir),
     };
     try cwd.writeFile(io, .{ .sub_path = u.wrapper, .data = text });
+}
+
+/// PHP single-quoted string literal.
+fn phpString(arena: Allocator, s: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(arena, '\'');
+    for (s) |c| {
+        if (c == '\\' or c == '\'') try out.append(arena, '\\');
+        try out.append(arena, c);
+    }
+    try out.append(arena, '\'');
+    return out.toOwnedSlice(arena);
+}
+
+/// PHP: the wrapper redeclares the original functions in the original
+/// namespace (conditionally, so it can require the original instead).
+fn phpWrapper(arena: Allocator, io: Io, env: *const std.process.Environ.Map, u: unit_mod.Unit, lib_dir: []const u8) ![]const u8 {
+    const ns = u.module orelse "";
+    const port = try std.fmt.allocPrint(arena, "ZaPort_{s}", .{u.name});
+    const codec_name = try std.fmt.allocPrint(arena, "ZaCodec_{s}", .{u.name});
+    const err_name = try std.fmt.allocPrint(arena, "ZaPortError_{s}", .{u.name});
+    const batch_name = try std.fmt.allocPrint(arena, "ZaBatch_{s}", .{u.name});
+    const prefix = try phpString(arena, try std.fmt.allocPrint(arena, "\\{s}{s}", .{ ns, if (ns.len > 0) "\\" else "" }));
+    var funcs: Io.Writer.Allocating = .init(arena);
+    for (u.functions, 0..) |f, i| {
+        try funcs.writer.print("    function {s}(", .{f.name});
+        for (f.params, 0..) |p, k| {
+            if (k > 0) try funcs.writer.writeAll(", ");
+            try funcs.writer.writeAll(p.ctype orelse try std.fmt.allocPrint(arena, "${s}", .{p.name}));
+        }
+        const ret = f.creturns orelse "";
+        try funcs.writer.writeAll(")");
+        if (ret.len > 0) try funcs.writer.print(": {s}", .{ret});
+        const is_void = std.mem.eql(u8, ret, "void");
+        try funcs.writer.print("\n    {{\n        {s}{s}::call({d}, [", .{ if (is_void) "" else "return ", port, i });
+        for (f.params, 0..) |p, k| {
+            if (k > 0) try funcs.writer.writeAll(", ");
+            try funcs.writer.print("${s}", .{p.name});
+        }
+        try funcs.writer.writeAll("]);\n    }\n\n");
+    }
+    var classes: Io.Writer.Allocating = .init(arena);
+    for (u.batches) |b| {
+        const ix = unit_mod.batchParam(u, b) orelse continue;
+        try classes.writer.print("final class {s} extends {s}\n{{\n    const FN = {s};\n    const ID = {d};\n    const PARAM = {d};\n}}\n\n", .{ try unit_mod.batchClassName(arena, b.@"fn"), batch_name, try phpString(arena, b.@"fn"), ix.fn_index, ix.param_index });
+    }
+    const pairs = [_][2][]const u8{
+        .{ "__UNITENV__", try upperName(arena, u.name) },
+        .{ "__UNIT__", u.name },
+        .{ "__FUNCTIONS__", try functionList(arena, u) },
+        .{ "__BATCHES__", try batchList(arena, u) },
+        .{ "__SOURCE_NAME__", std.fs.path.basename(u.source) },
+        .{ "__SOURCE_REL__", try phpString(arena, try relFromFile(arena, io, env, u.wrapper, u.source)) },
+        .{ "__LIB_DIR_REL__", try phpString(arena, try relFromFile(arena, io, env, u.wrapper, lib_dir)) },
+        .{ "__LIB_BASE__", u.lib_base },
+        .{ "__NS_PREFIX__", prefix },
+        .{ "__PORT__", port },
+        .{ "__CODEC__", codec_name },
+        .{ "__ERROR_SHORT__", err_name },
+        .{ "__ERROR__", err_name },
+        .{ "__BATCH_CLASSES__", classes.written() },
+        .{ "__BATCH__", batch_name },
+        .{ "__FUNCS__", funcs.written() },
+    };
+    const head = if (ns.len > 0) try std.fmt.allocPrint(arena, "<?php\n\nnamespace {s};\n\n", .{ns}) else "<?php\n\n";
+    const codec = try std.mem.replaceOwned(u8, arena, php_codec, "__CODEC__", codec_name);
+    return std.mem.concat(arena, u8, &.{ head, codec, "\n", try replaceAll(arena, php_wrapper, &pairs) });
 }
 
 fn jsExports(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
@@ -181,6 +291,13 @@ fn jsExports(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
         try aw.writer.print("export function {s}(...args) {{ return __zaCallPort(", .{f.name});
         try std.json.Stringify.encodeJsonString(f.name, .{}, &aw.writer);
         try aw.writer.writeAll(", args); }\n");
+    }
+    for (u.batches) |b| {
+        const ix = unit_mod.batchParam(u, b) orelse continue;
+        const cls = try unit_mod.batchClassName(arena, b.@"fn");
+        try aw.writer.print("export const {s} = batchClass(\"{s}\", ", .{ cls, cls });
+        try std.json.Stringify.encodeJsonString(b.@"fn", .{}, &aw.writer);
+        try aw.writer.print(", {d}, null);\n", .{ix.param_index});
     }
     return aw.toOwnedSlice();
 }

@@ -160,17 +160,24 @@ pub fn recordHttp(arena: Allocator, io: Io, parent_env: *const std.process.Envir
 
     // Two passes, each with a fresh server.
     var passes: [2][]Response = undefined;
+    var fx: [2][][]const u8 = undefined;
     var sandboxes: [2][]const u8 = undefined;
+    const sinks = try record.startSinks(io, opts.effects, log);
+    defer if (sinks) |s| s.stop();
+    const sink_env: []const []const u8 = if (sinks) |s| try s.env(arena) else &.{};
     for (0..2) |pass| {
-        var server = Server.start(arena, io, parent_env, resolved.argv, opts.env, port, opts.timeout_ms) catch |e| {
+        var server = Server.start(arena, io, parent_env, resolved.argv, try std.mem.concat(arena, []const u8, &.{ opts.env, sink_env }), port, opts.timeout_ms) catch |e| {
             try log.print("error: the server did not accept connections on port {d}: {s}\n", .{ port, @errorName(e) });
             return error.Reported;
         };
         defer server.stop(io);
         sandboxes[pass] = server.sandbox;
         passes[pass] = try arena.alloc(Response, inputs.len);
+        fx[pass] = try arena.alloc([]const u8, inputs.len);
+        if (sinks) |s| _ = try s.take(arena);
         for (inputs, 0..) |in, i| {
             passes[pass][i] = send(arena, io, port, requestOf(in)) catch |e| .{ .status = 0, .content_type = "", .body = try std.fmt.allocPrint(arena, "<no response: {s}>", .{@errorName(e)}) };
+            fx[pass][i] = if (sinks) |s| try s.take(arena) else "";
         }
     }
 
@@ -210,6 +217,11 @@ pub fn recordHttp(arena: Allocator, io: Io, parent_env: *const std.process.Envir
         try dir.writeFile(io, .{ .sub_path = "stdout", .data = body.text });
         try dir.writeFile(io, .{ .sub_path = "stderr", .data = "" });
         if (in.body) |b| try dir.writeFile(io, .{ .sub_path = "stdin", .data = b });
+        if (sinks != null) {
+            const ep = try record.outputPattern(arena, &set, fx[0][i], sandboxes[0], fx[1][i], sandboxes[1], &c.flaky, &summary.wildcards);
+            try dir.writeFile(io, .{ .sub_path = "effects", .data = ep.text });
+            c.effects = true;
+        }
         try dir.writeFile(io, .{ .sub_path = "case.json", .data = try case.writeJson(arena, c) });
         summary.cases += 1;
         if (c.flaky) {
@@ -224,15 +236,16 @@ pub fn recordHttp(arena: Allocator, io: Io, parent_env: *const std.process.Envir
         .env = opts.env,
         .timeout_ms = opts.timeout_ms,
         .http_port = port,
+        .effects = try record.effectNames(arena, opts.effects),
     };
     try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ opts.out_dir, "app.json" }), .data = try case.writeJson(arena, config) });
     return summary;
 }
 
-pub fn replayHttp(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map, opts: replay.Options, config: case.AppConfig, set: *const normalize.Set, cases: []const case.Case, bodies: []const []const u8, request_bodies: []const ?[]const u8, log: *Io.Writer) ![]replay.CaseResult {
+pub fn replayHttp(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map, opts: replay.Options, config: case.AppConfig, set: *const normalize.Set, cases: []const case.Case, bodies: []const []const u8, request_bodies: []const ?[]const u8, sinks: ?*@import("effects.zig").Sinks, sink_env: []const []const u8, log: *Io.Writer) ![]replay.CaseResult {
     const port = config.http_port.?;
     const resolved = try record.resolveCommand(arena, io, opts.command);
-    var server = Server.start(arena, io, parent_env, resolved.argv, try std.mem.concat(arena, []const u8, &.{ config.env, opts.extra_env }), port, opts.timeout_ms orelse config.timeout_ms) catch |e| {
+    var server = Server.start(arena, io, parent_env, resolved.argv, try std.mem.concat(arena, []const u8, &.{ config.env, opts.extra_env, sink_env }), port, opts.timeout_ms orelse config.timeout_ms) catch |e| {
         try log.print("error: the server did not accept connections on port {d}: {s}\n", .{ port, @errorName(e) });
         return error.Reported;
     };
@@ -244,6 +257,13 @@ pub fn replayHttp(arena: Allocator, io: Io, parent_env: *const std.process.Envir
         if (r.status != (c.http_status orelse 0)) try diffs.append(arena, .{ .what = "status", .expected = try std.fmt.allocPrint(arena, "{d}", .{c.http_status orelse 0}), .actual = try std.fmt.allocPrint(arena, "{d}", .{r.status}) });
         if (!std.mem.eql(u8, r.content_type, c.http_content_type orelse "")) try diffs.append(arena, .{ .what = "content-type", .expected = c.http_content_type orelse "", .actual = r.content_type });
         try replay.compareOutput(arena, set, "body", c.stdout_binary, want_body, r.body, server.sandbox, &diffs);
+        if (sinks) |s| {
+            const got = try s.take(arena);
+            if (c.effects) {
+                const want = Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ opts.out_dir, case.cases_dir, c.name, "effects" }), arena, .limited(256 << 20)) catch "";
+                try replay.compareEffects(arena, set, want, got, server.sandbox, &diffs);
+            }
+        }
         const args = try arena.dupe([]const u8, &.{ c.http_method orelse "GET", c.http_path orelse "/" });
         try results.append(arena, .{ .name = c.name, .args = args, .flaky = c.flaky, .pass = diffs.items.len == 0, .diffs = diffs.items });
     }

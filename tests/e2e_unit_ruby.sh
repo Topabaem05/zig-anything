@@ -31,6 +31,53 @@ expect_fail "$ZA" diff shellwords
 cp "$ROOT/tests/fixtures/shellwords/port.zig" zig/shellwords/src/port.zig
 "$ZA" diff shellwords
 "$ZA" gate shellwords
+echo "-- record --from-tests: calls made by a minitest suite become cases"
+cat > test_shellwords.rb <<'RBEOF'
+require "minitest/autorun"
+require_relative "shellwords"
+
+class TestShellwords < Minitest::Test
+  def test_escape
+    assert_equal "from\\ tests", Shellwords.shellescape("from tests")
+  end
+
+  def test_split
+    assert_raises(ArgumentError) { Shellwords.shellsplit("unclosed 'quote") }
+  end
+end
+RBEOF
+"$ZA" record shellwords --inputs "$ROOT/tests/fixtures/shellwords/inputs.jsonl" --from-tests -- ruby test_shellwords.rb > ft.txt 2>&1
+grep -q "traced 2 distinct call(s) of shellwords" ft.txt
+grep -q '{"fn":"shellescape","args":\["from tests"\],"ok":' zig-anything/units/shellwords/cases.jsonl
+grep -q '{"fn":"shellsplit","args":\["unclosed '"'"'quote"\],"err":' zig-anything/units/shellwords/cases.jsonl
+"$ZA" diff shellwords | tail -1
+echo "-- profile: the Ruby tracer counts shellescape calls and says to batch it"
+printf 'require_relative "shellwords"\ndef run(xs) = xs.map { |s| Shellwords.shellescape(s) }\nputs run(Array.new(20000) { |i| "it is #{i} $HOME" }).size\n' > app.rb
+"$ZA" profile -- ruby app.rb > prof.txt
+cat prof.txt
+grep -q "port first: Shellwords.shellescape (shellwords.rb:" prof.txt
+grep -q -- "--batch shellescape:str" prof.txt
+echo "-- batch: ShellescapeBatch and ShellsplitBatch match the original loop, errors included"
+"$ZA" refresh shellwords --batch shellescape:str --batch shellsplit:line >/dev/null
+"$ZA" build shellwords >/dev/null
+ruby -Eutf-8 -e '# encoding: utf-8
+require_relative "shellwords"
+require_relative "zig/shellwords/ruby/shellwords_zig"
+w = ZigAnything_shellwords
+items = Array.new(3000) { |i| ["héllo wörld", "it'"'"'s", "", "a
+b", "$HOME", "x;y"][i % 6] + i.to_s }
+[1, 0].each do |t|
+  raise "escape differs" unless w::ShellescapeBatch.new(items, threads: t).run == items.map { |s| Shellwords.shellescape(s) }
+end
+lines = ["a b", "c '"'"'d e'"'"'", "x\ y"] * 50
+raise "split differs" unless w::ShellsplitBatch.new(lines).run == lines.map { |l| Shellwords.shellsplit(l) }
+begin
+  w::ShellsplitBatch.new(["ok", "bad '"'"'quote"]).run
+  raise "expected ArgumentError"
+rescue ArgumentError
+end
+puts "batch OK"
+'
 
 echo "-- enable: Shellwords.split (an alias) and String#shellsplit reach the port"
 "$ZA" enable shellwords

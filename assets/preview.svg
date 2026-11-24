@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="392" viewBox="0 0 940 392" role="img" aria-label="A zig-anything session: profile, bridge, record, diff, gate, batch">
+<rect width="940" height="392" rx="12" fill="#0d1117"/>
+<rect width="940" height="34" rx="12" fill="#161b22"/><rect y="22" width="940" height="12" fill="#161b22"/>
+<circle cx="22" cy="17" r="6" fill="#ff5f57"/><circle cx="42" cy="17" r="6" fill="#febc2e"/><circle cx="62" cy="17" r="6" fill="#28c840"/>
+<text x="470.0" y="22" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#8b949e">zig-anything</text>
+<text x="24" y="54" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#e6edf3" font-weight="600" xml:space="preserve">$ zig-anything profile -- python3 app.py</text>
+<text x="24" y="76" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#9da7b3" xml:space="preserve">port first: slug (textkit.py:4), 89% of the run</text>
+<text x="24" y="98" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#9da7b3" xml:space="preserve">  it is called many times by build: batch the loop instead of each call</text>
+<text x="24" y="120" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#9da7b3" xml:space="preserve">  zig-anything bridge textkit.py --fn slug --batch slug:s</text>
+<text x="24" y="142" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#e6edf3" font-weight="600" xml:space="preserve">$ zig-anything bridge textkit.py --batch slug:s</text>
+<text x="24" y="164" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#9da7b3" xml:space="preserve">unit textkit: 5 function(s) from textkit.py (python)</text>
+<text x="24" y="186" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#e6edf3" font-weight="600" xml:space="preserve">$ zig-anything record textkit</text>
+<text x="24" y="208" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#9da7b3" xml:space="preserve">recorded 875 cases for textkit (189 raise or crash, 0 flaky)</text>
+<text x="24" y="230" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#6e7781" xml:space="preserve"># write zig/textkit/src/port.zig, or let your agent do it</text>
+<text x="24" y="252" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#e6edf3" font-weight="600" xml:space="preserve">$ zig-anything diff textkit</text>
+<text x="24" y="274" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#7ee787" xml:space="preserve">textkit: 875/875 cases match</text>
+<text x="24" y="296" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#e6edf3" font-weight="600" xml:space="preserve">$ zig-anything gate textkit</text>
+<text x="24" y="318" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#7ee787" xml:space="preserve">gate textkit: passed</text>
+<text x="24" y="340" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#6e7781" xml:space="preserve"># then call the loop as a batch: SlugBatch(titles).run()</text>
+<text x="24" y="362" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#7ee787" xml:space="preserve"># 20,000 slugs: 34.9 ms in Python, 6.7 ms in Zig on 4 cores (5.2x)</text>
+</svg>

@@ -1,0 +1,4 @@
+# Inputs that reach the error paths of phpkit (the generator does not hit them).
+{"fn":"int_div","args":[{"$int":"-9223372036854775808"},-1]}
+{"fn":"int_div","args":[7,0]}
+{"fn":"words","args":["a b c d",-1]}

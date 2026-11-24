@@ -18,6 +18,47 @@ expect_fail "$ZA" diff jskit
 cp "$ROOT/tests/fixtures/jskit/port.zig" zig/jskit/src/port.zig
 "$ZA" diff jskit
 test -f zig/jskit/zig-out/bin/za_jskit.wasm
+echo "-- record --from-tests: calls made by node --test become cases"
+cat > jskit.test.mjs <<'JSEOF'
+import { test } from "node:test";
+import assert from "node:assert";
+import { words, safeDiv } from "./jskit.ts";
+test("words", () => { assert.deepStrictEqual(words("  from   tests "), ["from", "tests"]); });
+test("div", () => { assert.throws(() => safeDiv(1, 0)); });
+JSEOF
+"$ZA" record jskit --from-tests -- node --experimental-strip-types --no-warnings --test jskit.test.mjs > ft.txt 2>&1
+grep -q "traced 2 distinct call(s) of jskit" ft.txt
+grep -q '{"fn":"words","args":\["  from   tests "\],"ok":\["from","tests"\]}' zig-anything/units/jskit/cases.jsonl
+grep -q '{"fn":"safeDiv","args":\[1.0,0.0\],"err":' zig-anything/units/jskit/cases.jsonl
+"$ZA" diff jskit | tail -1
+echo "-- profile: Node CPU profile finds words in the hot loop"
+cat > app.mjs <<'JSEOF'
+import { words } from "./jskit.ts";
+let n = 0;
+for (let i = 0; i < 200000; i++) n += words("héllo wörld " + i + " a b c").length;
+console.log(n);
+JSEOF
+"$ZA" profile -- node --experimental-strip-types --no-warnings app.mjs > prof.txt
+cat prof.txt
+grep -q "words (jskit.ts:" prof.txt
+echo "-- batch: WordsBatch and SafeDivBatch match the original loop, errors included"
+"$ZA" refresh jskit --batch words:s --batch safeDiv:b >/dev/null
+"$ZA" build jskit >/dev/null
+cat > batch.mjs <<'JSEOF'
+import * as w from "./zig/jskit/js/jskit.zig.mjs";
+import * as o from "./jskit.ts";
+const items = Array.from({ length: 3000 }, (_, i) => ["héllo wörld", "  a  b\u2028c ", "日本 語", ""][i % 4] + " x" + i);
+if (JSON.stringify(new w.WordsBatch(items).run()) !== JSON.stringify(items.map((s) => o.words(s)))) throw new Error("words batch differs");
+const ds = [1, 2, -4, 8];
+if (JSON.stringify(new w.SafeDivBatch(ds).run(10)) !== JSON.stringify(ds.map((b) => o.safeDiv(10, b)))) throw new Error("safeDiv batch differs");
+let msg = "";
+try { new w.SafeDivBatch([1, 0, 2]).run(10); } catch (e) { msg = e.name; }
+let want = "";
+try { [1, 0, 2].map((b) => o.safeDiv(10, b)); } catch (e) { want = e.name; }
+if (msg !== want) throw new Error("batch error " + msg + " != " + want);
+console.log("batch OK");
+JSEOF
+node --experimental-strip-types --no-warnings batch.mjs
 
 echo "-- package: an npm package with the wasm module"
 "$ZA" package jskit

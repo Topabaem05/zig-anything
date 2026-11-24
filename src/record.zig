@@ -10,6 +10,7 @@ const normalize = @import("normalize.zig");
 const pattern = @import("pattern.zig");
 const runner = @import("runner.zig");
 const traps = @import("traps.zig");
+const effects = @import("effects.zig");
 
 pub const Options = struct {
     out_dir: []const u8,
@@ -21,7 +22,25 @@ pub const Options = struct {
     command: []const []const u8,
     /// HTTP mode: the port the server listens on.
     http_port: ?u16 = null,
+    /// Side effects to capture with local sinks.
+    effects: []const effects.Kind = &.{},
 };
+
+/// Names of the effect kinds, for app.json.
+pub fn effectNames(arena: Allocator, kinds: []const effects.Kind) ![]const []const u8 {
+    const out = try arena.alloc([]const u8, kinds.len);
+    for (kinds, out) |k, *o| o.* = @tagName(k);
+    return out;
+}
+
+/// Starts the sinks for `kinds`, or returns null when there are none.
+pub fn startSinks(io: Io, kinds: []const effects.Kind, log: *Io.Writer) !?*effects.Sinks {
+    if (kinds.len == 0) return null;
+    return effects.Sinks.start(io, kinds) catch |e| {
+        try log.print("error: cannot start the effect sinks: {s}\n", .{@errorName(e)});
+        return error.Reported;
+    };
+}
 
 pub const Summary = struct {
     cases: usize = 0,
@@ -125,6 +144,9 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
 
     var used: std.StringHashMapUnmanaged(void) = .empty;
     var summary: Summary = .{};
+    const sinks = try startSinks(io, opts.effects, log);
+    defer if (sinks) |s| s.stop();
+    const sink_env: []const []const u8 = if (sinks) |s| try s.env(arena) else &.{};
 
     for (inputs, 0..) |in, idx| {
         const raw_name = in.name orelse try std.fmt.allocPrint(arena, "c{d:0>4}", .{idx + 1});
@@ -138,14 +160,17 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
         const run_opts: runner.Options = .{
             .command = resolved.argv,
             .args = in.args,
-            .env = try std.mem.concat(arena, []const u8, &.{ opts.env, in.env }),
+            .env = try std.mem.concat(arena, []const u8, &.{ opts.env, in.env, sink_env }),
             .stdin = in.stdin,
             .files_in = in.files,
             .timeout_ms = opts.timeout_ms,
             .parent_env = parent_env,
         };
+        if (sinks) |s| _ = try s.take(arena);
         const r1 = try runner.run(arena, io, run_opts);
+        const e1: []const u8 = if (sinks) |s| try s.take(arena) else "";
         const r2 = try runner.run(arena, io, run_opts);
+        const e2: []const u8 = if (sinks) |s| try s.take(arena) else "";
 
         var c: case.Case = .{
             .name = name,
@@ -173,6 +198,11 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
         try dir.writeFile(io, .{ .sub_path = "stdout", .data = out.text });
         try dir.writeFile(io, .{ .sub_path = "stderr", .data = err.text });
         if (in.stdin) |s| try dir.writeFile(io, .{ .sub_path = "stdin", .data = s });
+        if (sinks != null) {
+            const ep = try outputPattern(arena, &set, e1, r1.sandbox, e2, r2.sandbox, &c.flaky, &summary.wildcards);
+            try dir.writeFile(io, .{ .sub_path = "effects", .data = ep.text });
+            c.effects = true;
+        }
         for (in.files) |f| {
             const p = try std.fs.path.join(arena, &.{ "in", f[0] });
             if (std.fs.path.dirname(p)) |d| try dir.createDirPath(io, d);
@@ -213,6 +243,7 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
         .normalizers = opts.normalizers,
         .env = opts.env,
         .timeout_ms = opts.timeout_ms,
+        .effects = try effectNames(arena, opts.effects),
     };
     const app_path = try std.fs.path.join(arena, &.{ opts.out_dir, "app.json" });
     try cwd.writeFile(io, .{ .sub_path = app_path, .data = try case.writeJson(arena, config) });

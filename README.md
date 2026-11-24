@@ -1,168 +1,233 @@
+<img src="assets/icon.svg" width="56" height="56" alt="">
+
 # zig-anything
 
-**앱을 Zig로 다시 쓰고, 동작이 같음을 증명한다.**
+**Rewrite your code in Zig, one piece at a time, and prove it still does the same thing.**
+zig-anything records what your Python, C, TypeScript/JavaScript, Go, Ruby, Java, Kotlin or PHP
+code does today. Then it checks every case of the Zig rewrite against that recording, and it
+switches callers over only when all cases match.
 
-zig-anything은 기존 코드가 실제로 하는 일을 기록하고, Zig로 옮긴 코드를 그 기록과
-케이스마다 대조한다. 모든 케이스가 일치하고 관문(gate)을 통과할 때만 호출자를 Zig
-포트로 전환한다. 코드를 번역하지는 않는다. 옮기는 일은 사람이나 코딩 에이전트가 하고,
-zig-anything은 "같은가?"에 답한다. 도구 자체도 Zig로 썼고 외부 의존이 없다.
+[Real-world ports](docs/real-world.md) ·
+[Status and limits](docs/STATUS.md) ·
+[Commands and MCP tools](docs/tools.md) ·
+[Design decisions](docs/DECISIONS.md) ·
+[FAQ](docs/FAQ.md)
 
-> 이 프로젝트는 [erkamyaman/rust-anything](https://github.com/erkamyaman/rust-anything)의
-> 설계 개념(record → port → check → lift)을 참조해 Zig용으로 새로 만든 것이다.
-> 그 프로젝트, Zig Software Foundation과 관계가 없다.
+![A zig-anything session: profile, bridge, record, diff, gate, batch](assets/preview.svg)
 
-**English summary.** zig-anything records what existing code does and checks a Zig
-rewrite against that recording, case by case, before callers switch over. It works on
-single functions (Python, C, TypeScript/JavaScript, Go, Ruby, Java) and on whole CLI or
-HTTP programs. It ships as one dependency-free Zig binary with an MCP server and an
-agent skill. See [docs/real-world.md](docs/real-world.md) for verified ports of
-CPython's `colorsys` and Ruby's `shellwords`.
+<sub>Output of a real run on <code>tests/fixtures/textkit</code>. The last line is the
+batch measurement from <a href="docs/real-world.md">docs/real-world.md</a> (4-core container).</sub>
 
-## 무엇을 할 수 있나
+---
 
-| 모드 | 대상 | 원본 기록 | 포트 연결 |
-|---|---|---|---|
-| unit | Python 모듈 함수 | Python 드라이버 | ctypes 래퍼, `enable`로 원본 파일에 연결 |
-| unit | C 함수 | `zig cc`로 빌드, 호출마다 fork (크래시도 기록) | 같은 심볼의 `export fn`, 링크만 바꾸면 된다 |
-| unit | TypeScript/JavaScript | Node 드라이버 (`.ts` 바로 실행) | wasm32 모듈, `enable`로 `export function` 재지정 |
-| unit | Go 패키지 함수 | 생성된 Go 드라이버 | 원래 서명의 타입 있는 cgo 래퍼 `zigport` |
-| unit | Ruby 모듈 함수 | Ruby 드라이버 | Fiddle 래퍼, `enable`로 별칭까지 prepend |
-| unit | Java static 메서드 | 생성된 Java 드라이버 | 원래 서명의 `zigport.ZigPort` (JNI) |
-| app | CLI 프로그램 | 샌드박스에서 두 번 실행 | front door → wire → lift |
-| app | HTTP 서버 | 요청을 두 번 보냄 | 대상 서버를 띄워 대조 |
+## Why
 
-모든 언어 브리지의 바탕은 Zig가 내보내는 C ABI 하나(`za_call`)다.
+A rewrite that "looks right" is not proof. zig-anything does not translate code: you or your
+coding agent write the Zig. zig-anything gives you the parts an agent cannot guess reliably: what
+to port first, a bridge so callers keep their API, the exact behavior the port must match, a
+safe way to switch it on, and a gate that says when the port is done.
 
-## 설치
+- **Proof by recording.** The original runs on generated edge cases (NaN, ±inf, -0, integer
+  edges, Unicode traps, quotes and backslashes) and on your own inputs, twice, so that flaky
+  results show up. Every recorded case must match before a port ships.
+- **Your callers do not change.** Generated wrappers keep the original names and signatures.
+  `enable` switches a Python, JS or Ruby module over with one marked block, and `disable`
+  removes it byte for byte.
+- **Safe to switch on.** `ZIG_ANYTHING_MODE=old|shadow|new`, a kill switch for each unit, and
+  a fallback to the original when the library does not load.
+- **It finds the hot loop.** `profile` runs your real workload under the language's profiler.
+  `--batch` moves a whole loop into Zig on all cores, where one call per item would lose to
+  the bridge cost.
+- **One small binary.** The tool is written in Zig 0.17 and has no dependencies. It includes an
+  MCP server and an agent skill.
 
-Zig 0.17.1이 필요하다.
+> zig-anything takes the record → port → check → lift idea from
+> [erkamyaman/rust-anything](https://github.com/erkamyaman/rust-anything) and builds it again
+> for Zig. It is not affiliated with that project or with the Zig Software Foundation.
 
-```bash
-zig build -Doptimize=ReleaseSafe
+## Languages
+
+| Language | Unit | Recorded by | Bridge to the Zig port |
+| --- | --- | --- | --- |
+| Python | module functions | Python driver | ctypes wrapper; `enable` hooks it into the original module |
+| C | `.c` functions | the original built with `zig cc`, one fork per call (crashes are recorded too) | `export fn` with the original symbols: relink and you are done |
+| TypeScript / JavaScript | module functions (`.ts` runs directly) | Node driver | wasm32 module; `enable` rebinds `export function`s |
+| Go | package functions | generated Go driver module | typed cgo wrapper package `zigport` with the original signatures |
+| Ruby | module functions | Ruby driver | Fiddle wrapper; `enable` prepends it, aliases included |
+| Java | `public static` methods | generated reflection driver | `zigport.ZigPort` with the original signatures (JNI) |
+| Kotlin | top-level functions | `kotlinc`, then the Java driver on `<File>Kt` | the same `zigport.ZigPort` (JNI), callable from Kotlin |
+| PHP | top-level functions, namespaces included | PHP driver (`token_get_all`) | `ext-ffi` wrapper that you `require` in place of the original |
+| Whole CLI | any program | two runs in a sandbox: stdout, stderr, exit code, written files | front door → wire → lift |
+| Whole HTTP server | any server | two server runs, each request sent | replay against the new server |
+
+Every bridge sits on one C ABI that zart, the small runtime copied into each port, exports:
+`za_call_id`, `za_batch_*` and `za_stats`.
+
+## Installation
+
+You need Zig 0.17.1.
+
+```sh
+zig build -Doptimize=ReleaseSafe     # zig-out/bin/zig-anything
+zig-anything doctor                  # which language toolchains are available
 ```
 
-바이너리는 `zig-out/bin/zig-anything`이다. 태그를 달면 릴리스 워크플로가 Linux,
-macOS, Windows(x86_64, aarch64)용 바이너리와 SHA256SUMS를 만든다. 언어별 도구가
-있는지 확인한다.
+Tagged releases build binaries for Linux, macOS and Windows (x86_64 and aarch64), with SHA256SUMS.
 
-```bash
-zig-anything doctor
+## Agent skill
+
+```sh
+zig-anything setup            # --remove undoes it
 ```
 
-## 빠른 시작: 함수 단위 (unit 모드)
+This registers the MCP server (`zig-anything mcp`, every command as a tool) and the workflow
+skill with Claude Code, Codex, Cursor, Gemini CLI and OpenCode. It changes only its own entries
+and keeps backups. The repository also ships a Claude Code plugin manifest (`.claude-plugin/`)
+and the skill in `skills/zig-anything/`.
 
-1. 유닛을 만든다. 함수, 매개변수 타입, 위험 요소(I/O, 전역 상태, 비결정성)를 보여 준다.
+Things to ask your agent:
 
-   ```bash
-   zig-anything bridge colorsys.py
-   ```
+- *"This script is slow. Profile it with zig-anything and move the hot loop to Zig."*
+- *"Port `textkit.py` to Zig with zig-anything, and do not stop until gate passes."*
+- *"Bench the Zig port of `colorsys` and tell me whether to ship it."*
 
-2. 원본을 기록한다. 타입에 맞는 엣지 케이스(NaN, ±inf, -0, 경계 정수, Unicode 함정,
-   따옴표·역슬래시)를 만들어 두 번 실행하고, 두 번 다르면 flaky로 표시한다. 오류
-   경로에 닿는 입력은 `--inputs`로 더한다.
+## Quick start: one function
 
-   ```bash
-   zig-anything record colorsys --inputs inputs.jsonl
-   ```
+```sh
+zig-anything profile -- python3 bench.py         # where the time goes, what to port first
+zig-anything bridge colorsys.py                  # unit.json, zig/colorsys/ and the wrapper
+zig-anything record colorsys --inputs inputs.jsonl
+# write zig/colorsys/src/port.zig (you or your agent)
+zig-anything diff colorsys                       # every recorded case must match
+zig-anything gate colorsys                       # done means this passes
+zig-anything fuzz colorsys --time 30 --keep      # fresh inputs: what the recording missed
+zig-anything bench colorsys                      # faster? the verdict says
+zig-anything enable colorsys                     # callers now get the port
+```
 
-3. `zig/colorsys/src/port.zig`를 쓴다(사람 또는 에이전트).
+`zig-anything go colorsys.py` runs this whole loop. When the port still needs work, it writes
+`TASK.md` and stops, or hands the work to `--agent claude|codex|gemini|opencode`.
 
-4. 대조한다. 호출자가 쓰는 래퍼를 그대로 거친다.
+| Step | What it does |
+| --- | --- |
+| `profile` | Runs a workload under cProfile, `node --cpu-prof` or a Ruby tracer. Lists functions by inclusive time with their callers and picks the outermost portable one. Suggests `--batch` for many short calls, and flags time spent in compiled code or waiting, which a port does not shorten. |
+| `bridge` | Finds portable functions and their types and reports risks (I/O, global state, nondeterminism, loose comparison). Writes the port project with stubs and the caller-facing wrapper. |
+| `record` | Runs the original twice on generated and given inputs and writes `cases.jsonl`. Results whose two runs differ are marked flaky. |
+| `diff` | Replays every case through the same wrapper your callers use. |
+| `gate` | Checks fmt, no unsafe code, no stubs, the API, tests, the build, a fresh recording, all cases matching, and a recorded case for every error the port can return. |
+| `fuzz` / `bench` / `tune` | Fresh random inputs; time and memory per call; the best build settings. |
+| `enable` / `disable` | Switch callers over and back. |
+| `map` / `report` / `package` | Whole-port overview (`--check` fails on stale recordings); `REPORT.md` and a card for your pull request; a pip or npm package. |
 
-   ```bash
-   zig-anything diff colorsys
-   ```
+## Quick start: a whole program
 
-5. 관문을 통과시키고, 무작위 입력으로 더 찾고, 속도를 본다.
-
-   ```bash
-   zig-anything gate colorsys
-   ```
-
-   ```bash
-   zig-anything fuzz colorsys --time 30 --keep
-   ```
-
-   ```bash
-   zig-anything bench colorsys
-   ```
-
-6. 호출자를 전환한다(Python, JS, Ruby). 되돌릴 때는 `disable`.
-
-   ```bash
-   zig-anything enable colorsys
-   ```
-
-   전환 방법: `ZIG_ANYTHING_MODE=old|shadow|new`(기본 new), 유닛별 끄기
-   `ZIG_ANYTHING_UNIT_COLORSYS=original`. 이 값들은 래퍼를 불러올 때 읽는다(실행 중에
-   바꿨다면 래퍼의 `refresh_config()`를 부른다). 라이브러리를 못 실으면 원본으로 돌아가고
-   `ZIG_ANYTHING_FALLBACK_LOG`에 남긴다.
-
-7. 배포한다: `zig-anything package colorsys` → `dist/colorsys-zig/` (pip/npm 설치 가능).
-
-`zig-anything go colorsys.py`는 1, 2, 4, 5, 6을 묶고, 포트가 덜 됐으면
-`TASK.md`를 써서 멈추거나 `--agent claude|codex|gemini|opencode`로 에이전트를 돌린다.
-
-## 빠른 시작: 프로그램 전체 (app 모드)
-
-```bash
+```sh
 zig-anything app record --inputs inputs.jsonl --traps -- python3 tcli.py
-```
-
-```bash
-zig-anything app front-door -- python3 tcli.py
-```
-
-front door는 처음엔 모든 명령을 원본으로 넘긴다(100% fallback). `handlers.zig`에
-서브커맨드를 하나씩 옮기고 표시한다.
-
-```bash
-zig-anything app wire --commands upper len
-```
-
-```bash
+zig-anything app front-door -- python3 tcli.py   # Zig program; 100% fallback at first
+zig-anything app wire --commands upper len       # port handlers one subcommand at a time
 zig-anything app replay -- ./zig/app/zig-out/bin/app
+zig-anything app lift                            # pure Zig, once replay passes with 0% fallback
 ```
 
-모든 케이스가 일치하고 fallback이 0%가 되면 원본 없이 도는 프로그램을 만든다.
+HTTP servers use the same flow with `app record --http PORT -- <server command>`.
 
-```bash
-zig-anything app lift
+**Side effects.** Two rewrites can print the same output while one of them sends the email twice.
+`--effects smtp,http` starts a local SMTP sink and a webhook sink and passes them to the program
+as `SMTP_HOST`/`SMTP_PORT` and `WEBHOOK_URL`. Each case records what arrived, and replay compares it:
+
+```text
+FAIL signup-ada: effects:count
+  expected: smtp 1, http 1
+  actual:   smtp 2, http 1
 ```
 
-HTTP 서버는 `app record --http PORT -- <서버 명령>`으로 같은 흐름을 쓴다.
+## Speed and memory
 
-## 에이전트와 함께
+The bridge costs a few microseconds per call (Python about 2–4 µs, JS about 1.5 µs, Go about
+3 µs). A port of a function that takes 300 ns does not get faster one call at a time.
+`bench` tells you so, and a batch is the fix.
 
-```bash
-zig-anything setup
+| Workload (4-core container) | Original | Port, one call per item | Batch on all cores |
+| --- | ---: | ---: | ---: |
+| Python `slug`, 20,000 strings | 34.9 ms | 95.1 ms | **6.7 ms (5.2×)** |
+| Ruby `shellescape`, 50,000 strings | 127 ms | 260 ms | **23.8 ms (5.3×)** |
+| Python `mandel` + `isqrt_sum`, a few hundred µs of work per call | — | — | **52–56× per call** |
+
+```sh
+zig-anything refresh textkit --batch slug:s
 ```
 
-Claude Code, Codex, Cursor, Gemini CLI, OpenCode 설정에 MCP 서버(`zig-anything mcp`)와
-스킬을 등록한다. 자기 항목만 건드리고 백업을 남기며, `--remove`로 되돌린다. 저장소에는
-Claude Code 플러그인 매니페스트(`.claude-plugin/`)와 스킬(`skills/zig-anything/`)이 있다.
-도구 목록: [docs/tools.md](docs/tools.md).
+```python
+from textkit_zig import SlugBatch
+slugs = SlugBatch(titles).run()      # same as [slug(t) for t in titles], errors included
+```
 
-## 기록하는 것과 하지 않는 것
+- **`bench`** reports time per call, plus allocations per call and peak native bytes of the port
+  (`za_stats`) and the host heap (Python bytes, Ruby and Go objects, Java bytes).
+- **`tune`** builds every optimize mode × CPU model (`baseline`, `x86_64_v3`, `native`,
+  `apple_m1`, …) × allocator (`smp`, `c`, `page`). It drops every build that no longer matches
+  the recording, and picks the best one for `--goal speed|memory|size`. Differences within the
+  noise go to the safest, most portable build.
+- **`package`** builds for the `baseline` CPU, so the package runs on any CPU of that architecture.
 
-* 기록한다: 반환값(정수와 실수 구분, 키 순서, NaN·-0), 오류 타입(Go는 메시지까지),
-  C 크래시 신호, CLI의 stdout·stderr·종료 코드·쓴 파일, HTTP 상태·content-type·본문.
-* 기록하지 않는다: 시간·메모리 성능, 동시성, 기록 범위 밖의 입력. **기록이 증명의 한계다.**
-  입력이 많고 다양할수록 증명이 강해진다. `gate`는 포트가 낼 수 있는 오류마다 기록된
-  케이스가 있는지 확인한다.
+## The vocabulary
+
+| Thing | Values |
+| --- | --- |
+| `ZIG_ANYTHING_MODE` | `new` (default), `old`, `shadow` (runs both and logs mismatches) |
+| `ZIG_ANYTHING_UNIT_<NAME>` | `original`: kill switch for one unit |
+| `ZIG_ANYTHING_STRICT=1` | never fall back to the original |
+| `ZIG_ANYTHING_LIB_<NAME>` | use another build of the library |
+| `ZIG_ANYTHING_SHADOW_LOG`, `ZIG_ANYTHING_FALLBACK_LOG` | where mismatches and fallbacks are logged |
+| unit.json `optimize` / `cpu` / `allocator` | build settings (`tune --apply` writes them) |
+| unit.json `batches` | `[{"fn": "slug", "param": "s"}]` (`--batch slug:s`) |
+| Codec markers | `$nan` `$inf` `$negzero` `$int` `$bytes` `$tuple` `$map` `$set`: lossless values between every language and Zig |
+
+## What it records, and what it cannot catch
+
+- **Recorded:** return values (ints vs floats, key order, NaN and -0), error types (Go: messages
+  too), C crash signals, a CLI's stdout, stderr, exit code and written files, HTTP status, content
+  type and body, and with `--effects`, email and webhooks.
+- **Not recorded:** timing, concurrency, database state, and inputs outside the recording.
+  **The recording is the limit of the proof.** More and more varied inputs make it stronger, and
+  `gate` requires a recorded case for every error the port can return.
 
 > [!WARNING]
-> `record`, `app record`, `app replay`는 원본과 포트를 실제로 실행한다. 프로젝트 사본에서
-> 시험용 데이터로 실행한다. 운영 자격 증명을 환경에 두지 않는다.
+> `record`, `app record` and `app replay` really run the original and the port. Run them on a
+> copy of the project with test data, and keep production credentials out of the environment.
 
-## 문서
+## Development
 
-* [실사례: colorsys, shellwords](docs/real-world.md)
-* [상태와 한계](docs/STATUS.md) · [FAQ](docs/FAQ.md)
-* [도구 목록 (CLI와 MCP)](docs/tools.md)
-* [app 모드 기록 형식](docs/case-format.md)
-* [설계 결정](docs/DECISIONS.md) · [기여 안내](CONTRIBUTING.md)
+```sh
+zig fmt --check .
+zig build test --summary all
+zig build e2e          # 13 suites: every language, app, front door, HTTP, effects, agent
+```
 
-## 라이선스
+The end-to-end suites need Python 3.12+, Node 22.6+, Go 1.21+, Ruby 3.x, JDK 21+, kotlinc and
+PHP 8.1+ with ext-ffi. Each suite also runs alone, for example `zig build e2e-python` or
+`zig build e2e-kotlin`. In every language, the suite checks that one injected bug is caught in
+exactly the function that has it.
 
-Apache-2.0. [LICENSE](LICENSE)를 본다.
+## Architecture
+
+```
+zig-anything (one Zig binary)
+ ├── unit mode   analyze → bridge → record → diff → gate → enable
+ │     ├── drivers      python · node · ruby · php · go module · java/kotlin   (record the original)
+ │     ├── wrappers     ctypes · wasm · Fiddle · ext-ffi · cgo · JNI          (callers keep their API)
+ │     └── zart         runtime in every port: codec, dispatch, za_call_id, batches on threads, za_stats
+ ├── app mode    record → front door → wire → replay → lift   (CLI and HTTP, sandbox, effect sinks)
+ └── agents      profile · go · map · mcp · setup · skill
+```
+
+## Credits
+
+The workflow comes from [rust-anything](https://github.com/erkamyaman/rust-anything) by
+[@erkamyaman](https://github.com/erkamyaman). This README follows the layout of
+[dither-kit-rs](https://github.com/DeepanshuMishraa/dither-kit-rs). Zig is by the
+[Zig Software Foundation](https://ziglang.org).
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

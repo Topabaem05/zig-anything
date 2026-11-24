@@ -115,7 +115,7 @@ pub fn loadUnit(ctx: Ctx, ref: []const u8) !struct { unit: Unit, paths: unit_mod
 pub fn driverCommand(ctx: Ctx, l: Lang, u: ?Unit) ![]const []const u8 {
     return switch (l) {
         .go => try @import("lang_go.zig").driverArgv(ctx, u orelse return error.NeedUnit),
-        .java => try @import("lang_java.zig").driverArgv(ctx, u orelse return error.NeedUnit),
+        .java, .kotlin => try @import("lang_java.zig").driverArgv(ctx, u orelse return error.NeedUnit),
         else => try lang_mod.driverArgv(ctx.arena, ctx.io, l, if (u) |x| x.interpreter else l.defaultInterpreter()),
     };
 }
@@ -157,7 +157,7 @@ pub fn analyzeSource(ctx: Ctx, l: Lang, source: []const u8, interpreter: ?[]cons
         const json = try cdecl.analyze(ctx.arena, ctx.io, source);
         return .{ .json = json, .analysis = try std.json.parseFromSliceLeaky(Analysis, ctx.arena, json, .{ .ignore_unknown_fields = true }) };
     }
-    if (l == .go or l == .java) {
+    if (l == .go or l.isJvm()) {
         const json = switch (l) {
             .go => try @import("lang_go.zig").analyze(ctx, source),
             else => try @import("lang_java.zig").analyze(ctx, source),
@@ -183,7 +183,7 @@ pub fn analyzeSource(ctx: Ctx, l: Lang, source: []const u8, interpreter: ?[]cons
 
 fn detectLang(ctx: Ctx, a: Args, source: []const u8) !Lang {
     if (a.get("lang")) |n| return Lang.fromName(n) orelse {
-        try ctx.err.print("error: unknown --lang {s} (python, c, js, go, ruby, java)\n", .{n});
+        try ctx.err.print("error: unknown --lang {s} (python, c, js, go, ruby, java, php, kotlin)\n", .{n});
         return error.Usage;
     };
     return Lang.detect(source) orelse {
@@ -209,9 +209,9 @@ pub fn cmdAnalyze(ctx: Ctx, args: []const []const u8) !u8 {
 // ------------------------------------------------------------ bridge / refresh
 
 pub fn cmdBridge(ctx: Ctx, args: []const []const u8) !u8 {
-    const a = try parseArgs(ctx, args, &.{ "lang", "name", "fn", "interpreter" }, &.{"force"});
+    const a = try parseArgs(ctx, args, &.{ "lang", "name", "fn", "interpreter", "batch" }, &.{"force"});
     if (a.positional.len != 1) {
-        try ctx.err.writeAll("error: give one source file: zig-anything bridge <file> [--fn NAME]...\n");
+        try ctx.err.writeAll("error: give one source file: zig-anything bridge <file> [--fn NAME]... [--batch FN:PARAM]...\n");
         return error.Usage;
     }
     const source = a.positional[0];
@@ -291,13 +291,18 @@ pub fn cmdBridge(ctx: Ctx, args: []const []const u8) !u8 {
         u.ignore_key_order = old.unit.ignore_key_order;
         u.compare_messages = old.unit.compare_messages;
         u.source_sha256 = old.unit.source_sha256;
+        u.cpu = old.unit.cpu;
+        u.optimize = old.unit.optimize;
+        u.allocator = old.unit.allocator;
+        u.batches = old.unit.batches;
     } else |_| {}
+    if (a.all("batch").len > 0) u.batches = try parseBatches(ctx, u, a.all("batch")) orelse return error.Reported;
 
     try unit_mod.save(ctx.arena, ctx.io, u);
     const w = try scaffold.write(ctx.arena, ctx.io, u, l.target(), builtin.zig_version_string);
     try lang_mod.writeWrapper(ctx.arena, ctx.io, ctx.env, l, u);
     if (l == .go) try @import("lang_go.zig").writeDriver(ctx, u);
-    if (l == .java) try @import("lang_java.zig").writeDriver(ctx, u);
+    if (l.isJvm()) try @import("lang_java.zig").writeDriver(ctx, u);
 
     try ctx.out.print("unit {s}: {d} function(s) from {s} ({s})\n", .{ name, u.functions.len, source, @tagName(l) });
     for (u.functions) |f| {
@@ -320,13 +325,41 @@ pub fn cmdBridge(ctx: Ctx, args: []const []const u8) !u8 {
     return 0;
 }
 
+/// Parses `FN:PARAM` values. Prints the problem and returns null when a
+/// function or parameter is not in the unit, or the language has no batches.
+pub fn parseBatches(ctx: Ctx, u: Unit, specs: []const []const u8) !?[]const unit_mod.BatchSpec {
+    const l = Lang.fromName(u.lang) orelse return null;
+    if (l != .python and l != .js and l != .ruby and l != .php) {
+        try ctx.err.print("error: --batch is for Python, JS, Ruby and PHP units (Go and Java callers can run the original on threads; C has no batch class)\n", .{});
+        return null;
+    }
+    var out: std.ArrayList(unit_mod.BatchSpec) = .empty;
+    for (specs) |s| {
+        const colon = std.mem.indexOfScalar(u8, s, ':') orelse {
+            try ctx.err.print("error: --batch {s}: use FUNCTION:PARAMETER\n", .{s});
+            return null;
+        };
+        const b: unit_mod.BatchSpec = .{ .@"fn" = s[0..colon], .param = s[colon + 1 ..] };
+        if (unit_mod.batchParam(u, b) == null) {
+            try ctx.err.print("error: --batch {s}: the unit has no function {s} with a parameter {s}\n", .{ s, b.@"fn", b.param });
+            return null;
+        }
+        try out.append(ctx.arena, b);
+    }
+    return out.items;
+}
+
 pub fn cmdRefresh(ctx: Ctx, args: []const []const u8) !u8 {
-    const a = try parseArgs(ctx, args, &.{}, &.{});
-    const lu = try loadUnit(ctx, try needUnit(ctx, a));
+    const a = try parseArgs(ctx, args, &.{"batch"}, &.{});
+    var lu = try loadUnit(ctx, try needUnit(ctx, a));
+    if (a.all("batch").len > 0) {
+        lu.unit.batches = try parseBatches(ctx, lu.unit, a.all("batch")) orelse return error.Reported;
+        try unit_mod.save(ctx.arena, ctx.io, lu.unit);
+    }
     _ = try scaffold.write(ctx.arena, ctx.io, lu.unit, lu.lang.target(), builtin.zig_version_string);
     try lang_mod.writeWrapper(ctx.arena, ctx.io, ctx.env, lu.lang, lu.unit);
     if (lu.lang == .go) try @import("lang_go.zig").writeDriver(ctx, lu.unit);
-    if (lu.lang == .java) try @import("lang_java.zig").writeDriver(ctx, lu.unit);
+    if (lu.lang.isJvm()) try @import("lang_java.zig").writeDriver(ctx, lu.unit);
     try ctx.out.print("refreshed bridge.zig, zart.zig and the wrapper of {s} (port.zig untouched)\n", .{lu.unit.name});
     return 0;
 }
@@ -386,13 +419,35 @@ pub fn buildRequests(ctx: Ctx, u: Unit, count: usize, seed: u64, inputs_path: ?[
 }
 
 pub fn cmdRecord(ctx: Ctx, args: []const []const u8) !u8 {
-    const a = try parseArgs(ctx, args, &.{ "count", "seed", "inputs" }, &.{});
+    const fromtests = @import("fromtests.zig");
+    const split = fromtests.splitDashDash(args);
+    const a = try parseArgs(ctx, split.opts, &.{ "count", "seed", "inputs" }, &.{"from-tests"});
     const lu = try loadUnit(ctx, try needUnit(ctx, a));
     var u = lu.unit;
     u.count = try a.int(u32, "count", u.count);
     u.seed = try a.int(u64, "seed", u.seed);
 
-    const req = try buildRequests(ctx, u, u.count, u.seed, a.get("inputs"));
+    var inputs_path = a.get("inputs");
+    if (a.has("from-tests")) {
+        const command = split.command orelse {
+            try ctx.err.writeAll("error: give the test command after `--`: record <unit> --from-tests -- python3 -m pytest\n");
+            return error.Usage;
+        };
+        if (command.len == 0) return error.Usage;
+        const traced = try fromtests.trace(ctx, u, lu.lang, command);
+        const n = std.mem.count(u8, traced, "\n");
+        try ctx.out.print("traced {d} distinct call(s) of {s} from `{s}`\n", .{ n, u.name, try std.mem.join(ctx.arena, " ", command) });
+        // Traced calls join any --inputs file.
+        const extra = if (inputs_path) |p| Io.Dir.cwd().readFileAlloc(ctx.io, p, ctx.arena, .limited(256 << 20)) catch "" else "";
+        const merged = try std.fs.path.join(ctx.arena, &.{ lu.paths.dir, "from-tests.jsonl" });
+        try Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = merged, .data = try std.mem.concat(ctx.arena, u8, &.{ extra, if (extra.len > 0 and extra[extra.len - 1] != '\n') "\n" else "", traced }) });
+        inputs_path = merged;
+    } else if (split.command != null) {
+        try ctx.err.writeAll("error: a command after `--` needs --from-tests\n");
+        return error.Usage;
+    }
+
+    const req = try buildRequests(ctx, u, u.count, u.seed, inputs_path);
     const env: []const [2][]const u8 = &.{.{ "ZIG_ANYTHING_IMPORTING", "1" }};
     const run1 = try runDriver(ctx, lu.lang, u, lu.paths.unit_json, "original", req.text, req.funcs.len, env);
     const run2 = try runDriver(ctx, lu.lang, u, lu.paths.unit_json, "original", req.text, req.funcs.len, env);
@@ -421,9 +476,28 @@ pub fn zigExe(env: *const std.process.Environ.Map) []const u8 {
     return env.get("ZIG") orelse "zig";
 }
 
+/// The unit's optimize mode, or `default` when unit.json does not set one.
+pub fn optimizeFor(u: Unit, default: []const u8) []const u8 {
+    return u.optimize orelse default;
+}
+
 pub fn buildPort(ctx: Ctx, u: Unit, l: Lang, optimize: []const u8) !bool {
-    const opt = try std.fmt.allocPrint(ctx.arena, "-Doptimize={s}", .{optimize});
-    const r = exec.run(ctx.arena, ctx.io, ctx.env, .{ .argv = &.{ zigExe(ctx.env), "build", opt }, .cwd = u.port_dir }) catch |e| switch (e) {
+    // The allocator is chosen in the generated bridge.zig; say so when
+    // unit.json changed it and the scaffold was not refreshed.
+    if (Io.Dir.cwd().readFileAlloc(ctx.io, try std.fs.path.join(ctx.arena, &.{ u.port_dir, "src", "bridge.zig" }), ctx.arena, .limited(1 << 20))) |bz| {
+        const want = try std.fmt.allocPrint(ctx.arena, "zart.AllocatorKind = .{s};", .{u.allocator});
+        if (std.mem.indexOf(u8, bz, want) == null and !(std.mem.eql(u8, u.allocator, "smp") and std.mem.indexOf(u8, bz, "zart_allocator") == null)) {
+            try ctx.err.print("warning: {s}/src/bridge.zig does not use allocator \"{s}\" from unit.json; run `zig-anything refresh {s}`\n", .{ u.port_dir, u.allocator, u.name });
+        }
+    } else |_| {}
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(ctx.arena, &.{ zigExe(ctx.env), "build", try std.fmt.allocPrint(ctx.arena, "-Doptimize={s}", .{optimize}) });
+    // wasm32 builds pick their own target; -Dcpu would replace it with the
+    // host's, so it only applies to native libraries.
+    if (u.cpu) |cpu| if (l.target() == .native) {
+        try argv.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "-Dcpu={s}", .{cpu}));
+    };
+    const r = exec.run(ctx.arena, ctx.io, ctx.env, .{ .argv = argv.items, .cwd = u.port_dir }) catch |e| switch (e) {
         error.CommandNotFound => {
             try ctx.err.writeAll("error: cannot run zig (set ZIG or put zig on PATH)\n");
             return error.Reported;
@@ -440,14 +514,16 @@ pub fn buildPort(ctx: Ctx, u: Unit, l: Lang, optimize: []const u8) !bool {
         return false;
     }
     if (l == .go) try @import("lang_go.zig").afterBuild(ctx, u);
-    if (l == .java) try @import("lang_java.zig").afterBuild(ctx, u);
+    if (l.isJvm()) try @import("lang_java.zig").afterBuild(ctx, u);
     return true;
 }
 
 pub fn cmdBuild(ctx: Ctx, args: []const []const u8) !u8 {
-    const a = try parseArgs(ctx, args, &.{"optimize"}, &.{});
+    const a = try parseArgs(ctx, args, &.{ "optimize", "cpu" }, &.{});
     const lu = try loadUnit(ctx, try needUnit(ctx, a));
-    const ok = try buildPort(ctx, lu.unit, lu.lang, a.get("optimize") orelse "ReleaseSafe");
+    var u = lu.unit;
+    if (a.get("cpu")) |c| u.cpu = c;
+    const ok = try buildPort(ctx, u, lu.lang, a.get("optimize") orelse optimizeFor(u, "ReleaseSafe"));
     if (!ok) return 1;
     try ctx.out.print("built {s}\n", .{try scaffold.libPath(ctx.arena, lu.unit, lu.lang.target())});
     return 0;
@@ -558,7 +634,7 @@ pub fn cmdDiff(ctx: Ctx, args: []const []const u8) !u8 {
         .fresh => {},
     }
     if (!a.has("no-build")) {
-        if (!try buildPort(ctx, u, lu.lang, "ReleaseSafe")) return 1;
+        if (!try buildPort(ctx, u, lu.lang, optimizeFor(u, "ReleaseSafe"))) return 1;
     }
     const cases = unit_mod.readCases(ctx.arena, ctx.io, lu.paths.cases) catch |e| switch (e) {
         error.NoCases => {

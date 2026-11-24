@@ -12,36 +12,38 @@ List the portable functions of a source file with parameter types, and risks (I/
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java). |
-| `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java. |
+| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java, .kt, .php). |
+| `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java, kotlin, php. |
 
 ## `bridge`
 
-CLI: `zig-anything bridge <source> [--fn …] [--lang …] [--name …] [--force]`
+CLI: `zig-anything bridge <source> [--fn …] [--lang …] [--name …] [--force] [--batch …]`
 
 Create a unit: zig-anything/units/<unit>/unit.json, the Zig port project zig/<unit>/ (port.zig stubs, generated bridge) and the caller-facing wrapper. Refuses a non-empty port folder unless force.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java). |
+| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java, .kt, .php). |
 | `fn` | string[] |  | Only these functions (default: every portable one). |
-| `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java. |
+| `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java, kotlin, php. |
 | `name` | string |  | Unit name (default: file stem). |
 | `force` | boolean |  | Regenerate the generated files; port.zig is kept. |
+| `batch` | string |  | FUNCTION:PARAMETER (Python, JS, Ruby): add a batch class, e.g. SlugBatch(items).run(...), that keeps the items in Zig and runs the function over all of them per call, on all cores (JS: one thread). Replaces the unit's batches. |
 
 ## `refresh`
 
-CLI: `zig-anything refresh <unit>`
+CLI: `zig-anything refresh <unit> [--batch …]`
 
 Regenerate bridge.zig, zart.zig and the wrapper from unit.json (port.zig untouched).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `unit` | string | yes | Unit name (or path to its unit.json). |
+| `batch` | string |  | FUNCTION:PARAMETER (Python, JS, Ruby): add a batch class, e.g. SlugBatch(items).run(...), that keeps the items in Zig and runs the function over all of them per call, on all cores (JS: one thread). Replaces the unit's batches. |
 
 ## `record`
 
-CLI: `zig-anything record <unit> [--count …] [--seed …] [--inputs …]`
+CLI: `zig-anything record <unit> [--count …] [--seed …] [--inputs …] [--from-tests] -- <command…>`
 
 Run the original on generated edge cases (and optional inputs) twice and save the outcomes to cases.jsonl. Cases that differ between the runs are marked flaky.
 
@@ -51,17 +53,20 @@ Run the original on generated edge cases (and optional inputs) twice and save th
 | `count` | integer |  | Generated cases per function (default 200). |
 | `seed` | integer |  | Generator seed (default 1). |
 | `inputs` | string |  | Extra inputs: JSONL with {"fn": name, "args": [...]} per line. |
+| `from_tests` | boolean |  | Run the project's own test command (Python, Ruby, JS) with a tracer and add every distinct call of a ported function as an input. |
+| `command` | string[] |  | With from_tests: the test command, e.g. ["python3", "-m", "pytest"]. |
 
 ## `build`
 
-CLI: `zig-anything build <unit> [--optimize …]`
+CLI: `zig-anything build <unit> [--optimize …] [--cpu …]`
 
 Build the Zig port (shared library, or wasm for JS units).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `unit` | string | yes | Unit name (or path to its unit.json). |
-| `optimize` | string |  | Debug, ReleaseSafe (default), ReleaseFast or ReleaseSmall. |
+| `optimize` | string |  | Debug, ReleaseSafe (default, or unit.json optimize), ReleaseFast or ReleaseSmall. |
+| `cpu` | string |  | CPU model: native (default, or unit.json cpu), baseline, x86_64_v3, apple_m1, ... |
 
 ## `diff`
 
@@ -107,12 +112,64 @@ Compare original and port on fresh random inputs.
 
 CLI: `zig-anything bench <unit> [--min-ms …]`
 
-Time original and port per call, bridge included, and give a verdict.
+Time original and port per call, bridge included, and give a verdict. Also measures memory: allocations per call and peak native bytes of the port (za_stats), and the host heap (Python bytes, Ruby objects).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `unit` | string | yes | Unit name (or path to its unit.json). |
 | `min_ms` | integer |  | Minimum time per function and side (default 200). |
+
+## `tune`
+
+CLI: `zig-anything tune <unit> [--goal …] [--optimize …] [--cpu …] [--allocator …] [--repeat …] [--noise …] [--min-ms …] [--apply]`
+
+Build the port with each optimize mode, CPU model (baseline, native, x86-64 levels, apple_m1, ...) and allocator (smp, c, page); keep the builds that still match the recording; time and measure each; pick the best for a goal. Ties within the noise go to the safest, most portable build.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `unit` | string | yes | Unit name (or path to its unit.json). |
+| `goal` | string |  | speed (default), memory or size. |
+| `optimize` | string |  | Comma list (default ReleaseSafe,ReleaseFast,ReleaseSmall). |
+| `cpu` | string |  | Comma list of CPU models (default baseline,native, plus x86_64_v3 on AVX2 machines). |
+| `allocator` | string |  | Comma list (default smp,c). |
+| `repeat` | integer |  | Bench runs per build; the fastest counts (default 3). |
+| `noise` | integer |  | Percent treated as a tie (default 5). |
+| `min_ms` | integer |  | Minimum time per function and side (default 100). |
+| `apply` | boolean |  | Save the pick to unit.json and leave the port built with it. |
+
+## `profile`
+
+CLI: `zig-anything profile [--top …] -- <command…>`
+
+Run a real workload under the language's profiler (Python cProfile, Node --cpu-prof, a Ruby tracer). Lists the functions of this folder by inclusive time with their callers, marks the portable ones, picks the one to port first, says when to batch it, and flags time in compiled code or spent waiting, which a port does not shorten.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `command` | string[] | yes | The workload, e.g. ["python3", "bench.py"]. |
+| `top` | integer |  | Functions to list (default 10). |
+
+## `map`
+
+CLI: `zig-anything map [--write] [--check] [--json]`
+
+Show the whole port: every unit with its source, port, cases, last diff, gate and enable state; the app front door; source files not ported yet; units whose original changed since record.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `write` | boolean |  | Also save zig/PORT_MAP.md. |
+| `check` | boolean |  | Exit 1 while any recording is stale (for CI). |
+| `json` | boolean |  | Machine-readable result. |
+
+## `clean`
+
+CLI: `zig-anything clean <unit> [--dry-run]`
+
+Remove build outputs of ports (zig-out, .zig-cache, driver binaries). Recordings, ports and wrappers stay.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `unit` | string |  | One unit (default: all). |
+| `dry_run` | boolean |  | Print what would be removed and its size. |
 
 ## `report`
 
@@ -127,7 +184,7 @@ Write REPORT.md and card.svg from the last diff, gate and bench.
 
 ## `package`
 
-CLI: `zig-anything package <unit> [--out …] [--name …] [--version …] [--force]`
+CLI: `zig-anything package <unit> [--out …] [--name …] [--version …] [--cpu …] [--force]`
 
 Make an installable Python (pyproject) or npm package of a verified port: wrapper, built library, and for Python the original as the fallback.
 
@@ -137,6 +194,7 @@ Make an installable Python (pyproject) or npm package of a verified port: wrappe
 | `out` | string |  | Output folder (default dist/<unit>-zig). |
 | `name` | string |  | Package name (default <unit>-zig). |
 | `version` | string |  | Package version (default 0.1.0). |
+| `cpu` | string |  | CPU model for the library (default: unit.json cpu, else baseline so it runs on any CPU of the arch). |
 | `force` | boolean |  | Package even without a passing diff. |
 
 ## `enable`
@@ -168,17 +226,17 @@ Run the whole loop for a source file: bridge, record, diff, and gate + enable on
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java). |
+| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java, .kt, .php). |
 | `fn` | string[] |  | Only these functions (default: every portable one). |
-| `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java. |
+| `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java, kotlin, php. |
 | `name` | string |  | Unit name. |
 | `no_enable` | boolean |  | Stop after gate. |
 
 ## `app_record`
 
-CLI: `zig-anything app record [--inputs …] [--out …] [--traps] [--http …] [--timeout …] [--normalize …] [--env …] -- <command…>`
+CLI: `zig-anything app record [--inputs …] [--out …] [--traps] [--http …] [--effects …] [--timeout …] [--normalize …] [--env …] -- <command…>`
 
-Whole-app mode: run a CLI program on every input twice in a sandbox and record stdout, stderr, exit status and written files.
+Whole-app mode: run a CLI program on every input twice in a sandbox and record stdout, stderr, exit status and written files (and with effects, the email and webhooks it sends).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -187,6 +245,7 @@ Whole-app mode: run a CLI program on every input twice in a sandbox and record s
 | `out` | string |  | Recording folder (default zig-anything). |
 | `traps` | boolean |  | Add trap variants of every input. |
 | `http` | integer |  | HTTP mode: the server's port; inputs are requests {method, path, headers, body}. |
+| `effects` | string |  | smtp, http or smtp,http: run local sinks (SMTP_HOST/SMTP_PORT, WEBHOOK_URL) and record what the program sends; replay compares it. |
 | `timeout` | integer |  | Seconds per run (default 30). |
 | `normalize` | string[] |  | Normalizers: built-in names or name=regex. |
 | `env` | string[] |  | Environment for every run: KEY or KEY=VALUE. |
@@ -242,5 +301,5 @@ Whole-app mode: copy the front door to a standalone Zig program without the fall
 
 CLI: `zig-anything doctor`
 
-Show which toolchains are available (zig, python3, node, go, ruby, java).
+Show which toolchains are available (zig, python3, node, go, ruby, java, kotlinc, php).
 

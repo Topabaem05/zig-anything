@@ -12,6 +12,11 @@ CLI with the same names.
 
 ## Port functions of one file (unit mode)
 
+0. When the user wants speed and has not said what to port, run the real
+   workload first: `profile -- python3 bench.py` (Node, Ruby too). Port the
+   function it picks; when it says to batch, add `--batch FN:PARAM` and
+   change the caller's loop to the batch class. `map` shows every unit and
+   which recordings went stale.
 1. `bridge <file>` (optionally `--fn NAME` to pick functions). It writes
    `zig-anything/units/<unit>/unit.json`, the port project `zig/<unit>/`
    and the wrapper callers will use. Read the risks it prints.
@@ -29,7 +34,17 @@ CLI with the same names.
 5. `gate <unit>`, then `fuzz <unit> --time 30`. If fuzz finds a mismatch,
    fix it and run `fuzz --keep` so the case stays in the recording.
 6. `bench <unit>`: if the verdict says the bridge costs more than the work,
-   port a bigger unit instead of shipping.
+   port a bigger unit instead of shipping. bench also shows allocations per
+   call and the port's native peak bytes; cut allocations in port.zig by
+   writing into the arena or a caller buffer instead of growing lists.
+   `tune <unit> --goal speed|memory|size --apply` tries optimize modes, CPU
+   models and allocators, keeps only builds that still match, and saves the
+   best to unit.json. Ship packages with cpu `baseline` (the default), not
+   `native`.
+   When bench says the bridge costs more than the work and the caller
+   loops over many items, add a batch instead: `refresh <unit> --batch
+   FN:PARAM` makes `<Fn>Batch(items).run(*other_args)` (Python, JS, Ruby),
+   which crosses once and runs on all cores. Change the caller's loop to it.
 7. `enable <unit>` (Python, JS, Ruby) routes callers to the port with one
    marked block; `disable <unit>` removes it. For C, link `lib<unit>`.
 
