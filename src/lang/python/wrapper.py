@@ -174,6 +174,41 @@ def _new_buffer(cap):
     return [ba, cap, _za_ctypes.c_void_p(_za_ctypes.addressof(arr)), arr]
 
 
+_FLOAT_MARK = (b".", b"e", b"E")
+
+
+def _num(x):
+    # zart writes floats with a "." or an exponent, ints without.
+    for m in _FLOAT_MARK:
+        if m in x:
+            return float(x)
+    return int(x)
+
+
+def _result(b):
+    """Decodes a result body. Plain numbers, strings without escapes,
+    booleans, null and tuples of plain numbers skip json.loads."""
+    c = b[0] if b else 0
+    if 48 <= c <= 57 or c == 45:  # digit or "-"
+        return _num(b)
+    if c == 34 and 92 not in b:  # '"' and no backslash: no escapes
+        return b[1:-1].decode()
+    if c == 123 and b.startswith(b'{"$tuple":[') and b.endswith(b"]}"):
+        # Anything but plain numbers (strings, nested values, markers) makes
+        # int() or float() raise, and the JSON path below takes over.
+        try:
+            return tuple([float(x) if (b"." in x or b"e" in x or b"E" in x) else int(x) for x in b[11:-2].split(b",")])
+        except ValueError:
+            pass
+    if b == b"true":
+        return True
+    if b == b"false":
+        return False
+    if b == b"null":
+        return None
+    return _za_dec(_za_json.loads(b))
+
+
 def _call_fast(fid, args):
     payload = _encode_args(args)
     b = getattr(_tls, "f", None)
@@ -192,7 +227,7 @@ def _call_fast(fid, args):
             b = nb
     ba = b[0]
     if ba[0] == 111:  # 'o'
-        return _za_dec(_za_json.loads(ba[1:r]))
+        return _result(bytes(ba[1:r]))
     err = _za_json.loads(ba[1:r])
     raise _exc_type(err["type"])(err["message"])
 

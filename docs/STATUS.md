@@ -34,9 +34,9 @@
 * macOS: 크로스 컴파일만 확인했다. 포트 라이브러리는 aarch64-macos(`apple_m1`, `apple_m3`)와
   x86_64-macos(`x86_64_v3`)로 빌드된다. 하지만 Apple Silicon 실기에서 시간을 잰 적은 없다.
   Windows: 크로스 컴파일만, 드라이버의 fork와 POSIX 경로는 Windows에서 동작하지 않는다.
-* CPU별 속도: `tune`으로 x86-64 레벨과 `native`를 비교할 수 있다. 이 컨테이너(x86_64,
-  Emerald Rapids)의 작은 유닛에서는 설정 간 차이가 측정 잡음보다 작았다. 호출당 시간의 대부분이
-  JSON 브리지이기 때문이다. 계산이 큰 함수에서만 CPU 모델 차이가 보일 것이다(미측정).
+* CPU별 속도: `tune`으로 x86-64 레벨과 `native`를 비교할 수 있다. 작은 유닛에서는 차이가
+  측정 잡음보다 작다(브리지가 지배). 계산이 큰 유닛(`mandel`)에서는 `x86_64_v3`가 `baseline`보다
+  7% 빠르고 `native`는 낫지 않았다(docs/real-world.md). Apple Silicon은 실기에서 재지 않았다.
 * 실제 코딩 에이전트(claude/codex CLI)로 `go --agent`를 돌린 시험은 없다. `--agent-cmd`
   시뮬레이션으로만 확인했다.
 * `enable`: Python, JS(`export function`만), Ruby. C·Go·Java는 래퍼를 링크하거나 import해서
