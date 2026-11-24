@@ -17,6 +17,7 @@
 | Go unit | `gokit.go` | 849/849; a Go caller uses the generated wrapper |
 | Kotlin unit | `TextKit.kt` (kotlinc, JNI) | 1070/1070; a Kotlin caller uses the fast path; generics and extension functions are skipped as risks; mutation |
 | PHP unit | `phpkit.php` (ext-ffi, namespaces) | 898/898; wrapper caller; falls back to the original when the library is missing; strict refuses; batch; mutation |
+| C# unit | `TextKit.cs` (.NET 11, namespace, List, arrays, void, exceptions) | 781/781; `ref` parameters kept in C#; gate passes; mutation |
 | Java unit | `TextOps.java` (JNI) | 842/842; a Java caller uses the generated wrapper |
 | gate / fuzz / bench / report | colorsys, shellwords, gokit, textops | gate passes; it fails on a stub and on an unrecorded error path |
 | bench memory / tune | colorsys, gokit, textops | bench measures time and memory in all 7 languages; `tune --apply` saves the chosen settings; for a wrong port it picks no build |
@@ -53,7 +54,7 @@ In every language, the suite checks that a mutation (one bug added on purpose) s
 * `enable`: Python, JS (`export function` only), Ruby. C, Go, Java and Kotlin switch over by linking or
   importing the wrapper; PHP callers require the wrapper in place of the original (PHP cannot redeclare a
   function, so there is no in-place switch).
-* C#: not supported. Installing the .NET SDK was blocked in the environment where this was built.
+* C#: a JSON bridge per call (300 ns to 3 µs measured on Apple M5 Pro), so only methods that do more work than that get faster; no batches, shadow module or enable (callers use the `<namespace>.Zig` classes).
 
 ## Known limits
 

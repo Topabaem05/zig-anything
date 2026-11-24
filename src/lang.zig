@@ -22,12 +22,14 @@ pub const Lang = enum {
     java,
     php,
     kotlin,
+    csharp,
 
     pub fn fromName(name: []const u8) ?Lang {
         if (std.mem.eql(u8, name, "ts") or std.mem.eql(u8, name, "typescript") or std.mem.eql(u8, name, "javascript")) return .js;
         if (std.mem.eql(u8, name, "py")) return .python;
         if (std.mem.eql(u8, name, "rb")) return .ruby;
         if (std.mem.eql(u8, name, "kt")) return .kotlin;
+        if (std.mem.eql(u8, name, "cs") or std.mem.eql(u8, name, "c#")) return .csharp;
         return std.meta.stringToEnum(Lang, name);
     }
 
@@ -36,7 +38,7 @@ pub const Lang = enum {
         const table = [_]struct { []const u8, Lang }{
             .{ ".py", .python }, .{ ".c", .c },     .{ ".h", .c },       .{ ".js", .js }, .{ ".mjs", .js },
             .{ ".cjs", .js },    .{ ".ts", .js },   .{ ".mts", .js },    .{ ".go", .go }, .{ ".rb", .ruby },
-            .{ ".java", .java }, .{ ".php", .php }, .{ ".kt", .kotlin },
+            .{ ".java", .java }, .{ ".php", .php }, .{ ".kt", .kotlin }, .{ ".cs", .csharp },
         };
         for (table) |e| if (std.mem.eql(u8, ext, e[0])) return e[1];
         return null;
@@ -60,6 +62,7 @@ pub const Lang = enum {
             .java => "java",
             .php => "php",
             .kotlin => "java",
+            .csharp => "dotnet",
         };
     }
 };
@@ -113,7 +116,7 @@ pub fn driverArgv(arena: Allocator, io: Io, l: Lang, interpreter: []const u8) ![
             try cwd.writeFile(io, .{ .sub_path = path, .data = try std.mem.concat(arena, u8, &.{ "<?php\n", codec, "\n", php_driver }) });
             return arena.dupe([]const u8, &.{ interpreter, "-d", "ffi.enable=1", "-d", "display_errors=stderr", path });
         },
-        .go, .java, .kotlin => return error.DriverIsPerUnit,
+        .go, .java, .kotlin, .csharp => return error.DriverIsPerUnit,
     }
 }
 
@@ -127,6 +130,7 @@ pub fn wrapperPath(arena: Allocator, l: Lang, port_dir: []const u8, name: []cons
         .go => std.fmt.allocPrint(arena, "{s}/go/zigport/zigport.go", .{port_dir}),
         .java, .kotlin => std.fmt.allocPrint(arena, "{s}/java/zigport/ZigPort.java", .{port_dir}),
         .php => std.fmt.allocPrint(arena, "{s}/php/{s}_zig.php", .{ port_dir, name }),
+        .csharp => @import("lang_csharp.zig").wrapperPath(arena, port_dir, name),
     };
 }
 
@@ -277,6 +281,7 @@ pub fn writeWrapperWith(arena: Allocator, io: Io, env: *const std.process.Enviro
         .go => try replaceAll(arena, go_wrapper, &pairs),
         .java, .kotlin => try replaceAll(arena, java_wrapper, &pairs),
         .php => try phpWrapper(arena, io, env, u, lib_dir),
+        .csharp => try @import("lang_csharp.zig").wrapperSource(arena, u, cwd.realPathFileAlloc(io, lib_dir, arena) catch try std.fs.path.resolve(arena, &.{ try cwd.realPathFileAlloc(io, ".", arena), lib_dir })),
     };
     try cwd.writeFile(io, .{ .sub_path = u.wrapper, .data = text });
 }

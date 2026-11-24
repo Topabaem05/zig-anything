@@ -48,6 +48,10 @@ pub const Function = struct {
     awaits: bool = false,
     /// TS type parameters (`<T, U>`): kept in JS unless bridged with --as-json.
     generics: []const []const u8 = &.{},
+    /// C#: the class that declares the method (full name) and the method's
+    /// own name (`name` is unique in the unit: Class_Method on a clash).
+    owner: ?[]const u8 = null,
+    method: ?[]const u8 = null,
     line: u32 = 0,
 };
 

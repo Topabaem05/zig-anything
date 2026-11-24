@@ -116,6 +116,7 @@ pub fn driverCommand(ctx: Ctx, l: Lang, u: ?Unit) ![]const []const u8 {
     return switch (l) {
         .go => try @import("lang_go.zig").driverArgv(ctx, u orelse return error.NeedUnit),
         .java, .kotlin => try @import("lang_java.zig").driverArgv(ctx, u orelse return error.NeedUnit),
+        .csharp => try @import("lang_csharp.zig").driverArgv(ctx, u orelse return error.NeedUnit),
         else => try lang_mod.driverArgv(ctx.arena, ctx.io, l, if (u) |x| x.interpreter else l.defaultInterpreter()),
     };
 }
@@ -162,9 +163,10 @@ pub fn analyzeSource(ctx: Ctx, l: Lang, source: []const u8, interpreter: ?[]cons
         const json = try cdecl.analyze(ctx.arena, ctx.io, source);
         return .{ .json = json, .analysis = try std.json.parseFromSliceLeaky(Analysis, ctx.arena, json, .{ .ignore_unknown_fields = true }) };
     }
-    if (l == .go or l.isJvm()) {
+    if (l == .go or l.isJvm() or l == .csharp) {
         const json = switch (l) {
             .go => try @import("lang_go.zig").analyze(ctx, source),
+            .csharp => try @import("lang_csharp.zig").analyze(ctx, source),
             else => try @import("lang_java.zig").analyze(ctx, source),
         };
         return .{ .json = json, .analysis = try std.json.parseFromSliceLeaky(Analysis, ctx.arena, json, .{ .ignore_unknown_fields = true }) };

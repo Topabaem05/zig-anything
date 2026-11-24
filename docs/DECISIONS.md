@@ -218,6 +218,14 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   reads the source's types). `--resolve-from DIR` registers a `node:module` resolve hook: a bare package name the
   original cannot resolve from its own folder resolves from DIR's node_modules. `--node-args` go between node and
   the driver script.
+* **L9. C# units (2026-11-25).** The driver is a .NET console program built (`dotnet build`, only when an input
+  changed) from Driver.cs, the original's .cs files and the generated wrapper. Analysis uses reflection, so
+  parameter and return types are exact; `ref`/`out`/`params`/default values and types without a codec form stay in
+  C# as risks. A method's unit name is its own name, or Class_Method when two classes share it (`owner` and `method`
+  in unit.json). The wrapper `cs/<Unit>Zig.cs` declares `<namespace>.Zig.<Class>` with the original methods; it loads
+  the port with NativeLibrary (ZIG_ANYTHING_LIB_<UNIT>, the app folder, or the build folder), calls `za_call_into` by
+  name with the shared codec, and throws the .NET exception type named by the port's error (else
+  ZaPortException_<unit>).
 ## Build settings and memory (2026-11-23)
 
 * **T1. Build settings live in unit.json (`optimize`, `cpu`, `allocator`).** Without values, behavior is the same as

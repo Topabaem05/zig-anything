@@ -25,7 +25,7 @@ Create a unit: zig-anything/units/<unit>/unit.json, the Zig port project zig/<un
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java, .kt, .php). |
+| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java, .kt, .php, .cs). |
 | `fn` | string[] |  | Only these functions (default: every portable one). |
 | `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java, kotlin, php. |
 | `name` | string |  | Unit name (default: file stem). |
@@ -248,7 +248,7 @@ Run the whole loop for a source file: bridge, record, diff, and gate + enable on
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java, .kt, .php). |
+| `source` | string | yes | Source file of the original (.py, .c, .js/.ts, .go, .rb, .java, .kt, .php, .cs). |
 | `fn` | string[] |  | Only these functions (default: every portable one). |
 | `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java, kotlin, php. |
 | `name` | string |  | Unit name. |
