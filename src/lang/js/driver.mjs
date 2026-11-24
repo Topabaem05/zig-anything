@@ -78,7 +78,8 @@ function analyze(path) {
     if (pm) returns = pm[1].trim();
     // An async function's port computes the value; the wrapper returns it as
     // a Promise (and a thrown error as a rejection), as the original does.
-    functions.push({ name, params, returns, line, kind: isDecl ? "function" : m[7], awaits: isAsync });
+    const generics = isDecl && m[4] ? splitTop(m[4].slice(1, -1)).map((g) => g.split(/\s|=|extends/)[0].trim()).filter(Boolean) : [];
+    functions.push({ name, params, returns, line, kind: isDecl ? "function" : m[7], awaits: isAsync, generics });
     if (!isDecl && m[7] === "const") {
       risks.push({ line, kind: "binding", detail: name + " is `export const`; `enable` cannot rebind it (use `export function`)" });
     }

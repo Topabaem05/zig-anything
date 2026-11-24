@@ -455,6 +455,10 @@ pub fn cmdReport(ctx: Ctx, args: []const []const u8) !u8 {
         }
         try w.print(") → {s} |\n", .{f.returns});
     }
+    if (u.kept.len > 0) {
+        try w.writeAll("\n## Kept in the original language\n\n| Function | Reason |\n|---|---|\n");
+        for (u.kept) |k| try w.print("| `{s}` | {s} |\n", .{ k.name, k.reason });
+    }
     if (g) |x| {
         try w.writeAll("\n## Gate\n\n| Rule | Result | Detail |\n|---|---|---|\n");
         for (x.rules) |r| try w.print("| {s} | {s} | {s} |\n", .{ r.name, if (r.pass) "pass" else "FAIL", r.detail });

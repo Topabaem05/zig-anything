@@ -40,8 +40,9 @@ pub const all = [_]Tool{
         .{ .name = "json", .kind = .boolean, .desc = "Folder: print the plan as JSON." },
     } },
     .{ .name = "bridge", .cli = &.{"bridge"}, .desc = "Create a unit: zig-anything/units/<unit>/unit.json, the Zig port project zig/<unit>/ (port.zig stubs, generated bridge) and the caller-facing wrapper. Refuses a non-empty port folder unless force.", .params = &.{
-        source_p,                                                                        fn_p,                                                                                                lang_p,
-        .{ .name = "name", .kind = .string, .desc = "Unit name (default: file stem)." }, .{ .name = "force", .kind = .boolean, .desc = "Regenerate the generated files; port.zig is kept." }, batch_p,
+        source_p,                                                                                                                                             fn_p,                                                                                                                                                                                                  lang_p,
+        .{ .name = "name", .kind = .string, .desc = "Unit name (default: file stem)." },                                                                      .{ .name = "force", .kind = .boolean, .desc = "Regenerate the generated files; port.zig is kept." },                                                                                                   batch_p,
+        .{ .name = "keep", .kind = .strings, .desc = "Functions to leave in the original language: NAME or \"NAME: reason\" (saved in unit.json as kept)." }, .{ .name = "as_json", .kind = .strings, .desc = "TS type parameters to bridge as JSON values (zart.Value), e.g. T, when the app only fills them with data; other generic functions are kept in JS." },
     } },
     .{ .name = "refresh", .cli = &.{"refresh"}, .desc = "Regenerate bridge.zig, zart.zig and the wrapper from unit.json (port.zig untouched).", .params = &.{ unit_p, batch_p } },
     .{ .name = "record", .cli = &.{"record"}, .desc = "Run the original on generated edge cases (and optional inputs) twice and save the outcomes to cases.jsonl. Cases that differ between the runs are marked flaky.", .params = &.{

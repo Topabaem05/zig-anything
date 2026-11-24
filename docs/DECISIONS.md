@@ -184,6 +184,10 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   `async`, so callers get a Promise and a port error becomes a rejection. The driver awaits a returned Promise,
   so the recorded outcome is what it settles to (a rejection is an `err`). `install` (enable) wraps those functions
   in async functions, and shadow mode awaits the original before comparing. Generators stay a risk.
+* **B10. `bridge --keep` and `--as-json` (2026-11-24).** `--keep NAME` (or `"NAME: reason"`) leaves a function in
+  the original language. A TS function with type parameters is kept too, with the reason, unless every parameter is
+  named with `--as-json T`: then T becomes `any` in its types and the port gets a `zart.Value`. Kept functions and
+  their reasons are saved in unit.json (`kept`) and listed by `bridge` and `report`.
 ## Build settings and memory (2026-11-23)
 
 * **T1. Build settings live in unit.json (`optimize`, `cpu`, `allocator`).** Without values, behavior is the same as

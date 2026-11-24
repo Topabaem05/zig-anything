@@ -211,8 +211,31 @@ pub fn cmdAnalyze(ctx: Ctx, args: []const []const u8) !u8 {
 
 // ------------------------------------------------------------ bridge / refresh
 
+/// A type with each whole-word generic name replaced by "any" (a JSON value).
+fn replaceGenerics(arena: Allocator, ty: []const u8, generics: []const []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < ty.len) {
+        if (std.ascii.isAlphabetic(ty[i]) or ty[i] == '_') {
+            var j = i;
+            while (j < ty.len and (std.ascii.isAlphanumeric(ty[j]) or ty[j] == '_')) j += 1;
+            const word = ty[i..j];
+            var hit = false;
+            for (generics) |g| if (std.mem.eql(u8, g, word)) {
+                hit = true;
+            };
+            try out.appendSlice(arena, if (hit) "any" else word);
+            i = j;
+        } else {
+            try out.append(arena, ty[i]);
+            i += 1;
+        }
+    }
+    return out.items;
+}
+
 pub fn cmdBridge(ctx: Ctx, args: []const []const u8) !u8 {
-    const a = try parseArgs(ctx, args, &.{ "lang", "name", "fn", "interpreter", "batch" }, &.{"force"});
+    const a = try parseArgs(ctx, args, &.{ "lang", "name", "fn", "interpreter", "batch", "keep", "as-json" }, &.{"force"});
     if (a.positional.len != 1) {
         try ctx.err.writeAll("error: give one source file: zig-anything bridge <file> [--fn NAME]... [--batch FN:PARAM]...\n");
         return error.Usage;
@@ -228,8 +251,11 @@ pub fn cmdBridge(ctx: Ctx, args: []const []const u8) !u8 {
     const res = try analyzeSource(ctx, l, source, interpreter);
 
     var chosen: std.ArrayList(unit_mod.Function) = .empty;
+    var kept: std.ArrayList(unit_mod.Kept) = .empty;
     const wanted = a.all("fn");
-    for (res.analysis.functions) |f| {
+    const as_json = a.all("as-json");
+    outer: for (res.analysis.functions) |f0| {
+        var f = f0;
         if (wanted.len > 0) {
             var hit = false;
             for (wanted) |w| if (std.mem.eql(u8, w, f.name)) {
@@ -237,7 +263,45 @@ pub fn cmdBridge(ctx: Ctx, args: []const []const u8) !u8 {
             };
             if (!hit) continue;
         }
+        // --keep NAME or "NAME: reason": stays in the original language.
+        for (a.all("keep")) |k| {
+            const colon = std.mem.indexOfScalar(u8, k, ':');
+            const kn = std.mem.trim(u8, if (colon) |c| k[0..c] else k, " ");
+            if (!std.mem.eql(u8, kn, f.name)) continue;
+            const reason = if (colon) |c| std.mem.trim(u8, k[c + 1 ..], " ") else "kept by --keep";
+            try kept.append(ctx.arena, .{ .name = f.name, .reason = reason });
+            continue :outer;
+        }
+        // Type parameters cross as JSON values only when asked (--as-json T).
+        for (f.generics) |g| {
+            var ok = false;
+            for (as_json) |j| if (std.mem.eql(u8, j, g)) {
+                ok = true;
+            };
+            if (!ok) {
+                try kept.append(ctx.arena, .{ .name = f.name, .reason = try std.fmt.allocPrint(ctx.arena, "generic <{s}>: bridge with --as-json {s} if the app only fills it with data", .{ g, g }) });
+                continue :outer;
+            }
+        }
+        if (f.generics.len > 0) {
+            const ps = try ctx.arena.dupe(unit_mod.Param, f.params);
+            for (ps) |*p| p.type = try replaceGenerics(ctx.arena, p.type, f.generics);
+            f.params = ps;
+            f.returns = try replaceGenerics(ctx.arena, f.returns, f.generics);
+        }
         try chosen.append(ctx.arena, f);
+    }
+    for (a.all("keep")) |k| {
+        const colon = std.mem.indexOfScalar(u8, k, ':');
+        const kn = std.mem.trim(u8, if (colon) |c| k[0..c] else k, " ");
+        var found = false;
+        for (kept.items) |kk| if (std.mem.eql(u8, kk.name, kn)) {
+            found = true;
+        };
+        if (!found) {
+            try ctx.err.print("error: --keep {s}: {s} has no function {s}\n", .{ k, source, kn });
+            return error.Reported;
+        }
     }
     for (wanted) |w| {
         var found = false;
@@ -283,6 +347,7 @@ pub fn cmdBridge(ctx: Ctx, args: []const []const u8) !u8 {
         .interpreter = interpreter,
         .cflags = if (l == .c) &.{ "-O2", "-ffp-contract=off", "-fno-strict-aliasing" } else &.{},
         .module = res.analysis.module,
+        .kept = kept.items,
         // Go compares errors by message; other languages by type.
         .compare_messages = l == .go,
     };
@@ -317,6 +382,7 @@ pub fn cmdBridge(ctx: Ctx, args: []const []const u8) !u8 {
         }
         try ctx.out.print(") -> {s}\n", .{f.returns});
     }
+    for (u.kept) |k| try ctx.out.print("  kept {s}: {s}\n", .{ k.name, k.reason });
     for (res.analysis.risks) |r| try ctx.out.print("  risk {s}:{d} [{s}] {s}\n", .{ source, r.line, r.kind, r.detail });
     try ctx.out.print(
         \\wrote {s}

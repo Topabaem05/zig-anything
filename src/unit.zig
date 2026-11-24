@@ -46,6 +46,8 @@ pub const Function = struct {
     methods: []const Function = &.{},
     /// JS: an async function (callers get a Promise; the port is synchronous).
     awaits: bool = false,
+    /// TS type parameters (`<T, U>`): kept in JS unless bridged with --as-json.
+    generics: []const []const u8 = &.{},
     line: u32 = 0,
 };
 
@@ -59,6 +61,12 @@ pub fn isClass(f: Function) bool {
 pub const BatchSpec = struct {
     @"fn": []const u8,
     param: []const u8,
+};
+
+/// A function left in the original language, and why.
+pub const Kept = struct {
+    name: []const u8,
+    reason: []const u8,
 };
 
 pub const Unit = struct {
@@ -92,6 +100,8 @@ pub const Unit = struct {
     optimize: ?[]const u8 = null,
     allocator: []const u8 = "smp",
     batches: []const BatchSpec = &.{},
+    /// Functions `bridge` left in the original language (--keep, generics).
+    kept: []const Kept = &.{},
     /// Recorded with --pin-clock: drivers fix the clock and random numbers
     /// of the original and call za_pin(1) on the port (see zart.time).
     pin_clock: bool = false,

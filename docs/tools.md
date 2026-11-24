@@ -19,7 +19,7 @@ List the portable functions of a source file with parameter types, and risks (I/
 
 ## `bridge`
 
-CLI: `zig-anything bridge <source> [--fn …] [--lang …] [--name …] [--force] [--batch …]`
+CLI: `zig-anything bridge <source> [--fn …] [--lang …] [--name …] [--force] [--batch …] [--keep …] [--as-json …]`
 
 Create a unit: zig-anything/units/<unit>/unit.json, the Zig port project zig/<unit>/ (port.zig stubs, generated bridge) and the caller-facing wrapper. Refuses a non-empty port folder unless force.
 
@@ -31,6 +31,8 @@ Create a unit: zig-anything/units/<unit>/unit.json, the Zig port project zig/<un
 | `name` | string |  | Unit name (default: file stem). |
 | `force` | boolean |  | Regenerate the generated files; port.zig is kept. |
 | `batch` | string |  | FUNCTION:PARAMETER (Python, JS, Ruby): add a batch class, e.g. SlugBatch(items).run(...), that keeps the items in Zig and runs the function over all of them per call, on all cores (JS: one thread). Replaces the unit's batches. |
+| `keep` | string[] |  | Functions to leave in the original language: NAME or "NAME: reason" (saved in unit.json as kept). |
+| `as_json` | string[] |  | TS type parameters to bridge as JSON values (zart.Value), e.g. T, when the app only fills them with data; other generic functions are kept in JS. |
 
 ## `refresh`
 
