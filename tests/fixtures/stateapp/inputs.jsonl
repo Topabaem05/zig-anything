@@ -1,0 +1,5 @@
+{"name":"add","args":["add","hello"]}
+{"name":"list","args":["list"]}
+{"name":"archive","args":["archive"]}
+{"name":"ratio","args":["ratio"]}
+{"name":"vec","args":["vec"]}

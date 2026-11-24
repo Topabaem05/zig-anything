@@ -117,6 +117,12 @@ pub fn build(b: *std.Build) void {
     e2e_step.dependOn(&e2e_fx.step);
     b.step("e2e-effects", "End-to-end test for side-effect recording (SMTP, webhooks)").dependOn(&e2e_fx.step);
 
+    const e2e_st = b.addSystemCommand(&.{ "sh", "tests/e2e_state.sh" });
+    e2e_st.addArtifactArg(exe);
+    e2e_st.has_side_effects = true;
+    e2e_step.dependOn(&e2e_st.step);
+    b.step("e2e-state", "End-to-end test for app state: files, database, float tolerance").dependOn(&e2e_st.step);
+
     const e2e_kt = b.addSystemCommand(&.{ "env", b.fmt("ZIG={s}", .{b.graph.zig_exe}), "sh", "tests/e2e_unit_kotlin.sh" });
     e2e_kt.addArtifactArg(exe);
     e2e_kt.has_side_effects = true;

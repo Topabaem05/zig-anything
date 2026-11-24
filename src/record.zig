@@ -11,6 +11,13 @@ const pattern = @import("pattern.zig");
 const runner = @import("runner.zig");
 const traps = @import("traps.zig");
 const effects = @import("effects.zig");
+const appstate = @import("appstate.zig");
+
+fn sameList(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
 
 pub const Options = struct {
     out_dir: []const u8,
@@ -24,7 +31,36 @@ pub const Options = struct {
     http_port: ?u16 = null,
     /// Side effects to capture with local sinks.
     effects: []const effects.Kind = &.{},
+    fresh: []const []const u8 = &.{},
+    db_reset: ?[]const u8 = null,
+    db_dump: ?[]const u8 = null,
+    server_args: []const []const u8 = &.{},
+    pace_ms: u64 = 0,
+    float_tolerance: f64 = 0,
+    float_files: []const [2][]const u8 = &.{},
+    effect_env: []const []const u8 = &.{},
 };
+
+/// app.json for these options.
+pub fn configOf(arena: Allocator, opts: Options, fingerprint: []const case.Fingerprint, http_port: ?u16) !case.AppConfig {
+    return .{
+        .command = opts.command,
+        .fingerprint = fingerprint,
+        .normalizers = opts.normalizers,
+        .env = opts.env,
+        .timeout_ms = opts.timeout_ms,
+        .http_port = http_port,
+        .effects = try effectNames(arena, opts.effects),
+        .fresh = opts.fresh,
+        .db_reset = opts.db_reset,
+        .db_dump = opts.db_dump,
+        .server_args = opts.server_args,
+        .pace_ms = opts.pace_ms,
+        .float_tolerance = opts.float_tolerance,
+        .float_files = opts.float_files,
+        .effect_env = opts.effect_env,
+    };
+}
 
 /// Names of the effect kinds, for app.json.
 pub fn effectNames(arena: Allocator, kinds: []const effects.Kind) ![]const []const u8 {
@@ -146,9 +182,15 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
     var summary: Summary = .{};
     const sinks = try startSinks(io, opts.effects, log);
     defer if (sinks) |s| s.stop();
-    const sink_env: []const []const u8 = if (sinks) |s| try s.env(arena) else &.{};
+    const sink_env: []const []const u8 = if (sinks) |s| try std.mem.concat(arena, []const u8, &.{ try s.env(arena), try appstate.effectEnv(arena, s, opts.effect_env) }) else &.{};
+    const fresh = appstate.loadFresh(arena, io, opts.fresh) catch |e| {
+        try log.print("error: --fresh: {s}\n", .{@errorName(e)});
+        return error.Reported;
+    };
 
-    for (inputs, 0..) |in, idx| {
+    for (inputs, 0..) |in0, idx| {
+        var in = in0;
+        in.files = try appstate.mergeFiles(arena, fresh, in0.files);
         const raw_name = in.name orelse try std.fmt.allocPrint(arena, "c{d:0>4}", .{idx + 1});
         var name = try case.sanitizeName(arena, raw_name);
         var n: usize = 2;
@@ -166,11 +208,16 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
             .timeout_ms = opts.timeout_ms,
             .parent_env = parent_env,
         };
+        const state_env = try std.mem.concat(arena, []const u8, &.{ opts.env, in.env });
         if (sinks) |s| _ = try s.take(arena);
+        if (opts.db_reset) |cmd| _ = try appstate.shell(arena, io, parent_env, state_env, cmd, "--db-reset", log);
         const r1 = try runner.run(arena, io, run_opts);
         const e1: []const u8 = if (sinks) |s| try s.take(arena) else "";
+        const d1: []const u8 = if (opts.db_dump) |cmd| try appstate.shell(arena, io, parent_env, state_env, cmd, "--db-dump", log) else "";
+        if (opts.db_reset) |cmd| _ = try appstate.shell(arena, io, parent_env, state_env, cmd, "--db-reset", log);
         const r2 = try runner.run(arena, io, run_opts);
         const e2: []const u8 = if (sinks) |s| try s.take(arena) else "";
+        const d2: []const u8 = if (opts.db_dump) |cmd| try appstate.shell(arena, io, parent_env, state_env, cmd, "--db-dump", log) else "";
 
         var c: case.Case = .{
             .name = name,
@@ -180,7 +227,8 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
             .exit = r1.exit,
             .signal = r1.signal,
             .timeout = r1.timeout,
-            .flaky = !sameStatus(r1, r2) or !sameFileSet(r1.files, r2.files),
+            .flaky = !sameStatus(r1, r2) or !sameFileSet(r1.files, r2.files) or !sameList(r1.removed, r2.removed),
+            .files_removed = r1.removed,
         };
 
         var files_in: std.ArrayList([]const u8) = .empty;
@@ -202,6 +250,11 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
             const ep = try outputPattern(arena, &set, e1, r1.sandbox, e2, r2.sandbox, &c.flaky, &summary.wildcards);
             try dir.writeFile(io, .{ .sub_path = "effects", .data = ep.text });
             c.effects = true;
+        }
+        if (opts.db_dump != null) {
+            const dp = try outputPattern(arena, &set, d1, r1.sandbox, d2, r2.sandbox, &c.flaky, &summary.wildcards);
+            try dir.writeFile(io, .{ .sub_path = "db", .data = dp.text });
+            c.db = true;
         }
         for (in.files) |f| {
             const p = try std.fs.path.join(arena, &.{ "in", f[0] });
@@ -237,14 +290,7 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
         if (c.timeout) summary.timeouts += 1;
     }
 
-    const config: case.AppConfig = .{
-        .command = opts.command,
-        .fingerprint = resolved.fingerprint,
-        .normalizers = opts.normalizers,
-        .env = opts.env,
-        .timeout_ms = opts.timeout_ms,
-        .effects = try effectNames(arena, opts.effects),
-    };
+    const config = try configOf(arena, opts, resolved.fingerprint, null);
     const app_path = try std.fs.path.join(arena, &.{ opts.out_dir, "app.json" });
     try cwd.writeFile(io, .{ .sub_path = app_path, .data = try case.writeJson(arena, config) });
     return summary;

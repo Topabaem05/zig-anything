@@ -18,6 +18,8 @@ pub const Result = struct {
     timeout: bool = false,
     /// Files written or changed in the sandbox, sorted by path.
     files: []FileOut,
+    /// Input files that are gone after the run, sorted by path.
+    removed: []const []const u8 = &.{},
     /// Absolute sandbox path (for the `{{tmpdir}}` normalizer).
     sandbox: []const u8,
 };
@@ -136,7 +138,22 @@ pub fn run(arena: Allocator, io: Io, opts: Options) !Result {
     }
 
     result.files = try collectFiles(arena, io, sb_dir, opts.files_in);
+    result.removed = try removedFiles(arena, io, sb_dir, opts.files_in);
     return result;
+}
+
+/// Input files that no longer exist in the sandbox.
+pub fn removedFiles(arena: Allocator, io: Io, dir: Io.Dir, inputs: []const [2][]const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (inputs) |f| {
+        if (dir.statFile(io, f[0], .{})) |_| {} else |_| try out.append(arena, f[0]);
+    }
+    std.mem.sort([]const u8, out.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    return out.items;
 }
 
 /// Lists regular files in the sandbox, except input files that kept their

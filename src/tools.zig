@@ -125,6 +125,14 @@ pub const all = [_]Tool{
         .{ .name = "timeout", .kind = .integer, .desc = "Seconds per run (default 30)." },
         .{ .name = "normalize", .kind = .strings, .desc = "Normalizers: built-in names or name=regex." },
         .{ .name = "env", .kind = .strings, .desc = "Environment for every run: KEY or KEY=VALUE." },
+        .{ .name = "fresh", .kind = .strings, .desc = "Project files or folders every case (or server start) begins with; snapshotted, and changed and removed files are compared." },
+        .{ .name = "db_reset", .kind = .string, .desc = "Shell command run in the project root before each case or server start, e.g. resetting a database." },
+        .{ .name = "db_dump", .kind = .string, .desc = "Shell command whose output (the database state) is recorded after each case or request and compared on replay, e.g. sqlite3 app.db .dump." },
+        .{ .name = "server_arg", .kind = .strings, .desc = "HTTP mode: arguments every server start gets after its command (the original and each build)." },
+        .{ .name = "pace", .kind = .integer, .desc = "HTTP mode: milliseconds to wait after each response, for work the server does after answering." },
+        .{ .name = "float_tolerance", .kind = .number, .desc = "Numbers in outputs match within this relative tolerance (absolute below 1), e.g. 1e-9." },
+        .{ .name = "float_file", .kind = .strings, .desc = "Written files of raw floats compared value by value within float_tolerance: PATH=f32le or PATH=f64le." },
+        .{ .name = "effect_env", .kind = .strings, .desc = "Point an app setting at a sink: VAR=http-url, VAR=smtp-host, VAR=smtp-port or VAR=smtp-url (implies that effect)." },
     } },
     .{ .name = "app_replay", .cli = &.{ "app", "replay" }, .desc = "Whole-app mode: run every recorded case against another build and report mismatches.", .params = &.{
         .{ .name = "command", .kind = .strings, .required = true, .command = true, .desc = "The program to check, e.g. [\"./zig-out/bin/app\"]." },
@@ -132,6 +140,7 @@ pub const all = [_]Tool{
         .{ .name = "case", .kind = .strings, .desc = "Only these cases." },
         .{ .name = "timeout", .kind = .integer, .desc = "Seconds per run." },
         .{ .name = "json", .kind = .boolean, .desc = "Machine-readable result." },
+        .{ .name = "port", .kind = .integer, .desc = "HTTP mode: the port the build listens on (default: the recorded one)." },
     } },
     .{ .name = "app_front_door", .cli = &.{ "app", "front-door" }, .desc = "Whole-app mode: create a Zig program that forwards every command to the original (100% fallback), as the start of a step-by-step port.", .params = &.{
         .{ .name = "command", .kind = .strings, .required = true, .command = true, .desc = "The original program and its fixed arguments." },

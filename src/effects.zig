@@ -71,7 +71,7 @@ pub const Sinks = struct {
         return s;
     }
 
-    fn portOf(s: *Sinks, k: Kind) ?u16 {
+    pub fn portOf(s: *Sinks, k: Kind) ?u16 {
         for (s.sinks.items) |x| if (x.kind == k) return x.port;
         return null;
     }

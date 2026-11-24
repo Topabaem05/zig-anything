@@ -82,6 +82,18 @@ const usage =
     \\  --normalize NAME[=REGEX]   add a normalizer (built-in: timestamp, uuid, epoch, hexaddr)
     \\  --no-default-normalizers   do not apply timestamp and uuid by default
     \\  --env KEY[=VALUE]          pass an environment variable to every run
+    \\  --fresh PATH               a project file or folder every case starts from (snapshotted;
+    \\                             changed and removed files are compared). Repeatable
+    \\  --db-reset CMD             shell command run before each case (or server start)
+    \\  --db-dump CMD              shell command whose output (the database state) is recorded
+    \\                             after each case or request
+    \\  --server-arg ARG           HTTP: an argument every server start gets. Repeatable
+    \\  --pace MS                  HTTP: wait after each response (work done after answering)
+    \\  --float-tolerance X        numbers in outputs match within X (relative; absolute below 1)
+    \\  --float-file PATH=FMT      a written file of raw floats (f32le or f64le), compared value
+    \\                             by value within --float-tolerance. Repeatable
+    \\  --effect-env VAR=KIND      point an app setting at a sink: http-url, smtp-host, smtp-port
+    \\                             or smtp-url (implies that effect). Repeatable
     \\
     \\app replay options:
     \\  --out DIR                  recording folder (default: zig-anything)
@@ -89,6 +101,7 @@ const usage =
     \\  --timeout SECS             override the recorded time limit
     \\  --report FILE              Markdown report path (default: <out>/replay-report.md)
     \\  --json                     print the result as JSON on stdout
+    \\  --port N                   HTTP: the port the build listens on (default: the recorded one)
     \\
     \\Exit codes: 0 all match, 1 mismatch, 2 usage error or no recording.
     \\
@@ -233,11 +246,53 @@ fn appRecord(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args
     var defaults = true;
     var extra: std.ArrayList(normalize.Spec) = .empty;
     var env_list: std.ArrayList([]const u8) = .empty;
+    var fresh: std.ArrayList([]const u8) = .empty;
+    var server_args: std.ArrayList([]const u8) = .empty;
+    var float_files: std.ArrayList([2][]const u8) = .empty;
+    var effect_env: std.ArrayList([]const u8) = .empty;
+    var kinds: std.ArrayList(@import("effects.zig").Kind) = .empty;
 
     var i: usize = 0;
     while (i < split.opts.len) : (i += 1) {
         const a = split.opts[i];
-        if (eql(a, "--inputs")) {
+        if (eql(a, "--fresh")) {
+            try fresh.append(arena, try value(split.opts, &i, err));
+        } else if (eql(a, "--db-reset")) {
+            o.db_reset = try value(split.opts, &i, err);
+        } else if (eql(a, "--db-dump")) {
+            o.db_dump = try value(split.opts, &i, err);
+        } else if (eql(a, "--server-arg")) {
+            try server_args.append(arena, try value(split.opts, &i, err));
+        } else if (eql(a, "--pace")) {
+            const v = try value(split.opts, &i, err);
+            o.pace_ms = std.fmt.parseInt(u64, v, 10) catch {
+                try err.print("error: --pace needs milliseconds, got {s}\n", .{v});
+                return error.Usage;
+            };
+        } else if (eql(a, "--float-tolerance")) {
+            const v = try value(split.opts, &i, err);
+            o.float_tolerance = std.fmt.parseFloat(f64, v) catch {
+                try err.print("error: --float-tolerance needs a number, got {s}\n", .{v});
+                return error.Usage;
+            };
+        } else if (eql(a, "--float-file")) {
+            const v = try value(split.opts, &i, err);
+            const eq = std.mem.lastIndexOfScalar(u8, v, '=') orelse 0;
+            const fmt = if (eq > 0) v[eq + 1 ..] else "";
+            if (!eql(fmt, "f32le") and !eql(fmt, "f64le")) {
+                try err.print("error: --float-file takes PATH=f32le or PATH=f64le, got {s}\n", .{v});
+                return error.Usage;
+            }
+            try float_files.append(arena, .{ v[0..eq], fmt });
+        } else if (eql(a, "--effect-env")) {
+            const v = try value(split.opts, &i, err);
+            const k = @import("appstate.zig").effectEnvKind(v) orelse {
+                try err.print("error: --effect-env takes VAR=http-url, VAR=smtp-host, VAR=smtp-port or VAR=smtp-url, got {s}\n", .{v});
+                return error.Usage;
+            };
+            try effect_env.append(arena, v);
+            try kinds.append(arena, k);
+        } else if (eql(a, "--inputs")) {
             inputs = try value(split.opts, &i, err);
         } else if (eql(a, "--out")) {
             o.out_dir = try value(split.opts, &i, err);
@@ -295,6 +350,17 @@ fn appRecord(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args
     }
     o.normalizers = specs.items;
     o.env = env_list.items;
+    o.fresh = fresh.items;
+    o.server_args = server_args.items;
+    o.float_files = float_files.items;
+    o.effect_env = effect_env.items;
+    // --effect-env implies its effect kind.
+    if (kinds.items.len > 0) {
+        var all: std.ArrayList(@import("effects.zig").Kind) = .empty;
+        try all.appendSlice(arena, o.effects);
+        for (kinds.items) |k| if (std.mem.indexOfScalar(@import("effects.zig").Kind, all.items, k) == null) try all.append(arena, k);
+        o.effects = all.items;
+    }
     o.inputs_path = inputs orelse try std.fs.path.join(arena, &.{ o.out_dir, "inputs.jsonl" });
 
     const s = try record.run(arena, io, env, o, err);
@@ -322,6 +388,12 @@ fn appReplay(arena: Allocator, io: Io, env: *const std.process.Environ.Map, args
             o.report_path = try value(split.opts, &i, err);
         } else if (eql(a, "--json")) {
             json = true;
+        } else if (eql(a, "--port")) {
+            const v = try value(split.opts, &i, err);
+            o.port = std.fmt.parseInt(u16, v, 10) catch {
+                try err.print("error: --port needs a port number, got {s}\n", .{v});
+                return error.Usage;
+            };
         } else {
             try err.print("error: unknown option for app replay: {s}\n", .{a});
             return error.Usage;
@@ -374,6 +446,7 @@ test {
     _ = @import("map.zig");
     _ = @import("profile.zig");
     _ = @import("effects.zig");
+    _ = @import("appstate.zig");
     _ = @import("fromtests.zig");
     _ = @import("plan.zig");
     _ = @import("tools.zig");

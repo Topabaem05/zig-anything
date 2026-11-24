@@ -29,6 +29,9 @@
 | Go structs | `geo.go` (nested structs, errors) | 596/596; a Go caller uses `zigport.Point` |
 | Kotlin nullable and collections | `Coll.kt` (Int?, String?, List, Map) | 868/868 |
 | PHP shadow | phpkit | callers get the original's result; a buggy port's mismatch is logged |
+| app state | `stateapp` (SQLite, a data folder, a webhook, floats) | `--fresh`, `--db-reset`/`--db-dump`, `--effect-env`, `--float-tolerance`, `--float-file`: a rewrite with rounding noise passes; one that keeps a removed file or skips an insert fails only on that case |
+| Python keywords and classes | `kwkit`, `stacks` | keyword-only and default parameters, `"kwargs"` inputs; `Stack` scripts 200/200, objects freed |
+| JS async | `asynckit` | Promises and rejections, enable, shadow |
 | go / mcp / setup | textkit, temporary HOME | 0/890 → 890/890 → enable; MCP has 19 or more tools; setup is undone |
 
 In every language, the suite checks that a mutation (one bug added on purpose) shows up as a mismatch in that function only.
@@ -73,5 +76,7 @@ In every language, the suite checks that a mutation (one bug added on purpose) s
 * `--pin-clock`: Python (`time.time`, `time_ns`, `datetime.now/today`, `random`) and JS (`Date`,
   `Math.random`). Other clocks (`time.monotonic`, `performance.now`) and `secrets`/`crypto` are not pinned.
 * `--from-tests`: Python, Ruby and JS. Arguments without an exact codec form (objects, functions) are skipped.
-* app mode: files written outside the sandbox and database state are not recorded. For network side effects,
-  `--effects` records only SMTP and HTTP (webhooks). The program must read the addresses from environment variables.
+* app mode: project files are compared when given with `--fresh` (written, changed and removed), and database state
+  when `--db-dump` prints it; files written elsewhere are not recorded. For network side effects, `--effects` records
+  only SMTP and HTTP (webhooks); the program reads the addresses from environment variables (`--effect-env` names
+  them).

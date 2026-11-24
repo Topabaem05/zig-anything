@@ -239,7 +239,7 @@ Run the whole loop for a source file: bridge, record, diff, and gate + enable on
 
 ## `app_record`
 
-CLI: `zig-anything app record [--inputs …] [--out …] [--traps] [--http …] [--effects …] [--timeout …] [--normalize …] [--env …] -- <command…>`
+CLI: `zig-anything app record [--inputs …] [--out …] [--traps] [--http …] [--effects …] [--timeout …] [--normalize …] [--env …] [--fresh …] [--db-reset …] [--db-dump …] [--server-arg …] [--pace …] [--float-tolerance …] [--float-file …] [--effect-env …] -- <command…>`
 
 Whole-app mode: run a CLI program on every input twice in a sandbox and record stdout, stderr, exit status and written files (and with effects, the email and webhooks it sends).
 
@@ -254,10 +254,18 @@ Whole-app mode: run a CLI program on every input twice in a sandbox and record s
 | `timeout` | integer |  | Seconds per run (default 30). |
 | `normalize` | string[] |  | Normalizers: built-in names or name=regex. |
 | `env` | string[] |  | Environment for every run: KEY or KEY=VALUE. |
+| `fresh` | string[] |  | Project files or folders every case (or server start) begins with; snapshotted, and changed and removed files are compared. |
+| `db_reset` | string |  | Shell command run in the project root before each case or server start, e.g. resetting a database. |
+| `db_dump` | string |  | Shell command whose output (the database state) is recorded after each case or request and compared on replay, e.g. sqlite3 app.db .dump. |
+| `server_arg` | string[] |  | HTTP mode: arguments every server start gets after its command (the original and each build). |
+| `pace` | integer |  | HTTP mode: milliseconds to wait after each response, for work the server does after answering. |
+| `float_tolerance` | number |  | Numbers in outputs match within this relative tolerance (absolute below 1), e.g. 1e-9. |
+| `float_file` | string[] |  | Written files of raw floats compared value by value within float_tolerance: PATH=f32le or PATH=f64le. |
+| `effect_env` | string[] |  | Point an app setting at a sink: VAR=http-url, VAR=smtp-host, VAR=smtp-port or VAR=smtp-url (implies that effect). |
 
 ## `app_replay`
 
-CLI: `zig-anything app replay [--out …] [--case …] [--timeout …] [--json] -- <command…>`
+CLI: `zig-anything app replay [--out …] [--case …] [--timeout …] [--json] [--port …] -- <command…>`
 
 Whole-app mode: run every recorded case against another build and report mismatches.
 
@@ -268,6 +276,7 @@ Whole-app mode: run every recorded case against another build and report mismatc
 | `case` | string[] |  | Only these cases. |
 | `timeout` | integer |  | Seconds per run. |
 | `json` | boolean |  | Machine-readable result. |
+| `port` | integer |  | HTTP mode: the port the build listens on (default: the recorded one). |
 
 ## `app_front_door`
 

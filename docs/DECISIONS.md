@@ -188,6 +188,14 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   the original language. A TS function with type parameters is kept too, with the reason, unless every parameter is
   named with `--as-json T`: then T becomes `any` in its types and the port gets a `zart.Value`. Kept functions and
   their reasons are saved in unit.json (`kept`) and listed by `bridge` and `report`.
+* **A1. App state options (2026-11-25).** `--fresh PATH` snapshots project files into every case's `in/` files (HTTP:
+  into the server's sandbox at each start), so changed files are written outputs and removed ones are recorded in
+  `files_removed` and compared. `--db-reset CMD` runs in the project root before each run (HTTP: each server start);
+  `--db-dump CMD` runs after each case (HTTP: each request) and its output is a `db` sidecar, merged over the two
+  recording runs like stdout. `--float-tolerance X` lets numbers in outputs match within X (a matching failure is
+  retried after aligning numbers within the tolerance); `--float-file PATH=f32le|f64le` compares a raw float file
+  value by value. `--effect-env VAR=KIND` points an app setting at a sink and implies that effect. HTTP also gets
+  `--server-arg`, `--pace` (wait after each response) and `app replay --port`. All of them are saved in app.json.
 ## Build settings and memory (2026-11-23)
 
 * **T1. Build settings live in unit.json (`optimize`, `cpu`, `allocator`).** Without values, behavior is the same as

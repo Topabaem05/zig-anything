@@ -10,6 +10,7 @@ const normalize = @import("normalize.zig");
 const pattern = @import("pattern.zig");
 const record = @import("record.zig");
 const runner = @import("runner.zig");
+const appstate = @import("appstate.zig");
 const effects = @import("effects.zig");
 
 /// Effect kinds named in app.json.
@@ -27,6 +28,8 @@ pub const Options = struct {
     report_path: ?[]const u8 = null,
     /// Extra `KEY=VALUE` environment for every run (after the recorded env).
     extra_env: []const []const u8 = &.{},
+    /// HTTP: the port the build listens on (default: the recorded one).
+    port: ?u16 = null,
 };
 
 pub const Diff = struct {
@@ -71,6 +74,11 @@ pub fn compareEffects(arena: Allocator, set: *const normalize.Set, expected: []c
 }
 
 pub fn compareOutput(arena: Allocator, set: *const normalize.Set, what: []const u8, binary: bool, expected: []const u8, actual: []const u8, sandbox: []const u8, diffs: *std.ArrayList(Diff)) !void {
+    return compareOutputTol(arena, set, what, binary, expected, actual, sandbox, 0, diffs);
+}
+
+/// compareOutput with numbers matching within `tol` (--float-tolerance).
+pub fn compareOutputTol(arena: Allocator, set: *const normalize.Set, what: []const u8, binary: bool, expected: []const u8, actual: []const u8, sandbox: []const u8, tol: f64, diffs: *std.ArrayList(Diff)) !void {
     if (binary) {
         if (!std.mem.eql(u8, expected, actual)) try diffs.append(arena, .{
             .what = what,
@@ -85,8 +93,14 @@ pub fn compareOutput(arena: Allocator, set: *const normalize.Set, what: []const 
         return;
     }
     if (try pattern.match(arena, expected, c.text)) |m| {
+        if (tol > 0 and try pattern.match(arena, expected, try appstate.alignNumbers(arena, expected, c.text, tol)) == null) return;
         try diffs.append(arena, .{ .what = what, .line = m.line, .expected = m.expected, .actual = m.actual });
     }
+}
+
+fn floatFormat(files: []const [2][]const u8, path: []const u8) ?[]const u8 {
+    for (files) |f| if (std.mem.eql(u8, f[0], path)) return f[1];
+    return null;
 }
 
 fn contains(list: []const []const u8, s: []const u8) bool {
@@ -132,7 +146,8 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
     var passed: usize = 0;
     const sinks = try record.startSinks(io, try configKinds(arena, config.effects), log);
     defer if (sinks) |s| s.stop();
-    const sink_env: []const []const u8 = if (sinks) |s| try s.env(arena) else &.{};
+    const sink_env: []const []const u8 = if (sinks) |s| try std.mem.concat(arena, []const u8, &.{ try s.env(arena), try appstate.effectEnv(arena, s, config.effect_env) }) else &.{};
+    const tol = config.float_tolerance;
     if (config.http_port != null) {
         var cs: std.ArrayList(case.Case) = .empty;
         var bodies: std.ArrayList([]const u8) = .empty;
@@ -163,6 +178,8 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
             try files_in.append(arena, .{ p, data });
         }
 
+        const state_env = try std.mem.concat(arena, []const u8, &.{ config.env, c.env });
+        if (config.db_reset) |cmd| _ = try appstate.shell(arena, io, parent_env, state_env, cmd, "--db-reset", log);
         const r = try runner.run(arena, io, .{
             .command = resolved.argv,
             .args = c.args,
@@ -182,8 +199,18 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
         }
         const want_out = try dir.readFileAlloc(io, "stdout", arena, .limited(256 << 20));
         const want_err = try dir.readFileAlloc(io, "stderr", arena, .limited(256 << 20));
-        try compareOutput(arena, &set, "stdout", c.stdout_binary, want_out, r.stdout, r.sandbox, &diffs);
-        try compareOutput(arena, &set, "stderr", c.stderr_binary, want_err, r.stderr, r.sandbox, &diffs);
+        try compareOutputTol(arena, &set, "stdout", c.stdout_binary, want_out, r.stdout, r.sandbox, tol, &diffs);
+        try compareOutputTol(arena, &set, "stderr", c.stderr_binary, want_err, r.stderr, r.sandbox, tol, &diffs);
+        if (c.db) if (config.db_dump) |cmd| {
+            const want_db = try dir.readFileAlloc(io, "db", arena, .limited(256 << 20));
+            const got_db = try appstate.shell(arena, io, parent_env, state_env, cmd, "--db-dump", log);
+            try compareOutputTol(arena, &set, "db", false, want_db, got_db, r.sandbox, tol, &diffs);
+        };
+        {
+            const want_rm = try std.mem.join(arena, ", ", c.files_removed);
+            const got_rm = try std.mem.join(arena, ", ", r.removed);
+            if (!std.mem.eql(u8, want_rm, got_rm)) try diffs.append(arena, .{ .what = "files removed", .expected = if (want_rm.len > 0) want_rm else "none", .actual = if (got_rm.len > 0) got_rm else "none" });
+        }
 
         if (c.effects) {
             const want_fx = try dir.readFileAlloc(io, "effects", arena, .limited(256 << 20));
@@ -202,7 +229,11 @@ pub fn run(arena: Allocator, io: Io, parent_env: *const std.process.Environ.Map,
                 continue;
             };
             const want = try dir.readFileAlloc(io, try std.fs.path.join(arena, &.{ "out", p }), arena, .limited(256 << 20));
-            try compareOutput(arena, &set, what, contains(c.files_binary, p), want, f.content, r.sandbox, &diffs);
+            if (floatFormat(config.float_files, p)) |fmt| {
+                if (try appstate.compareFloatFile(arena, fmt, want, f.content, tol)) |why| try diffs.append(arena, .{ .what = what, .expected = "the recorded values", .actual = why });
+                continue;
+            }
+            try compareOutputTol(arena, &set, what, contains(c.files_binary, p), want, f.content, r.sandbox, tol, &diffs);
         }
         for (r.files) |f| if (!contains(c.files_out, f.path)) {
             try diffs.append(arena, .{

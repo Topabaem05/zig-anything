@@ -56,6 +56,25 @@ pub const AppConfig = struct {
     http_port: ?u16 = null,
     /// Side effects recorded per case: "smtp", "http" (see effects.zig).
     effects: []const []const u8 = &.{},
+    /// --fresh: project files and folders every case starts from (copied
+    /// into each case's in/ files).
+    fresh: []const []const u8 = &.{},
+    /// Shell commands run in the project root: before each case (CLI) or
+    /// server start (HTTP), and after each case or request (its output is
+    /// recorded in the `db` sidecar).
+    db_reset: ?[]const u8 = null,
+    db_dump: ?[]const u8 = null,
+    /// HTTP: arguments every server start gets after the command.
+    server_args: []const []const u8 = &.{},
+    /// HTTP: milliseconds to wait after each response.
+    pace_ms: u64 = 0,
+    /// Numbers in outputs match within this relative tolerance (absolute
+    /// below 1); 0 compares text exactly.
+    float_tolerance: f64 = 0,
+    /// Written files of raw floats compared value by value: [path, "f32le"|"f64le"].
+    float_files: []const [2][]const u8 = &.{},
+    /// App settings pointed at the sinks: "VAR=http-url", "VAR=smtp-port", ...
+    effect_env: []const []const u8 = &.{},
 };
 
 pub const Case = struct {
@@ -85,6 +104,10 @@ pub const Case = struct {
     http_content_type: ?[]const u8 = null,
     /// The `effects` sidecar holds what the program sent.
     effects: bool = false,
+    /// Input files the program removed.
+    files_removed: []const []const u8 = &.{},
+    /// The `db` sidecar holds the --db-dump output after the case.
+    db: bool = false,
 };
 
 pub fn parseInputs(arena: Allocator, text: []const u8) ![]Input {
