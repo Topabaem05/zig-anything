@@ -43,10 +43,11 @@ In every language, the suite checks that a mutation (one bug added on purpose) s
 
 * GitHub Actions: the workflow exists, but in this repository the jobs fail before any step runs
   (this looks like an account or repository Actions setting). The results above come from local Linux.
-* macOS (aarch64, Apple Silicon, 2026-11-24): `zig build test` and `zig build e2e` pass for app, HTTP, effects,
-  front door, agent/MCP/setup, Python, C, JS, Go, Java and Ruby (system Ruby 2.6 included). PHP and Kotlin
-  were not run there (no `php` or `kotlinc` on that machine). The port library also cross-compiles for
-  x86_64-macos (`x86_64_v3`). No `tune` comparison of Apple Silicon CPU levels has been done yet.
+* macOS (aarch64, Apple Silicon, 2026-11-25): `zig build test` and `zig build e2e` pass for app, HTTP (with the
+  HTTP front door), effects, app state, front door, agent/MCP/setup, Python, C, JS (wasm and Node-API), Go, Java,
+  Ruby (system Ruby 2.6 included), C# (.NET 11) and PowerShell (7.7). PHP and Kotlin were not run there (no `php` or
+  `kotlinc` on that machine). The port library also cross-compiles for x86_64-macos (`x86_64_v3`). No `tune`
+  comparison of Apple Silicon CPU levels has been done yet.
   Windows: cross-compilation only; the drivers' fork and POSIX paths do not work on Windows.
 * Speed per CPU: `tune` can compare x86-64 levels and `native`. In small units the difference
   is smaller than the measurement noise (the bridge dominates). In a compute-heavy unit (`mandel`), `x86_64_v3` is
