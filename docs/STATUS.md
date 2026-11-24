@@ -68,7 +68,7 @@ In every language, the suite checks that a mutation (one bug added on purpose) s
   6.0 MiB (7.6 MiB). `PageCountBatch` over 200,000 items: created in 0.71 ms (1.05 ms), run in 2.2 ms (2.2 ms),
   16 MiB (16 MiB). Not measured: text-heavy functions, Linux, Windows, free-threaded CPython.
 * C: pointer+length buffers, output arguments and structs are not supported (reported as risks).
-* JS: wasm32 only, no N-API path. `export const` functions cannot be enabled.
+* JS: Node also loads a Node-API addon of the port (about 29 ns per call, against 443 ns through wasm); the npm package and browsers use the wasm module. `export const` functions cannot be enabled.
 * Go float code: on arm64 (also ppc64, riscv64, s390x) Go fuses `x*y+z` into one FMA, and pure-Go
   `math` functions such as `Hypot` do too. A Zig port must use `@mulAdd` there to match to the last bit
   (see `tests/fixtures/gogeo/port.zig`); `diff` shows the 1-ulp mismatches if it does not.

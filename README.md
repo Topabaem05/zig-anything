@@ -64,7 +64,8 @@ safe way to switch it on, and a gate that says when the port is done.
 
 Every bridge sits on one C ABI that zart, the small runtime copied into each port, exports:
 `za_call_id`, `za_batch_*` and `za_stats`. Python also gets native entry points (`za_py_*`) that read CPython
-objects directly, with text borrowed and no JSON in between.
+objects directly, with text borrowed and no JSON in between, and JS ports also build a Node-API addon that
+node calls directly (the wasm module stays the fallback and the browser build).
 
 ## Installation
 

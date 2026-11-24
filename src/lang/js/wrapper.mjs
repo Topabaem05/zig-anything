@@ -6,7 +6,8 @@
 //   ZIG_ANYTHING_MODE=old|shadow|new      default new
 //   ZIG_ANYTHING_UNIT___UNITENV__=original   kill switch for this unit
 //   ZIG_ANYTHING_STRICT=1                 never fall back to the original
-//   ZIG_ANYTHING_LIB___UNITENV__=path     use another .wasm build
+//   ZIG_ANYTHING_LIB___UNITENV__=path     use another .wasm build (the Node-API addon stays off)
+//   ZIG_ANYTHING_NAPI=0                   use the wasm module even where the addon loads
 //   ZIG_ANYTHING_SHADOW_LOG / ZIG_ANYTHING_FALLBACK_LOG   log files
 //
 // Functions exported here call the port only. `install(originals)` (used by
@@ -57,6 +58,34 @@ function load() {
 export function __zaPin(on) {
   const x = load();
   if (typeof x.za_pin === "function") x.za_pin(on ? 1 : 0);
+  const n = loadNapi();
+  if (n) n.__pin(!!on);
+}
+
+// The Node-API addon (lib__LIB_BASE___napi next to the build), when it loads:
+// its functions read JS values directly. Arguments it cannot convert as the
+// JSON path would go to the wasm module. ZIG_ANYTHING_NAPI=0 turns it off.
+let napi = null;
+function loadNapi() {
+  if (napi !== null) return napi;
+  napi = false;
+  // ZIG_ANYTHING_LIB_<UNIT> asks for one exact build: the addon stays off.
+  if (env.ZIG_ANYTHING_NAPI === "0" || cfg.lib || !globalThis.process || typeof process.dlopen !== "function") return napi;
+  try {
+    const plat = process.platform;
+    const file = (plat === "win32" ? "" : "lib") + "__LIB_BASE___napi" + (plat === "darwin" ? ".dylib" : plat === "win32" ? ".dll" : ".so");
+    const path = env.ZIG_ANYTHING_NAPI___UNITENV__ || decodeURIComponent(new URL("../lib/" + file, LIB_DIR).pathname);
+    const m = { exports: {} };
+    process.dlopen(m, path);
+    napi = m.exports.init(
+      (name, args) => wasmCallPort(name, args),
+      (type, message) => { throw makeError(type, message); },
+      (json) => __zaDec(JSON.parse(json)),
+    );
+  } catch {
+    napi = false;
+  }
+  return napi;
 }
 
 let statsPtr = 0;
@@ -158,6 +187,13 @@ function putArgs(x, f, args) {
 }
 
 export function __zaCallPort(name, args) {
+  const n = napi === null ? loadNapi() : napi;
+  const nf = n && n[name];
+  if (nf) return nf(...args);
+  return wasmCallPort(name, args);
+}
+
+function wasmCallPort(name, args) {
   const x = load();
   const f = fastState(x);
   if (!f.ok) return callByName(x, name, args);

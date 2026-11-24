@@ -234,6 +234,16 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   with Add-Type. The wrapper `ps/<unit>_zig.ps1` redeclares each function with its original `param()` block text, so
   defaults and validation stay the same, and calls the port through a small C# bridge over `za_call_into`; `enable`
   dot-sources it at the end of the original file. Function names such as `Get-Slug` are `@"Get-Slug"` in port.zig.
+* **L11. JS units also build a Node-API addon (2026-11-25).** Besides the wasm module, a JS port builds
+  `lib<base>_napi` for the host from `src/napi.zig` (the only root that references `napi_*`, which node resolves when
+  it loads the addon). The wrapper loads it with `process.dlopen` and calls its functions directly; they read JS
+  values into the port's types and build the results. Arguments the JSON path would treat differently (lone
+  surrogates, `undefined`, holes, BigInt, wrong types) and every function with integer parameters (JS numbers cross
+  JSON in float form) take the wasm/JSON path, and results the JS codec decodes specially (integers beyond 2^53,
+  invalid UTF-8, tuples, structs, bytes) cross as JSON through the codec: 20,866 of 20,866 recorded and random
+  argument sets matched the wasm path. A call costs about 29 ns against 443 ns through wasm (Apple M5 Pro).
+  `ZIG_ANYTHING_NAPI=0` or `ZIG_ANYTHING_LIB_<UNIT>` keeps the wasm module; browsers and `package` use the wasm module
+  only. Batches stay on wasm.
 ## Build settings and memory (2026-11-23)
 
 * **T1. Build settings live in unit.json (`optimize`, `cpu`, `allocator`).** Without values, behavior is the same as

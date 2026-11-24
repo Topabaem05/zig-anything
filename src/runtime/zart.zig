@@ -985,6 +985,288 @@ pub fn exportAbi(comptime D: type) void {
     if (comptime !builtin.cpu.arch.isWasm()) exportPython(D);
 }
 
+// ------------------------------------------------------------ Node-API entry points
+
+// Only the JS units' native build (root src/napi.zig) references these:
+// node resolves them when it loads the addon.
+const napi_env = ?*opaque {};
+const napi_value = ?*opaque {};
+const napi_callback_info = ?*opaque {};
+const napi_ref = ?*opaque {};
+const napi_callback = *const fn (napi_env, napi_callback_info) callconv(.c) napi_value;
+
+extern fn napi_get_cb_info(env: napi_env, info: napi_callback_info, argc: *usize, argv: ?[*]napi_value, this_arg: ?*napi_value, data: ?*?*anyopaque) c_int;
+extern fn napi_typeof(env: napi_env, v: napi_value, result: *c_int) c_int;
+extern fn napi_get_value_double(env: napi_env, v: napi_value, result: *f64) c_int;
+extern fn napi_get_value_bool(env: napi_env, v: napi_value, result: *bool) c_int;
+extern fn napi_get_value_string_utf16(env: napi_env, v: napi_value, buf: ?[*]u16, bufsize: usize, result: *usize) c_int;
+extern fn napi_is_array(env: napi_env, v: napi_value, result: *bool) c_int;
+extern fn napi_get_array_length(env: napi_env, v: napi_value, result: *u32) c_int;
+extern fn napi_get_element(env: napi_env, v: napi_value, index: u32, result: *napi_value) c_int;
+extern fn napi_has_element(env: napi_env, v: napi_value, index: u32, result: *bool) c_int;
+extern fn napi_create_double(env: napi_env, x: f64, result: *napi_value) c_int;
+extern fn napi_create_string_utf8(env: napi_env, s: [*]const u8, len: usize, result: *napi_value) c_int;
+extern fn napi_create_array_with_length(env: napi_env, len: usize, result: *napi_value) c_int;
+extern fn napi_set_element(env: napi_env, arr: napi_value, index: u32, v: napi_value) c_int;
+extern fn napi_get_boolean(env: napi_env, x: bool, result: *napi_value) c_int;
+extern fn napi_get_null(env: napi_env, result: *napi_value) c_int;
+extern fn napi_get_undefined(env: napi_env, result: *napi_value) c_int;
+extern fn napi_create_object(env: napi_env, result: *napi_value) c_int;
+extern fn napi_set_named_property(env: napi_env, obj: napi_value, name: [*:0]const u8, v: napi_value) c_int;
+extern fn napi_create_function(env: napi_env, name: ?[*]const u8, len: usize, cb: napi_callback, data: ?*anyopaque, result: *napi_value) c_int;
+extern fn napi_call_function(env: napi_env, recv: napi_value, func: napi_value, argc: usize, argv: ?[*]const napi_value, result: *napi_value) c_int;
+extern fn napi_create_reference(env: napi_env, v: napi_value, count: u32, result: *napi_ref) c_int;
+extern fn napi_get_reference_value(env: napi_env, ref: napi_ref, result: *napi_value) c_int;
+
+const NAPI_UNDEFINED = 0;
+const NAPI_NULL = 1;
+const NAPI_BOOLEAN = 2;
+const NAPI_NUMBER = 3;
+const NAPI_STRING = 4;
+
+/// The wrapper's JS functions: the JSON path (name, args), the error
+/// raiser (name, message) and the codec decoder (json text).
+var js_json_path: napi_ref = null;
+var js_raise: napi_ref = null;
+var js_decode: napi_ref = null;
+
+/// Argument types the native entry converts exactly as the JSON path would.
+/// JS numbers always cross JSON in float form, so integer parameters
+/// (a TypeError there) keep the JSON path.
+fn jsArgOk(comptime T: type) bool {
+    if (T == Value or T == Bytes or hasHook(T, "zartDecode")) return false;
+    return switch (@typeInfo(T)) {
+        .bool, .float => true,
+        .optional => |o| jsArgOk(o.child),
+        .pointer => |p| p.size == .slice and (p.child == u8 or jsArgOk(p.child)),
+        else => false,
+    };
+}
+
+fn jsNative(comptime f: anytype) bool {
+    const info = @typeInfo(@TypeOf(f)).@"fn";
+    const first = if (info.param_types.len > 0 and info.param_types[0].? == Allocator) 1 else 0;
+    if (info.param_types.len - first > 16) return false;
+    for (info.param_types[first..]) |p| if (!jsArgOk(p.?)) return false;
+    return true;
+}
+
+fn jsDecode(comptime T: type, env: napi_env, arena: Allocator, v: napi_value) PyDecodeError!T {
+    var t: c_int = 0;
+    if (napi_typeof(env, v, &t) != 0) return error.Unsupported;
+    switch (@typeInfo(T)) {
+        .bool => {
+            if (t != NAPI_BOOLEAN) return error.Unsupported;
+            var b = false;
+            _ = napi_get_value_bool(env, v, &b);
+            return b;
+        },
+        .float => {
+            if (t != NAPI_NUMBER) return error.Unsupported;
+            var d: f64 = 0;
+            _ = napi_get_value_double(env, v, &d);
+            return @floatCast(d);
+        },
+        .optional => |o| return if (t == NAPI_NULL) null else try jsDecode(o.child, env, arena, v),
+        .pointer => |p| {
+            if (p.child == u8) {
+                if (t != NAPI_STRING) return error.Unsupported;
+                var n: usize = 0;
+                if (napi_get_value_string_utf16(env, v, null, 0, &n) != 0) return error.Unsupported;
+                const units = try arena.alloc(u16, n + 1);
+                var got: usize = 0;
+                _ = napi_get_value_string_utf16(env, v, units.ptr, n + 1, &got);
+                // A lone surrogate crosses JSON as $str16: the JSON path decides.
+                return std.unicode.utf16LeToUtf8Alloc(arena, units[0..got]) catch |e| switch (e) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.Unsupported,
+                };
+            }
+            var is_arr = false;
+            if (napi_is_array(env, v, &is_arr) != 0 or !is_arr) return error.Unsupported;
+            var n: u32 = 0;
+            _ = napi_get_array_length(env, v, &n);
+            const out = try arena.alloc(p.child, n);
+            for (out, 0..) |*x, i| {
+                // A hole crosses JSON as $undef: the JSON path decides.
+                var has = false;
+                _ = napi_has_element(env, v, @intCast(i), &has);
+                if (!has) return error.Unsupported;
+                var e: napi_value = null;
+                _ = napi_get_element(env, v, @intCast(i), &e);
+                x.* = try jsDecode(p.child, env, arena, e);
+            }
+            return out;
+        },
+        else => comptime unreachable,
+    }
+}
+
+/// True when `value` can be built as a JS value directly with the result
+/// the JSON path's decoder would give (else the result crosses as JSON).
+fn jsDirect(value: anytype) bool {
+    const T = @TypeOf(value);
+    if (T == Value or T == Bytes or comptime hasHook(T, "zartEncode")) return false;
+    return switch (@typeInfo(T)) {
+        .void, .bool, .float => true,
+        .int => @as(i128, value) <= max_safe_int and @as(i128, value) >= -max_safe_int,
+        .optional => if (value) |x| jsDirect(x) else true,
+        .pointer => |p| blk: {
+            if (p.size != .slice) break :blk false;
+            if (p.child == u8) break :blk std.unicode.utf8ValidateSlice(value);
+            for (value) |x| if (!jsDirect(x)) break :blk false;
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
+fn jsBuild(env: napi_env, value: anytype) napi_value {
+    const T = @TypeOf(value);
+    var r: napi_value = null;
+    switch (@typeInfo(T)) {
+        .void => _ = napi_get_null(env, &r),
+        .bool => _ = napi_get_boolean(env, value, &r),
+        .float => _ = napi_create_double(env, @floatCast(value), &r),
+        .int => _ = napi_create_double(env, @floatFromInt(value), &r),
+        .optional => if (value) |x| return jsBuild(env, x) else {
+            _ = napi_get_null(env, &r);
+        },
+        .pointer => |p| {
+            if (p.child == u8) {
+                _ = napi_create_string_utf8(env, value.ptr, value.len, &r);
+            } else {
+                _ = napi_create_array_with_length(env, value.len, &r);
+                for (value, 0..) |x, i| _ = napi_set_element(env, r, @intCast(i), jsBuild(env, x));
+            }
+        },
+        else => _ = napi_get_null(env, &r),
+    }
+    return r;
+}
+
+fn jsRef(env: napi_env, ref: napi_ref) napi_value {
+    var v: napi_value = null;
+    _ = napi_get_reference_value(env, ref, &v);
+    return v;
+}
+
+fn jsCall(env: napi_env, func: napi_value, args: []const napi_value) napi_value {
+    var recv: napi_value = null;
+    _ = napi_get_undefined(env, &recv);
+    var r: napi_value = null;
+    // A throwing callee leaves its exception pending: returning null passes it on.
+    if (napi_call_function(env, recv, func, args.len, args.ptr, &r) != 0) return null;
+    return r;
+}
+
+fn jsString(env: napi_env, s: []const u8) napi_value {
+    var r: napi_value = null;
+    _ = napi_create_string_utf8(env, s.ptr, s.len, &r);
+    return r;
+}
+
+/// The call through the JSON path: json_path(name, [args...]).
+fn jsFallback(env: napi_env, name: []const u8, argv: []const napi_value) napi_value {
+    var arr: napi_value = null;
+    _ = napi_create_array_with_length(env, argv.len, &arr);
+    for (argv, 0..) |x, i| _ = napi_set_element(env, arr, @intCast(i), x);
+    return jsCall(env, jsRef(env, js_json_path), &.{ jsString(env, name), arr });
+}
+
+fn NapiEntry(comptime D: type, comptime k: usize) type {
+    return struct {
+        const f = @field(D.PortType, D.functions[k]);
+        fn call(env: napi_env, info: napi_callback_info) callconv(.c) napi_value {
+            const finfo = @typeInfo(@TypeOf(f)).@"fn";
+            const takes_alloc = finfo.param_types.len > 0 and finfo.param_types[0].? == Allocator;
+            const first = if (takes_alloc) 1 else 0;
+            const want = finfo.param_types.len - first;
+            var argv: [17]napi_value = @splat(null);
+            var argc: usize = argv.len;
+            _ = napi_get_cb_info(env, info, &argc, &argv, null, null);
+            const given = argv[0..@min(argc, argv.len)];
+            if (argc != want) return jsFallback(env, D.functions[k], given);
+            const s = scratchState();
+            _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
+            const arena = s.arena.allocator();
+            var call_args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
+            inline for (finfo.param_types, 0..) |p, i| {
+                if (takes_alloc and i == 0) {
+                    call_args[0] = arena;
+                } else {
+                    call_args[i] = jsDecode(p.?, env, arena, argv[i - first]) catch return jsFallback(env, D.functions[k], given);
+                }
+            }
+            _ = statAdd(&stats.calls, 1);
+            if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
+            msg_len = 0;
+            const R = finfo.return_type.?;
+            const result = if (@typeInfo(R) == .error_union)
+                @call(.auto, f, call_args) catch |err| {
+                    const name = @errorName(err);
+                    return jsCall(env, jsRef(env, js_raise), &.{ jsString(env, name), jsString(env, msg_buf[0..msg_len]) });
+                }
+            else
+                @call(.auto, f, call_args);
+            if (jsDirect(result)) return jsBuild(env, result);
+            // Big integers, bytes, tuples, structs: as JSON, through the codec.
+            var out: Writer.Allocating = .init(arena);
+            encode(&out.writer, result) catch return null;
+            return jsCall(env, jsRef(env, js_decode), &.{jsString(env, out.written())});
+        }
+    };
+}
+
+/// For src/napi.zig of JS units: `napi_register_module_v1` exports `init`.
+/// init(jsonPath, raise, decode) keeps the wrapper's functions and returns
+/// an object with a native function per port function that converts its
+/// arguments exactly (the others are left out: the wrapper keeps the JSON
+/// path for them) and `__pin(on)`.
+pub fn exportNapi(comptime D: type) void {
+    const S = struct {
+        fn init(env: napi_env, info: napi_callback_info) callconv(.c) napi_value {
+            var argv: [3]napi_value = @splat(null);
+            var argc: usize = 3;
+            _ = napi_get_cb_info(env, info, &argc, &argv, null, null);
+            if (argc < 3) return null;
+            _ = napi_create_reference(env, argv[0], 1, &js_json_path);
+            _ = napi_create_reference(env, argv[1], 1, &js_raise);
+            _ = napi_create_reference(env, argv[2], 1, &js_decode);
+            var obj: napi_value = null;
+            _ = napi_create_object(env, &obj);
+            inline for (D.functions, 0..) |n, k| {
+                if (comptime isFnDecl(D.PortType, n) and jsNative(@field(D.PortType, n))) {
+                    var fv: napi_value = null;
+                    _ = napi_create_function(env, n.ptr, n.len, &NapiEntry(D, k).call, null, &fv);
+                    const nz: [:0]const u8 = (n ++ "\x00")[0..n.len :0];
+                    _ = napi_set_named_property(env, obj, nz.ptr, fv);
+                }
+            }
+            var pin: napi_value = null;
+            _ = napi_create_function(env, "__pin", 5, &pinFn, null, &pin);
+            _ = napi_set_named_property(env, obj, "__pin", pin);
+            return obj;
+        }
+        fn pinFn(env: napi_env, info: napi_callback_info) callconv(.c) napi_value {
+            var argv: [1]napi_value = @splat(null);
+            var argc: usize = 1;
+            _ = napi_get_cb_info(env, info, &argc, &argv, null, null);
+            var on = false;
+            _ = napi_get_value_bool(env, argv[0], &on);
+            pinExport(@intFromBool(on));
+            return null;
+        }
+        fn register(env: napi_env, exports: napi_value) callconv(.c) napi_value {
+            var fv: napi_value = null;
+            _ = napi_create_function(env, "init", 4, &init, null, &fv);
+            _ = napi_set_named_property(env, exports, "init", fv);
+            return exports;
+        }
+    };
+    @export(&S.register, .{ .name = "napi_register_module_v1" });
+}
+
 // ------------------------------------------------------------ CPython entry points
 
 /// A CPython object. zart reads only its type pointer (at py.type_offset).
