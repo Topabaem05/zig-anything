@@ -63,7 +63,7 @@ public class Driver {
         }
         if (m == null) return "{\"err\":{\"type\":\"ZartUnknownFunction\",\"message\":" + quote(fn) + "}}";
         Object[] vals = new Object[a.size()];
-        Class<?>[] types = m.getParameterTypes();
+        java.lang.reflect.Type[] types = m.getGenericParameterTypes();
         for (int i = 0; i < vals.length; i++) {
             try {
                 vals[i] = ZaJson.decode(a.get(i), types[i]);
@@ -138,7 +138,7 @@ final class Bench {
             String[] sides = {"original", "port"};
             for (int s = 0; s < 2; s++) {
                 Method m = ms[s];
-                Class<?>[] types = m.getParameterTypes();
+                java.lang.reflect.Type[] types = m.getGenericParameterTypes();
                 List<Object[]> calls = new ArrayList<>();
                 for (List<?> a : e.getValue()) {
                     try {

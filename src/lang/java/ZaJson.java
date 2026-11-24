@@ -206,7 +206,41 @@ public final class ZaJson {
     }
 
     /** Converts a parsed codec value to Java type t. */
+    /** Captures a generic type: {@code new TypeRef<List<Integer>>() {}.type}. */
+    public abstract static class TypeRef<T> {
+        public final java.lang.reflect.Type type =
+            ((java.lang.reflect.ParameterizedType) getClass().getGenericSuperclass()).getActualTypeArguments()[0];
+    }
+
+    /** Decodes into a possibly generic type: List<T>, Map<String, T>, or a class. */
+    public static Object decode(Object v, java.lang.reflect.Type t) {
+        if (t instanceof Class<?> c) return decode(v, c);
+        if (t instanceof java.lang.reflect.ParameterizedType pt && pt.getRawType() instanceof Class<?> raw) {
+            if (v == null) return null;
+            java.lang.reflect.Type[] a = pt.getActualTypeArguments();
+            if (java.util.Collection.class.isAssignableFrom(raw)) {
+                Object items = v;
+                Object tup = marker(v, "$tuple");
+                if (tup != null) items = tup;
+                if (!(items instanceof List<?> l)) throw new TypeMismatch("expected a list");
+                java.util.ArrayList<Object> out = new java.util.ArrayList<>(l.size());
+                for (Object o : l) out.add(decode(o, a[0]));
+                return out;
+            }
+            if (Map.class.isAssignableFrom(raw)) {
+                if (!(v instanceof Map<?, ?> m)) throw new TypeMismatch("expected a map");
+                if (m.size() == 1 && m.keySet().iterator().next() instanceof String k && k.startsWith("$")) throw new TypeMismatch("expected a map");
+                java.util.LinkedHashMap<String, Object> out = new java.util.LinkedHashMap<>();
+                for (Map.Entry<?, ?> e : m.entrySet()) out.put((String) e.getKey(), decode(e.getValue(), a[1]));
+                return out;
+            }
+        }
+        throw new TypeMismatch("unsupported type " + t.getTypeName());
+    }
+
     public static Object decode(Object v, Class<?> t) {
+        // Boxed types, strings and arrays may be null.
+        if (v == null && !t.isPrimitive()) return null;
         if (t == int.class || t == Integer.class) return (int) ranged(v, Integer.MIN_VALUE, Integer.MAX_VALUE);
         if (t == long.class || t == Long.class) return ranged(v, Long.MIN_VALUE, Long.MAX_VALUE);
         if (t == short.class || t == Short.class) return (short) ranged(v, Short.MIN_VALUE, Short.MAX_VALUE);

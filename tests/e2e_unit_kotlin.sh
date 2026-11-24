@@ -59,4 +59,17 @@ bad = sorted({m["func"] for m in r["mismatches"]})
 assert bad == ["floorMod"], bad
 print("mutation caught in", bad)
 PYEOF
+echo "-- nullable and collection types: Int?, String?, List<T>, Map<String, T>"
+mkdir coll && cd coll
+cp "$ROOT/tests/fixtures/ktcoll/Coll.kt" .
+"$ZA" bridge Coll.kt > bridge.txt
+grep -q "lengths(m: dict\[str, str\]) -> dict\[str, i32\]" bridge.txt
+grep -q "orZero(x: i32?) -> i32" bridge.txt
+grep -q "firstOrNull(xs: list\[str\]) -> str?" bridge.txt
+"$ZA" record coll
+grep -q '{"fn":"greet","args":\[null\],"ok":"hello, nobody"}' zig-anything/units/coll/cases.jsonl
+expect_fail "$ZA" diff coll
+cp "$ROOT/tests/fixtures/ktcoll/port.zig" zig/coll/src/port.zig
+"$ZA" diff coll
+cd ..
 echo "e2e unit kotlin OK"

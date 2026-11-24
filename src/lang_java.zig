@@ -26,7 +26,42 @@ const lang_go = @import("lang_go.zig");
 pub const za_json = @embedFile("lang/java/ZaJson.java");
 pub const jni_shim = @embedFile("lang/java/za_jni.c");
 
-fn dialect(arena: Allocator, t: []const u8) !?[]const u8 {
+/// Java type -> generator dialect, or null when unsupported. Boxed types
+/// may be null; `List<T>` and `Map<String, T>` hold non-null elements.
+fn dialect(arena: Allocator, t_raw: []const u8) !?[]const u8 {
+    const t = std.mem.trim(u8, t_raw, " \t\r\n");
+    const boxed_types = [_][2][]const u8{
+        .{ "Integer", "i32" },  .{ "Long", "i64" },  .{ "Short", "i16" },    .{ "Byte", "i8" },
+        .{ "Double", "float" }, .{ "Float", "f32" }, .{ "Boolean", "bool" },
+    };
+    for (boxed_types) |b| if (std.mem.eql(u8, t, b[0]) or (std.mem.startsWith(u8, t, "java.lang.") and std.mem.eql(u8, t["java.lang.".len..], b[0]))) {
+        return try std.fmt.allocPrint(arena, "{s}?", .{b[1]});
+    };
+    const bare = if (std.mem.startsWith(u8, t, "java.util.")) t["java.util.".len..] else t;
+    if (std.mem.endsWith(u8, bare, ">")) {
+        const lt = std.mem.indexOfScalar(u8, bare, '<') orelse return null;
+        const raw = bare[0..lt];
+        const args = bare[lt + 1 .. bare.len - 1];
+        if (std.mem.eql(u8, raw, "List") or std.mem.eql(u8, raw, "ArrayList") or std.mem.eql(u8, raw, "Collection")) {
+            const inner = try dialect(arena, args) orelse return null;
+            return try std.fmt.allocPrint(arena, "list[{s}]", .{std.mem.trimEnd(u8, inner, "?")});
+        }
+        if (std.mem.eql(u8, raw, "Map") or std.mem.eql(u8, raw, "HashMap") or std.mem.eql(u8, raw, "LinkedHashMap")) {
+            // Map<String, V>: split at the first top-level comma.
+            var depth: usize = 0;
+            for (args, 0..) |c, i| switch (c) {
+                '<' => depth += 1,
+                '>' => depth -|= 1,
+                ',' => if (depth == 0) {
+                    if (!std.mem.eql(u8, std.mem.trim(u8, args[0..i], " "), "String")) return null;
+                    const inner = try dialect(arena, args[i + 1 ..]) orelse return null;
+                    return try std.fmt.allocPrint(arena, "dict[str, {s}]", .{std.mem.trimEnd(u8, inner, "?")});
+                },
+                else => {},
+            };
+        }
+        return null;
+    }
     const simple = [_][2][]const u8{
         .{ "int", "i32" },      .{ "long", "i64" },  .{ "short", "i16" },    .{ "byte", "i8" },
         .{ "double", "float" }, .{ "float", "f32" }, .{ "boolean", "bool" }, .{ "String", "str" },
@@ -141,6 +176,40 @@ pub fn analyze(ctx: Ctx, source: []const u8) ![]const u8 {
     return analyzeText(ctx.arena, source, src);
 }
 
+/// Kotlin type -> Java type, also for nullable (`Int?` -> Integer) and
+/// collection (`List<Int>` -> java.util.List<Integer>) types.
+fn kotlinToJavaFull(arena: Allocator, t: []const u8) Allocator.Error!?[]const u8 {
+    if (std.mem.endsWith(u8, t, "?")) {
+        const inner = t[0 .. t.len - 1];
+        const box = [_][2][]const u8{ .{ "Int", "Integer" }, .{ "Long", "Long" }, .{ "Short", "Short" }, .{ "Byte", "Byte" }, .{ "Double", "Double" }, .{ "Float", "Float" }, .{ "Boolean", "Boolean" }, .{ "String", "String" } };
+        for (box) |b| if (std.mem.eql(u8, inner, b[0])) return b[1];
+        return null;
+    }
+    if (std.mem.endsWith(u8, t, ">")) {
+        const lt = std.mem.indexOfScalar(u8, t, '<') orelse return null;
+        const raw = t[0..lt];
+        const args = t[lt + 1 .. t.len - 1];
+        const elem = struct {
+            fn f(a: Allocator, x: []const u8) !?[]const u8 {
+                const box = [_][2][]const u8{ .{ "Int", "Integer" }, .{ "Long", "Long" }, .{ "Double", "Double" }, .{ "Boolean", "Boolean" }, .{ "String", "String" } };
+                for (box) |b| if (std.mem.eql(u8, std.mem.trim(u8, x, " "), b[0])) return b[1];
+                return kotlinToJavaFull(a, std.mem.trim(u8, x, " "));
+            }
+        }.f;
+        if (std.mem.eql(u8, raw, "List") or std.mem.eql(u8, raw, "MutableList")) {
+            const e = try elem(arena, args) orelse return null;
+            return try std.fmt.allocPrint(arena, "java.util.List<{s}>", .{e});
+        }
+        if (std.mem.eql(u8, raw, "Map") or std.mem.eql(u8, raw, "MutableMap")) {
+            const comma = std.mem.indexOfScalar(u8, args, ',') orelse return null;
+            if (!std.mem.eql(u8, std.mem.trim(u8, args[0..comma], " "), "String")) return null;
+            const v = try elem(arena, args[comma + 1 ..]) orelse return null;
+            return try std.fmt.allocPrint(arena, "java.util.Map<String, {s}>", .{v});
+        }
+    }
+    return kotlinToJava(t);
+}
+
 /// Kotlin type -> the Java type of the compiled static method, or null.
 fn kotlinToJava(t: []const u8) ?[]const u8 {
     const table = [_][2][]const u8{
@@ -218,7 +287,7 @@ pub fn analyzeKotlin(arena: Allocator, path: []const u8, src: []const u8) ![]con
             try risks.append(arena, .{ .line = line, .kind = "type", .detail = try std.fmt.allocPrint(arena, "{s}: expression body without a declared return type; declare it to port", .{name}) });
             continue;
         }
-        const jret = kotlinToJava(rtype) orelse {
+        const jret = try kotlinToJavaFull(arena, rtype) orelse {
             try risks.append(arena, .{ .line = line, .kind = "type", .detail = try std.fmt.allocPrint(arena, "{s}: unsupported return type '{s}'; skipped", .{ name, rtype }) });
             continue;
         };
@@ -228,8 +297,24 @@ pub fn analyzeKotlin(arena: Allocator, path: []const u8, src: []const u8) ![]con
         }
         var params: std.ArrayList(Param) = .empty;
         var ok = true;
-        var it = std.mem.splitScalar(u8, s[paren + 1 .. close], ',');
-        while (it.next()) |raw| {
+        // Split at top-level commas (Map<String, Int> has one inside).
+        var parts: std.ArrayList([]const u8) = .empty;
+        {
+            const plist = s[paren + 1 .. close];
+            var nest: usize = 0;
+            var start: usize = 0;
+            for (plist, 0..) |c, ci| switch (c) {
+                '<', '(' => nest += 1,
+                '>', ')' => nest -|= 1,
+                ',' => if (nest == 0) {
+                    try parts.append(arena, plist[start..ci]);
+                    start = ci + 1;
+                },
+                else => {},
+            };
+            try parts.append(arena, plist[start..]);
+        }
+        for (parts.items) |raw| {
             const p = std.mem.trim(u8, raw, " \t\r\n");
             if (p.len == 0) continue;
             const colon = std.mem.indexOfScalar(u8, p, ':') orelse {
@@ -243,8 +328,10 @@ pub fn analyzeKotlin(arena: Allocator, path: []const u8, src: []const u8) ![]con
             }
             const pname = std.mem.trim(u8, p[0..colon], " \t");
             const ptype = std.mem.trim(u8, p[colon + 1 ..], " \t");
-            const jt = kotlinToJava(ptype);
-            const pd = if (jt) |x| try dialect(arena, x) else null;
+            const jt = try kotlinToJavaFull(arena, ptype);
+            var pd = if (jt) |x| try dialect(arena, x) else null;
+            // String? is the one nullable type whose Java type looks the same.
+            if (pd != null and std.mem.eql(u8, ptype, "String?")) pd = "str?";
             if (pd == null or std.mem.eql(u8, pd.?, "None")) {
                 try risks.append(arena, .{ .line = line, .kind = "type", .detail = try std.fmt.allocPrint(arena, "{s}: unsupported parameter type '{s}'; skipped", .{ name, ptype }) });
                 ok = false;
@@ -254,7 +341,12 @@ pub fn analyzeKotlin(arena: Allocator, path: []const u8, src: []const u8) ![]con
         }
         if (!ok) continue;
         try seen.put(arena, name, {});
-        try funcs.append(arena, .{ .name = name, .params = params.items, .returns = (try dialect(arena, jret)).?, .creturns = jret, .line = line });
+        var rd = (try dialect(arena, jret)) orelse {
+            try risks.append(arena, .{ .line = line, .kind = "type", .detail = try std.fmt.allocPrint(arena, "{s}: unsupported return type '{s}'; skipped", .{ name, rtype }) });
+            continue;
+        };
+        if (std.mem.eql(u8, rtype, "String?")) rd = "str?";
+        try funcs.append(arena, .{ .name = name, .params = params.items, .returns = rd, .creturns = jret, .line = line });
     }
     const facade = try kotlinFacade(arena, path, src);
     const module = if (pkg) |p| try std.fmt.allocPrint(arena, "{s}.{s}", .{ p, facade }) else facade;
@@ -295,7 +387,12 @@ fn wrapperSource(arena: Allocator, u: Unit) ![]const u8 {
         if (std.mem.eql(u8, rt, "void")) {
             try w.writeAll("    }\n");
         } else {
-            try w.print("        return ({s}) ZaJson.decode(r, {s}.class);\n    }}\n", .{ boxed(rt), rt });
+            if (std.mem.indexOfScalar(u8, rt, '<') != null) {
+                // Generic results keep their element types through a type token.
+                try w.print("        @SuppressWarnings(\"unchecked\")\n        {s} v = ({s}) ZaJson.decode(r, new ZaJson.TypeRef<{s}>() {{}}.type);\n        return v;\n    }}\n", .{ rt, rt, rt });
+            } else {
+                try w.print("        return ({s}) ZaJson.decode(r, {s}.class);\n    }}\n", .{ boxed(rt), rt });
+            }
         }
     }
     var names: Io.Writer.Allocating = .init(arena);
@@ -447,8 +544,10 @@ test "java analysis" {
     const R = struct { module: []const u8, functions: []const struct { name: []const u8, returns: []const u8, creturns: []const u8 } };
     const r = try std.json.parseFromSliceLeaky(R, a, json, .{ .ignore_unknown_fields = true });
     try std.testing.expectEqualStrings("demo.text.TextOps", r.module);
-    try std.testing.expectEqual(@as(usize, 3), r.functions.len);
+    try std.testing.expectEqual(@as(usize, 4), r.functions.len);
     try std.testing.expectEqualStrings("floorMod", r.functions[0].name);
     try std.testing.expectEqualStrings("list[i32]", r.functions[1].returns);
-    try std.testing.expectEqualStrings("twice", r.functions[2].name);
+    try std.testing.expectEqualStrings("list", r.functions[2].name);
+    try std.testing.expectEqualStrings("list[str]", r.functions[2].returns);
+    try std.testing.expectEqualStrings("twice", r.functions[3].name);
 }
