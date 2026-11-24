@@ -447,6 +447,7 @@ test {
     _ = @import("profile.zig");
     _ = @import("effects.zig");
     _ = @import("appstate.zig");
+    _ = @import("libmap.zig");
     _ = @import("fromtests.zig");
     _ = @import("plan.zig");
     _ = @import("tools.zig");

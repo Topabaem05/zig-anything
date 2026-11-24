@@ -14,6 +14,7 @@ const lang_mod = @import("lang.zig");
 const Lang = lang_mod.Lang;
 const unit_mod = @import("unit.zig");
 const unitcmd = @import("unitcmd.zig");
+const libmap = @import("libmap.zig");
 const Ctx = unitcmd.Ctx;
 
 pub const FileInfo = struct {
@@ -352,10 +353,11 @@ fn rel(cwd_abs: []const u8, p: []const u8) []const u8 {
 
 pub fn cmdPlan(ctx: Ctx, root: []const u8, json: bool, write: bool) !u8 {
     const plan = try build(ctx, root);
+    const manifest_deps = try libmap.dependencies(ctx.arena, ctx.io, root);
     const cwd_abs = try Io.Dir.cwd().realPathFileAlloc(ctx.io, ".", ctx.arena);
     var aw: Io.Writer.Allocating = .init(ctx.arena);
     if (json) {
-        try std.json.Stringify.value(.{ .schema = "zig-anything/plan@1", .root = root, .files = plan.files, .pieces = plan.pieces }, .{ .whitespace = .indent_2, .emit_null_optional_fields = false }, &aw.writer);
+        try std.json.Stringify.value(.{ .schema = "zig-anything/plan@1", .root = root, .files = plan.files, .pieces = plan.pieces, .dependencies = manifest_deps }, .{ .whitespace = .indent_2, .emit_null_optional_fields = false }, &aw.writer);
         try aw.writer.writeByte('\n');
         try ctx.out.writeAll(aw.written());
         return 0;
@@ -391,6 +393,19 @@ pub fn cmdPlan(ctx: Ctx, root: []const u8, json: bool, write: bool) !u8 {
     for (plan.files) |f| {
         const names = if (f.portable.len == 0) (f.note orelse "none") else try std.mem.join(ctx.arena, ", ", f.portable);
         try w.print("| `{s}` | {s} | {d} | {s} | {d}{s}{s}{s} |\n", .{ rel(cwd_abs, f.path), f.lang, f.lines, names, f.risks, if (f.risk_kinds.len > 0) " (" else "", try std.mem.join(ctx.arena, ", ", f.risk_kinds), if (f.risk_kinds.len > 0) ")" else "" });
+    }
+    if (manifest_deps.len > 0) {
+        try w.writeAll("\n## Dependencies\n\nWhat the code imports from its manifests, and what replaces it in Zig. `unknown` means the table has no entry: check by hand (see src/libmap.zig).\n\n| Dependency | Lang | Declared in | In Zig | Fit | Note |\n|---|---|---|---|---|---|\n");
+        for (manifest_deps) |d| try w.print("| `{s}` | {s} | {s} | {s} | {s} | {s} |\n", .{ d.name, d.lang, d.from, d.zig, @tagName(d.fit), d.note });
+    }
+    var any_pitfall = false;
+    for (langs.items) |l| {
+        const ps = libmap.pitfalls(l);
+        if (ps.len == 0) continue;
+        if (!any_pitfall) try w.writeAll("\n## Watch for\n\nWhat the source language does that a Zig port must reproduce on purpose.\n");
+        any_pitfall = true;
+        try w.print("\n{s}:\n\n", .{l});
+        for (ps) |p| try w.print("- {s}\n", .{p});
     }
     // First command to run.
     for (plan.pieces) |p| if (p.portable > 0) {

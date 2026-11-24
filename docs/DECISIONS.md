@@ -196,6 +196,11 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   retried after aligning numbers within the tolerance); `--float-file PATH=f32le|f64le` compares a raw float file
   value by value. `--effect-env VAR=KIND` points an app setting at a sink and implies that effect. HTTP also gets
   `--server-arg`, `--pace` (wait after each response) and `app replay --port`. All of them are saved in app.json.
+* **A2. `analyze <folder>` maps dependencies and lists pitfalls (2026-11-25).** Dependencies come from the manifests
+  (requirements.txt, pyproject.toml, package.json, go.mod, Gemfile, composer.json, pom.xml, build.gradle[.kts]). Each is
+  looked up in `src/libmap.zig`, which names only what the Zig standard library has (checked against Zig 0.17.1) with
+  a fit (good, partial, none); a dependency not in the table is `unknown`, never guessed. PLAN.md also lists, per
+  language in the repository, what the language does that a port must reproduce on purpose.
 ## Build settings and memory (2026-11-23)
 
 * **T1. Build settings live in unit.json (`optimize`, `cpu`, `allocator`).** Without values, behavior is the same as
