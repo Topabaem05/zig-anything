@@ -35,6 +35,12 @@ export function refreshConfig() {
 }
 refreshConfig();
 
+// For `zig-anything shadow`: this module's mode, without touching the environment.
+export function __zaSetMode(mode, shadowLog) {
+  cfg.mode = mode;
+  if (shadowLog) cfg.shadowLog = shadowLog;
+}
+
 let inst = null;
 function load() {
   if (inst) return inst;

@@ -49,6 +49,8 @@ const usage =
     \\  zig-anything diff <unit> [--float-tolerance X] [--ignore-key-order] [--messages] [--json]
     \\  zig-anything enable <unit> [--force]            route callers to the port (Python, JS, Ruby)
     \\  zig-anything disable <unit>
+    \\  zig-anything shadow <unit> [--out FILE] [--log FILE]
+    \\                                                  drop-in module: the original's results, the port checked on every call
     \\  zig-anything gate <unit> [--json]              fmt, no unsafe, implemented, API, tests, build, behavior, error paths
     \\  zig-anything fuzz <unit> [--cases N] [--seed S] [--time SECS] [--keep]
     \\  zig-anything bench <unit> [--min-ms N]          time original and port, bridge included
@@ -173,6 +175,7 @@ pub fn dispatch(arena: Allocator, io: Io, env: *const std.process.Environ.Map, a
         .{ "setup", agent.cmdSetup },
         .{ "doctor", agent.cmdDoctor },
         .{ "package", package.cmdPackage },
+        .{ "shadow", unitcmd.cmdShadow },
     };
     if (eql(cmd, "mcp")) return mcp.serve(arena, io, env, version, dispatch);
     if (eql(cmd, "tools")) {
@@ -182,6 +185,37 @@ pub fn dispatch(arena: Allocator, io: Io, env: *const std.process.Environ.Map, a
         }
         for (tools.all) |t| try out.print("{s:<16} {s}\n", .{ t.name, t.desc });
         return 0;
+    }
+    // --json for the commands without a JSON form of their own: their text
+    // output, line by line, with the exit code.
+    const text_cmds = [_][]const u8{ "shadow", "enable", "disable", "report", "clean", "setup", "go", "package", "refresh", "record", "build", "bridge", "doctor" };
+    var json_rest: std.ArrayList([]const u8) = .empty;
+    var wants_json = false;
+    for (text_cmds) |t| if (eql(cmd, t)) {
+        for (rest) |x| {
+            if (eql(x, "--")) break;
+            if (eql(x, "--json")) wants_json = true;
+        }
+    };
+    if (wants_json) {
+        var seen_dash = false;
+        for (rest) |x| {
+            if (eql(x, "--")) seen_dash = true;
+            if (!seen_dash and eql(x, "--json")) continue;
+            try json_rest.append(arena, x);
+        }
+        var captured: Io.Writer.Allocating = .init(arena);
+        const jctx: unitcmd.Ctx = .{ .arena = arena, .io = io, .env = env, .out = &captured.writer, .err = err };
+        var code: u8 = 0;
+        inline for (unit_cmds) |uc| {
+            if (eql(cmd, uc[0])) code = try uc[1](jctx, json_rest.items);
+        }
+        var lines: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, captured.written(), '\n');
+        while (it.next()) |l| if (l.len > 0) try lines.append(arena, l);
+        try std.json.Stringify.value(.{ .schema = try std.fmt.allocPrint(arena, "zig-anything/{s}@1", .{cmd}), .command = cmd, .exit = code, .lines = lines.items }, .{}, out);
+        try out.writeByte('\n');
+        return code;
     }
     inline for (unit_cmds) |uc| {
         if (eql(cmd, uc[0])) return uc[1](ctx, rest);

@@ -74,6 +74,7 @@ pub const all = [_]Tool{
         .{ .name = "seed", .kind = .integer, .desc = "Seed (default: random, printed)." },
         .{ .name = "time", .kind = .integer, .desc = "Keep going for this many seconds." },
         .{ .name = "keep", .kind = .boolean, .desc = "Append mismatching cases to the recording." },
+        .{ .name = "json", .kind = .boolean, .desc = "Machine-readable result with every mismatch." },
     } },
     .{ .name = "bench", .cli = &.{"bench"}, .desc = "Time original and port per call, bridge included, and give a verdict. Also measures memory: allocations per call and peak native bytes of the port (za_stats), and the host heap (Python bytes, Ruby objects).", .params = &.{ unit_p, .{ .name = "min_ms", .kind = .integer, .desc = "Minimum time per function and side (default 200)." } } },
     .{ .name = "tune", .cli = &.{"tune"}, .desc = "Build the port with each optimize mode, CPU model (baseline, native, x86-64 levels, apple_m1, ...) and allocator (smp, c, page); keep the builds that still match the recording; time and measure each; pick the best for a goal. Ties within the noise go to the safest, most portable build.", .params = &.{
@@ -108,9 +109,15 @@ pub const all = [_]Tool{
         .{ .name = "version", .kind = .string, .desc = "Package version (default 0.1.0)." },
         .{ .name = "cpu", .kind = .string, .desc = "CPU model for the library (default: unit.json cpu, else baseline so it runs on any CPU of the arch)." },
         .{ .name = "force", .kind = .boolean, .desc = "Package even without a passing diff." },
+        .{ .name = "dry_run", .kind = .boolean, .desc = "List the files the package would have; write and build nothing." },
     } },
     .{ .name = "enable", .cli = &.{"enable"}, .desc = "Route callers of the original (Python, JS, Ruby) to the port with one marked block; refuses until the last diff passed.", .params = &.{ unit_p, .{ .name = "force", .kind = .boolean, .desc = "Enable even without a passing diff." } } },
     .{ .name = "disable", .cli = &.{"disable"}, .desc = "Remove exactly the block that enable added.", .params = &.{unit_p} },
+    .{ .name = "shadow", .cli = &.{"shadow"}, .desc = "Write a drop-in shadow module (Python, JS, Ruby): callers get the original's results, the port runs on every call too, and mismatches go to a log. Import it where the code imported the original.", .params = &.{
+        unit_p,
+        .{ .name = "out", .kind = .string, .desc = "Module path (default: next to the wrapper, <unit>_shadow.py / <unit>.shadow.mjs / <unit>_shadow.rb)." },
+        .{ .name = "log", .kind = .string, .desc = "Shadow log (default zig-anything/units/<unit>/shadow.log; ZIG_ANYTHING_SHADOW_LOG overrides it at run time)." },
+    } },
     .{ .name = "go", .cli = &.{"go"}, .desc = "Run the whole loop for a source file: bridge, record, diff, and gate + enable once the port matches. Stops at waiting_for_port with TASK.md when the port still needs work.", .params = &.{
         source_p,                                                   fn_p,                                                                   lang_p,
         .{ .name = "name", .kind = .string, .desc = "Unit name." }, .{ .name = "no_enable", .kind = .boolean, .desc = "Stop after gate." },

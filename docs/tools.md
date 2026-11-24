@@ -101,7 +101,7 @@ Check that a port is ready: fmt, no unsafe code or stubs in port.zig, every func
 
 ## `fuzz`
 
-CLI: `zig-anything fuzz <unit> [--cases …] [--seed …] [--time …] [--keep]`
+CLI: `zig-anything fuzz <unit> [--cases …] [--seed …] [--time …] [--keep] [--json]`
 
 Compare original and port on fresh random inputs.
 
@@ -112,6 +112,7 @@ Compare original and port on fresh random inputs.
 | `seed` | integer |  | Seed (default: random, printed). |
 | `time` | integer |  | Keep going for this many seconds. |
 | `keep` | boolean |  | Append mismatching cases to the recording. |
+| `json` | boolean |  | Machine-readable result with every mismatch. |
 
 ## `bench`
 
@@ -189,7 +190,7 @@ Write REPORT.md and card.svg from the last diff, gate and bench.
 
 ## `package`
 
-CLI: `zig-anything package <unit> [--out …] [--name …] [--version …] [--cpu …] [--force]`
+CLI: `zig-anything package <unit> [--out …] [--name …] [--version …] [--cpu …] [--force] [--dry-run]`
 
 Make an installable Python (pyproject) or npm package of a verified port: wrapper, built library, and for Python the original as the fallback.
 
@@ -201,6 +202,7 @@ Make an installable Python (pyproject) or npm package of a verified port: wrappe
 | `version` | string |  | Package version (default 0.1.0). |
 | `cpu` | string |  | CPU model for the library (default: unit.json cpu, else baseline so it runs on any CPU of the arch). |
 | `force` | boolean |  | Package even without a passing diff. |
+| `dry_run` | boolean |  | List the files the package would have; write and build nothing. |
 
 ## `enable`
 
@@ -222,6 +224,18 @@ Remove exactly the block that enable added.
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `unit` | string | yes | Unit name (or path to its unit.json). |
+
+## `shadow`
+
+CLI: `zig-anything shadow <unit> [--out …] [--log …]`
+
+Write a drop-in shadow module (Python, JS, Ruby): callers get the original's results, the port runs on every call too, and mismatches go to a log. Import it where the code imported the original.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `unit` | string | yes | Unit name (or path to its unit.json). |
+| `out` | string |  | Module path (default: next to the wrapper, <unit>_shadow.py / <unit>.shadow.mjs / <unit>_shadow.rb). |
+| `log` | string |  | Shadow log (default zig-anything/units/<unit>/shadow.log; ZIG_ANYTHING_SHADOW_LOG overrides it at run time). |
 
 ## `go`
 

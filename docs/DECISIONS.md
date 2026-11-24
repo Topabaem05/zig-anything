@@ -207,6 +207,12 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   fallbacks (`--no-check` skips that). `app front-door --library` writes zig/<name>/, a Zig package whose root module
   re-exports every unit's port, and checks that they compile together; the original package keeps its callers
   through the wrappers until the lift.
+* **A4. `shadow`, `--json` everywhere, `package --dry-run`, `setup --no-backup` (2026-11-25).** `shadow <unit>`
+  writes a drop-in module (Python, JS, Ruby) that loads the wrapper and sets shadow mode on it alone (no
+  environment change): callers get the original's results, the port runs on every call, mismatches go to the
+  shadow log. PHP's wrapper has shadow mode through ZIG_ANYTHING_MODE; Go, Java, Kotlin and C have no shadow module
+  yet. Commands without a JSON form of their own take `--json` too: the dispatcher captures their text output and
+  prints `{"schema", "command", "exit", "lines"}`; `fuzz --json` lists the mismatches.
 ## Build settings and memory (2026-11-23)
 
 * **T1. Build settings live in unit.json (`optimize`, `cpu`, `allocator`).** Without values, behavior is the same as

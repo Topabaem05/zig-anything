@@ -252,7 +252,7 @@ fn firstLines(s: []const u8, n: usize) []const u8 {
 // ------------------------------------------------------------ fuzz
 
 pub fn cmdFuzz(ctx: Ctx, args: []const []const u8) !u8 {
-    const a = try unitcmd.parseArgs(ctx, args, &.{ "cases", "seed", "time", "max" }, &.{ "keep", "no-build" });
+    const a = try unitcmd.parseArgs(ctx, args, &.{ "cases", "seed", "time", "max" }, &.{ "keep", "no-build", "json" });
     if (a.positional.len != 1) return error.Usage;
     const lu = try unitcmd.loadUnit(ctx, a.positional[0]);
     const u = lu.unit;
@@ -291,16 +291,19 @@ pub fn cmdFuzz(ctx: Ctx, args: []const []const u8) !u8 {
     }
 
     const max = try a.int(usize, "max", 10);
-    for (found.items[0..@min(max, found.items.len)]) |m| {
+    if (!a.has("json")) for (found.items[0..@min(max, found.items.len)]) |m| {
         try ctx.out.print("MISMATCH {s}({s})\n  original: {s}\n  port:     {s}\n", .{ m.func, std.mem.trim(u8, m.args, "[]"), m.expected, m.actual });
-    }
+    };
     if (a.has("keep") and found.items.len > 0) {
         const cwd = Io.Dir.cwd();
         const old = cwd.readFileAlloc(ctx.io, lu.paths.cases, ctx.arena, .limited(1 << 30)) catch "";
         try cwd.writeFile(ctx.io, .{ .sub_path = lu.paths.cases, .data = try std.mem.concat(ctx.arena, u8, &.{ old, keep.written() }) });
-        try ctx.out.print("kept {d} mismatching cases in {s}\n", .{ found.items.len, lu.paths.cases });
+        if (!a.has("json")) try ctx.out.print("kept {d} mismatching cases in {s}\n", .{ found.items.len, lu.paths.cases });
     }
-    try ctx.out.print("fuzz {s}: {d} cases, {d} mismatches (seed {d})\n", .{ u.name, total, found.items.len, seed });
+    if (a.has("json")) {
+        try std.json.Stringify.value(.{ .schema = "zig-anything/fuzz@1", .unit = u.name, .cases = total, .seed = seed, .kept = a.has("keep") and found.items.len > 0, .mismatches = found.items }, .{}, ctx.out);
+        try ctx.out.writeByte('\n');
+    } else try ctx.out.print("fuzz {s}: {d} cases, {d} mismatches (seed {d})\n", .{ u.name, total, found.items.len, seed });
     return if (found.items.len == 0) 0 else 1;
 }
 

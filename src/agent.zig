@@ -251,7 +251,7 @@ fn editJson(ctx: Ctx, path: []const u8, outer: []const u8, entry: ?std.json.Valu
     }
     try changes.append(ctx.arena, .{ .path = path, .action = action });
     if (dry) return;
-    if (old) |text| try cwd.writeFile(ctx.io, .{ .sub_path = try std.fmt.allocPrint(ctx.arena, "{s}.zig-anything.bak", .{path}), .data = text });
+    if (old) |text| if (!no_backup) try cwd.writeFile(ctx.io, .{ .sub_path = try std.fmt.allocPrint(ctx.arena, "{s}.zig-anything.bak", .{path}), .data = text });
     var aw: Io.Writer.Allocating = .init(ctx.arena);
     try std.json.Stringify.value(root, .{ .whitespace = .indent_2 }, &aw.writer);
     try aw.writer.writeByte('\n');
@@ -280,7 +280,7 @@ fn editToml(ctx: Ctx, path: []const u8, exe: []const u8, remove: bool, dry: bool
     }
     try changes.append(ctx.arena, .{ .path = path, .action = if (remove) "removed [mcp_servers.zig-anything]" else "set [mcp_servers.zig-anything]" });
     if (dry) return;
-    if (old.len > 0) try cwd.writeFile(ctx.io, .{ .sub_path = try std.fmt.allocPrint(ctx.arena, "{s}.zig-anything.bak", .{path}), .data = old });
+    if (old.len > 0 and !no_backup) try cwd.writeFile(ctx.io, .{ .sub_path = try std.fmt.allocPrint(ctx.arena, "{s}.zig-anything.bak", .{path}), .data = old });
     if (std.fs.path.dirname(path)) |d| try cwd.createDirPath(ctx.io, d);
     try cwd.writeFile(ctx.io, .{ .sub_path = path, .data = new });
 }
@@ -309,8 +309,12 @@ fn stringArray(arena: Allocator, items: []const []const u8) !std.json.Value {
     return .{ .array = arr };
 }
 
+/// setup --no-backup: change settings files in place without a .zig-anything.bak copy.
+var no_backup = false;
+
 pub fn cmdSetup(ctx: Ctx, args: []const []const u8) !u8 {
-    const a = try unitcmd.parseArgs(ctx, args, &.{ "agent", "home", "exe" }, &.{ "remove", "dry-run" });
+    const a = try unitcmd.parseArgs(ctx, args, &.{ "agent", "home", "exe" }, &.{ "remove", "dry-run", "no-backup" });
+    no_backup = a.has("no-backup");
     const home = a.get("home") orelse ctx.env.get("HOME") orelse {
         try ctx.err.writeAll("error: HOME is not set; pass --home\n");
         return 2;

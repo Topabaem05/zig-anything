@@ -237,6 +237,13 @@ for name, a, k in calls:
     assert want == got, (name, a, k, want, got)
 print("keyword calls match the original, errors included")
 PYEOF
+"$ZA" shadow kwkit | tail -1
+sed -i.bak 's/return a \* x + b;/return a * x + b + 1;/' zig/kwkit/src/port.zig
+"$ZA" build kwkit >/dev/null
+rm -f zig-anything/units/kwkit/shadow.log
+$PY -c 'import sys; sys.path.insert(0, "."); sys.path.insert(0, "zig/kwkit/python"); import kwkit_shadow as s; assert s.poly(2.0) == 2.0 and s.clamp(500, hi=120) == 120'
+grep -q '"fn":"poly"' zig-anything/units/kwkit/shadow.log
+! grep -q '"fn":"clamp"' zig-anything/units/kwkit/shadow.log
 echo "== stacks: a class (scripts of method calls), objects live in Zig"
 mkdir -p "$WORK/cls" && cd "$WORK/cls"
 cp "$ROOT/tests/fixtures/stacks/stacks.py" .

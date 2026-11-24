@@ -39,6 +39,12 @@ module ZigAnything___UNIT__
     @cfg || refresh_config!
   end
 
+  # For `zig-anything shadow`: this module's mode, without touching ENV.
+  def self.set_mode!(mode, shadow_log = nil)
+    cfg[:mode] = mode
+    cfg[:shadow_log] = shadow_log if shadow_log
+  end
+
   def self.lib_path
     return cfg[:lib] if cfg[:lib]
     ext = RUBY_PLATFORM.include?("darwin") ? "dylib" : "so"
