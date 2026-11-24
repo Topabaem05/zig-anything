@@ -144,6 +144,21 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   dropped. The port gets the same values and errors as through JSON. The ABI stays version 1 (additions only); a
   library without `za_packed_params` gets plain JSON.
 
+* **B6. Python calls the port natively, without JSON (2026-11-24).** zart generates a METH_FASTCALL entry point per
+  function (`za_py_function`) that reads CPython objects straight into the port's Zig types and builds the result
+  objects. The wrapper binds these built-in functions directly into the module and into `install()`ed namespaces
+  while the mode is `new` (`refresh_config()` rebinds them), and it loads the port at import for that. Memory design:
+  `str` and `bytes` arguments are borrowed views of the object's own buffer (no copy; PyO3's `String` copies), lists
+  decode into the per-thread zart arena that each call resets and keeps (no malloc/free per call), and nothing
+  passes through text. The library does not link libpython: the wrapper passes the C-API addresses from
+  `ctypes.pythonapi` (`za_py_init`) and the measured `ob_type` offset. Exactness: an argument that the native entry
+  cannot convert exactly as the JSON path would (bool for int, int subclasses, ints beyond int64, lone surrogates,
+  other types) sends the whole call to the JSON path, so results and errors stay the same; 30,543 of 30,543
+  recorded and random argument sets matched. Functions with struct, enum or `Value` arguments, or `Value`/i128
+  results, keep the JSON path. Native batches (`za_py_batch_*`) decode the items once (text borrowed from the items,
+  which the batch object keeps; the GIL stays held, so nothing frees them during a run), decode the other arguments
+  once per run, and call the function on threads with no JSON; they need const slices and a bool or number result,
+  otherwise the K6 batch is used.
 ## Build settings and memory (2026-11-23)
 
 * **T1. Build settings live in unit.json (`optimize`, `cpu`, `allocator`).** Without values, behavior is the same as

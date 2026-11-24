@@ -61,7 +61,8 @@ safe way to switch it on, and a gate that says when the port is done.
 | Whole HTTP server | any server | two server runs, each request sent | replay against the new server |
 
 Every bridge sits on one C ABI that zart, the small runtime copied into each port, exports:
-`za_call_id`, `za_batch_*` and `za_stats`.
+`za_call_id`, `za_batch_*` and `za_stats`. Python also gets native entry points (`za_py_*`) that read CPython
+objects directly, with text borrowed and no JSON in between.
 
 ## Installation
 

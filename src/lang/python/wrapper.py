@@ -43,6 +43,23 @@ _cfg = {}
 # _fast[0] is True when calls can go straight to the port: mode "new", no
 # kill switch, library loaded.
 _fast = [False]
+# Function index -> native function object (za_py_function): CPython calls
+# it directly, and it converts arguments without JSON.
+_native = {}
+# Function index -> run function of native batches (za_py_batch_function).
+_native_batch = {}
+_py_batch_new = None
+_py_batch_free = None
+# (namespace, name, function index, Python wrapper): where install() and this
+# module bound a ported function. The binding is the native function while
+# _fast[0], else the wrapper (modes old and shadow, kill switch).
+_bindings = []
+
+
+def _rebind():
+    for ns, name, fid, f in _bindings:
+        nf = _native.get(fid) if _fast[0] else None
+        ns[name] = nf if nf is not None else f
 
 
 def refresh_config():
@@ -55,6 +72,7 @@ def refresh_config():
     _cfg["fallback_log"] = env.get("ZIG_ANYTHING_FALLBACK_LOG")
     _cfg["lib"] = env.get("ZIG_ANYTHING_LIB___UNITENV__")
     _fast[0] = _lib is not None and _cfg["mode"] == "new" and not _cfg["off"]
+    _rebind()
 
 
 refresh_config()
@@ -120,8 +138,94 @@ def _load():
                     if m:
                         _scalars[i] = tuple(j for j in range(32) if m >> j & 1)
         _lib = lib
+        if _call_id is not None:
+            try:
+                _load_native()
+            except Exception:  # noqa: BLE001  (the JSON path still works)
+                _native.clear()
         _fast[0] = _cfg["mode"] == "new" and not _cfg["off"]
+        _rebind()
     return _lib
+
+
+# C-API functions for za_py_init, in the order of zart's PyApi table.
+_PY_API = ("PyLong_AsLongLongAndOverflow", "PyLong_FromLongLong", "PyLong_FromUnsignedLongLong",
+           "PyFloat_AsDouble", "PyFloat_FromDouble", "PyUnicode_AsUTF8AndSize", "PyUnicode_FromStringAndSize",
+           "PyBytes_AsStringAndSize", "PyBytes_FromStringAndSize", "PyList_Size", "PyList_GetItem", "PyList_New",
+           "PyList_SetItem", "PyTuple_Size", "PyTuple_GetItem", "PyTuple_New", "PyTuple_SetItem", "PyDict_New",
+           "PyDict_SetItemString", "PyErr_Clear", "PyErr_NoMemory", "Py_IncRef", "Py_DecRef", "PyObject_Vectorcall",
+           "PyCMethod_New")
+
+
+def _type_offset():
+    """Byte offset of ob_type in a PyObject (8 normally, more in free-threaded
+    builds), found by reading objects whose type is known."""
+    c = _za_ctypes
+    for off in (8, 16, 24, 32):
+        if all(c.c_void_p.from_address(id(o) + off).value == id(type(o)) for o in (1.5, "s", [], (), b"")):
+            return off
+    return None
+
+
+def _json_path(fid):
+    def call(*args):
+        return _call_fast(fid, args)
+    return call
+
+
+def _raise_error(name, message):
+    if isinstance(message, bytes):  # the JSON path gives {"$bytes": ...} here
+        message = {"$bytes": _za_b64.b64encode(message).decode("ascii")}
+    raise _exc_type(name)(message)
+
+
+def _load_native():
+    """Native entry points (za_py_init): CPython objects go straight to the
+    port's Zig types. Arguments it cannot convert exactly as JSON would go
+    through the JSON path instead, so results and errors stay the same."""
+    c = _za_ctypes
+    lib = _lib_path()
+    plib = c.PyDLL(lib)  # the same library; PyDLL calls keep the GIL
+    if not hasattr(plib, "za_py_init"):
+        return
+    api = c.pythonapi
+    if not all(hasattr(api, n) for n in _PY_API):
+        return
+    off = _type_offset()
+    if off is None:
+        return
+    vals = [c.cast(getattr(api, n), c.c_void_p).value for n in _PY_API]
+    vals += [id(int), id(float), id(str), id(bytes), id(list), id(tuple), id(None), id(True), id(False), off]
+    table = (c.c_void_p * len(vals))(*vals)
+    plib.za_py_init.argtypes = [c.c_void_p, c.c_uint32]
+    plib.za_py_init.restype = c.c_uint32
+    if plib.za_py_init(table, len(vals)) != 1:
+        return
+    make = plib.za_py_function
+    make.argtypes = [c.c_uint32, c.py_object]
+    make.restype = c.py_object
+    for i in range(len(FUNCTIONS)):
+        nf = make(i, (_json_path(i), _raise_error))
+        if nf is not None:
+            _native[i] = nf
+    global _py_batch_new, _py_batch_free
+    if BATCHES and hasattr(plib, "za_py_batch_new"):
+        mk = plib.za_py_batch_function
+        mk.argtypes = [c.c_uint32, c.py_object]
+        mk.restype = c.py_object
+        for _cls, fn, _p in BATCHES:
+            i = FUNCTIONS.index(fn)
+            _native_batch[i] = mk(i, (_batch_json_path, _raise_error))
+        _py_batch_new = plib.za_py_batch_new
+        _py_batch_new.argtypes = [c.c_uint32, c.c_uint32, c.py_object]
+        _py_batch_new.restype = c.c_size_t
+        _py_batch_free = _lib.za_py_batch_free
+        _py_batch_free.argtypes = [c.c_size_t]
+        _py_batch_free.restype = None
+
+
+def _batch_json_path(batch, *args):
+    return batch._port_json(args)
 
 
 def _same_order(lib):
@@ -455,6 +559,7 @@ class _ZaBatch:
         self.items = list(items)
         self.threads = threads
         self._h = None
+        self._nh = 0
         self._lib = None
         if _cfg["mode"] == "old" or _cfg["off"]:
             return
@@ -467,6 +572,20 @@ class _ZaBatch:
                 raise
             _log(_cfg["fallback_log"], "%s.%s batch load: %s" % (UNIT, self._fn, e))
             return
+        self._lib = lib
+        fid = FUNCTIONS.index(self._fn)
+        run = _native_batch.get(fid)
+        if run is not None:
+            # Items decoded once into the port's types; text items stay
+            # borrowed from self.items, which this object keeps.
+            self._nh = _py_batch_new(fid, self._param, self.items)
+            if self._nh:
+                self._nrun = run
+                return
+        self._json_handle()
+
+    def _json_handle(self):
+        lib = self._lib
         fid = FUNCTIONS.index(self._fn)
         p = _pack(self.items) if self._param in _scalars.get(fid, ()) else None
         if p is not None:
@@ -494,6 +613,13 @@ class _ZaBatch:
         return [f(*before, x, *after) for x in self.items]
 
     def _port(self, args):
+        if self._nh:
+            return self._nrun(self._nh, self.threads, self, *args)
+        return self._port_json(args)
+
+    def _port_json(self, args):
+        if self._h is None:
+            self._json_handle()
         lib = self._lib
         payload = _encode_args(args)
         b = getattr(_tls, "f", None)
@@ -525,7 +651,9 @@ class _ZaBatch:
         raise _exc_type(v["type"])(v["message"])
 
     def run(self, *args):
-        if self._h is None:
+        if self._nh and _fast[0]:
+            return self._nrun(self._nh, self.threads, self, *args)
+        if self._h is None and not self._nh:
             return self._loop(args)
         if _cfg["mode"] == "shadow":
             try:
@@ -545,6 +673,9 @@ class _ZaBatch:
         return self._port(args)
 
     def close(self):
+        if self._nh:
+            _py_batch_free(self._nh)
+            self._nh = 0
         if self._h is not None:
             self._lib.za_batch_free(self._h)
             self._h = None
@@ -572,12 +703,21 @@ def install(namespace):
     globals) and adds the batch classes."""
     for name in FUNCTIONS:
         if name in namespace:
-            namespace[name] = _make(name, namespace[name])
+            _bindings.append((namespace, name, FUNCTIONS.index(name), _make(name, namespace[name])))
+    _rebind()
     for cls_name, _fn, _p in BATCHES:
         namespace[cls_name] = globals()[cls_name]
 
 
 for _za_name in FUNCTIONS:
-    globals()[_za_name] = _make(_za_name, None)
+    _bindings.append((globals(), _za_name, FUNCTIONS.index(_za_name), _make(_za_name, None)))
+_rebind()
+# Mode new: load the port now, so callers get the native functions from
+# the start. A failure here is retried (and logged) at the first call.
+if _cfg["mode"] == "new" and not _cfg["off"]:
+    try:
+        _load()
+    except Exception:  # noqa: BLE001
+        pass
 for _za_b in BATCHES:
     globals()[_za_b[0]] = _batch_class(*_za_b)

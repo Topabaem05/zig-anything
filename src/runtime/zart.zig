@@ -573,6 +573,7 @@ fn scratchState() *Scratch {
 pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
     return struct {
         pub const functions = names;
+        pub const PortType = Port;
         pub const packed_masks: [names.len]u32 = blk: {
             var m: [names.len]u32 = undefined;
             for (names, 0..) |n, i| m[i] = argMask(@field(Port, n), takesPacked);
@@ -776,6 +777,577 @@ pub fn exportAbi(comptime D: type) void {
     @export(&S.version, .{ .name = "za_abi_version" });
     @export(&pinExport, .{ .name = "za_pin" });
     exportBatch(D);
+    if (comptime !builtin.cpu.arch.isWasm()) exportPython(D);
+}
+
+// ------------------------------------------------------------ CPython entry points
+
+/// A CPython object. zart reads only its type pointer (at py.type_offset).
+const PyObject = opaque {};
+
+/// CPython C-API functions and objects. The Python wrapper fills this table
+/// with ctypes.pythonapi addresses (za_py_init), so the library does not
+/// link against libpython and still loads in any host.
+const PyApi = extern struct {
+    long_as_ll: *const fn (*PyObject, *c_int) callconv(.c) c_longlong,
+    long_from_ll: *const fn (c_longlong) callconv(.c) ?*PyObject,
+    long_from_ull: *const fn (c_ulonglong) callconv(.c) ?*PyObject,
+    float_as_double: *const fn (*PyObject) callconv(.c) f64,
+    float_from_double: *const fn (f64) callconv(.c) ?*PyObject,
+    unicode_as_utf8: *const fn (*PyObject, *isize) callconv(.c) ?[*]const u8,
+    unicode_from: *const fn ([*]const u8, isize) callconv(.c) ?*PyObject,
+    bytes_as: *const fn (*PyObject, *[*]u8, *isize) callconv(.c) c_int,
+    bytes_from: *const fn ([*]const u8, isize) callconv(.c) ?*PyObject,
+    list_size: *const fn (*PyObject) callconv(.c) isize,
+    list_get: *const fn (*PyObject, isize) callconv(.c) ?*PyObject,
+    list_new: *const fn (isize) callconv(.c) ?*PyObject,
+    list_set: *const fn (*PyObject, isize, *PyObject) callconv(.c) c_int,
+    tuple_size: *const fn (*PyObject) callconv(.c) isize,
+    tuple_get: *const fn (*PyObject, isize) callconv(.c) ?*PyObject,
+    tuple_new: *const fn (isize) callconv(.c) ?*PyObject,
+    tuple_set: *const fn (*PyObject, isize, *PyObject) callconv(.c) c_int,
+    dict_new: *const fn () callconv(.c) ?*PyObject,
+    dict_set_str: *const fn (*PyObject, [*:0]const u8, *PyObject) callconv(.c) c_int,
+    err_clear: *const fn () callconv(.c) void,
+    err_no_memory: *const fn () callconv(.c) ?*PyObject,
+    incref: *const fn (*PyObject) callconv(.c) void,
+    decref: *const fn (*PyObject) callconv(.c) void,
+    vectorcall: *const fn (*PyObject, [*]const *PyObject, usize, ?*PyObject) callconv(.c) ?*PyObject,
+    cmethod_new: *const fn (*PyMethodDef, ?*PyObject, ?*PyObject, ?*PyObject) callconv(.c) ?*PyObject,
+    t_int: *PyObject,
+    t_float: *PyObject,
+    t_str: *PyObject,
+    t_bytes: *PyObject,
+    t_list: *PyObject,
+    t_tuple: *PyObject,
+    none: *PyObject,
+    true_: *PyObject,
+    false_: *PyObject,
+    type_offset: usize,
+};
+
+const PyMethodDef = extern struct {
+    name: [*:0]const u8,
+    meth: *const anyopaque,
+    flags: c_int,
+    doc: ?[*:0]const u8,
+};
+
+const METH_FASTCALL: c_int = 0x0080;
+
+var py: PyApi = undefined;
+var py_ready = false;
+
+fn pyType(o: *PyObject) *PyObject {
+    return @as(*const *PyObject, @ptrFromInt(@intFromPtr(o) + py.type_offset)).*;
+}
+
+/// Argument types the native entry decodes itself. Others make the whole
+/// function use the JSON path.
+fn pyArgOk(comptime T: type) bool {
+    if (T == Bytes) return true;
+    if (T == Value or hasHook(T, "zartDecode")) return false;
+    return switch (@typeInfo(T)) {
+        .bool, .int, .float => true,
+        .optional => |o| pyArgOk(o.child),
+        .pointer => |p| p.size == .slice and (p.child == u8 or pyArgOk(p.child)),
+        else => false,
+    };
+}
+
+/// Result types the native entry builds itself.
+fn pyRetOk(comptime T: type) bool {
+    if (T == Bytes) return true;
+    if (T == Value or hasHook(T, "zartEncode")) return false;
+    return switch (@typeInfo(T)) {
+        .void, .bool, .float => true,
+        .int => |i| i.bits <= 64,
+        .optional => |o| pyRetOk(o.child),
+        .pointer => |p| p.size == .slice and (p.child == u8 or pyRetOk(p.child)),
+        .@"struct" => |st| blk: {
+            for (st.field_types) |ft| if (!pyRetOk(ft)) break :blk false;
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
+fn pyNative(comptime f: anytype) bool {
+    const info = @typeInfo(@TypeOf(f)).@"fn";
+    const first = if (info.param_types.len > 0 and info.param_types[0].? == Allocator) 1 else 0;
+    for (info.param_types[first..]) |p| if (!pyArgOk(p.?)) return false;
+    const R = info.return_type.?;
+    return pyRetOk(if (@typeInfo(R) == .error_union) @typeInfo(R).error_union.payload else R);
+}
+
+const PyDecodeError = error{ Unsupported, OutOfMemory };
+
+/// Decodes a Python object exactly as the JSON path would, or returns
+/// Unsupported for anything else (then the JSON path handles the call).
+/// Text and bytes are borrowed views of the object's own buffer: valid
+/// while the call runs, with no copy.
+fn pyDecode(comptime T: type, arena: Allocator, o: *PyObject) PyDecodeError!T {
+    if (T == Bytes) {
+        if (pyType(o) != py.t_bytes) return error.Unsupported;
+        var ptr: [*]u8 = undefined;
+        var len: isize = 0;
+        if (py.bytes_as(o, &ptr, &len) != 0) {
+            py.err_clear();
+            return error.Unsupported;
+        }
+        return .{ .data = ptr[0..@intCast(len)] };
+    }
+    switch (@typeInfo(T)) {
+        .bool => return if (o == py.true_) true else if (o == py.false_) false else error.Unsupported,
+        .int => {
+            if (pyType(o) != py.t_int) return error.Unsupported;
+            var ovf: c_int = 0;
+            const v = py.long_as_ll(o, &ovf);
+            if (ovf != 0) return error.Unsupported;
+            return std.math.cast(T, v) orelse error.Unsupported;
+        },
+        .float => {
+            const t = pyType(o);
+            if (t == py.t_float) return @floatCast(py.float_as_double(o));
+            if (t != py.t_int) return error.Unsupported;
+            var ovf: c_int = 0;
+            const v = py.long_as_ll(o, &ovf);
+            if (ovf != 0) return error.Unsupported;
+            return @floatFromInt(v);
+        },
+        .optional => |opt| return if (o == py.none) null else try pyDecode(opt.child, arena, o),
+        .pointer => |p| {
+            const t = pyType(o);
+            if (p.child == u8) {
+                if (t != py.t_str) return error.Unsupported;
+                var len: isize = 0;
+                const ptr = py.unicode_as_utf8(o, &len) orelse {
+                    py.err_clear(); // lone surrogates: the JSON path decides
+                    return error.Unsupported;
+                };
+                return ptr[0..@intCast(len)];
+            }
+            const is_list = t == py.t_list;
+            if (!is_list and t != py.t_tuple) return error.Unsupported;
+            const n: usize = @intCast(if (is_list) py.list_size(o) else py.tuple_size(o));
+            const out = try arena.alloc(p.child, n);
+            for (out, 0..) |*x, i| {
+                const item = (if (is_list) py.list_get(o, @intCast(i)) else py.tuple_get(o, @intCast(i))) orelse return error.Unsupported;
+                x.* = try pyDecode(p.child, arena, item);
+            }
+            return out;
+        },
+        else => comptime unreachable,
+    }
+}
+
+fn pyNone() *PyObject {
+    py.incref(py.none);
+    return py.none;
+}
+
+/// Builds the Python object the JSON path would give the caller. Null when
+/// CPython ran out of memory (its exception is set).
+fn pyEncode(value: anytype) ?*PyObject {
+    const T = @TypeOf(value);
+    if (T == Bytes) return py.bytes_from(value.data.ptr, @intCast(value.data.len));
+    switch (@typeInfo(T)) {
+        .void => return pyNone(),
+        .bool => {
+            const o = if (value) py.true_ else py.false_;
+            py.incref(o);
+            return o;
+        },
+        .int => |i| return if (i.signedness == .signed or i.bits < 64) py.long_from_ll(@intCast(value)) else py.long_from_ull(value),
+        .float => return py.float_from_double(@floatCast(value)),
+        .optional => return if (value) |v| pyEncode(v) else pyNone(),
+        .pointer => |p| {
+            if (p.child == u8) {
+                // Not UTF-8: bytes, as writeString's $bytes would give.
+                if (!std.unicode.utf8ValidateSlice(value)) return py.bytes_from(value.ptr, @intCast(value.len));
+                return py.unicode_from(value.ptr, @intCast(value.len));
+            }
+            const list = py.list_new(@intCast(value.len)) orelse return null;
+            for (value, 0..) |x, i| {
+                const item = pyEncode(x) orelse {
+                    py.decref(list);
+                    return null;
+                };
+                _ = py.list_set(list, @intCast(i), item); // steals item
+            }
+            return list;
+        },
+        .@"struct" => |st| {
+            if (st.is_tuple) {
+                const tup = py.tuple_new(st.field_names.len) orelse return null;
+                inline for (st.field_names, 0..) |name, i| {
+                    const item = pyEncode(@field(value, name)) orelse {
+                        py.decref(tup);
+                        return null;
+                    };
+                    _ = py.tuple_set(tup, i, item);
+                }
+                return tup;
+            }
+            const d = py.dict_new() orelse return null;
+            inline for (st.field_names) |name| {
+                const item = pyEncode(@field(value, name)) orelse {
+                    py.decref(d);
+                    return null;
+                };
+                const rc = py.dict_set_str(d, name, item);
+                py.decref(item);
+                if (rc != 0) {
+                    py.decref(d);
+                    return null;
+                }
+            }
+            return d;
+        },
+        else => comptime unreachable,
+    }
+}
+
+/// `self` of every native function: a tuple (json_path, raise_error) from
+/// the wrapper.
+fn pyFallback(self: *PyObject, args: [*]const *PyObject, nargs: isize) ?*PyObject {
+    const json_path = py.tuple_get(self, 0) orelse return null;
+    return py.vectorcall(json_path, args, @intCast(nargs), null);
+}
+
+fn pyRaise(self: *PyObject, name: []const u8, msg: []const u8) ?*PyObject {
+    const raiser = py.tuple_get(self, 1) orelse return null;
+    const n = py.unicode_from(name.ptr, @intCast(name.len)) orelse return null;
+    defer py.decref(n);
+    const m = (if (std.unicode.utf8ValidateSlice(msg)) py.unicode_from(msg.ptr, @intCast(msg.len)) else py.bytes_from(msg.ptr, @intCast(msg.len))) orelse return null;
+    defer py.decref(m);
+    const argv = [_]*PyObject{ n, m };
+    const r = py.vectorcall(raiser, &argv, 2, null) orelse return null;
+    py.decref(r); // raise_error always raises; a return is a bug in it
+    return null;
+}
+
+/// The METH_FASTCALL entry point of function `k` of D.
+fn PyEntry(comptime D: type, comptime k: usize) type {
+    return struct {
+        const f = @field(D.PortType, D.functions[k]);
+        const name_z: [:0]const u8 = (D.functions[k] ++ "\x00")[0..D.functions[k].len :0];
+        var def: PyMethodDef = .{ .name = name_z.ptr, .meth = @ptrCast(&call), .flags = METH_FASTCALL, .doc = null };
+
+        fn call(self: ?*PyObject, args: [*]const *PyObject, nargs: isize) callconv(.c) ?*PyObject {
+            const me = self orelse return null;
+            const info = @typeInfo(@TypeOf(f)).@"fn";
+            const takes_alloc = info.param_types.len > 0 and info.param_types[0].? == Allocator;
+            const first = if (takes_alloc) 1 else 0;
+            if (nargs != info.param_types.len - first) return pyFallback(me, args, nargs);
+            const s = scratchState();
+            _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
+            const arena = s.arena.allocator();
+            var call_args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
+            inline for (info.param_types, 0..) |p, i| {
+                if (takes_alloc and i == 0) {
+                    call_args[0] = arena;
+                } else {
+                    call_args[i] = pyDecode(p.?, arena, args[i - first]) catch |e| switch (e) {
+                        error.Unsupported => return pyFallback(me, args, nargs),
+                        error.OutOfMemory => return py.err_no_memory(),
+                    };
+                }
+            }
+            _ = statAdd(&stats.calls, 1);
+            if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
+            msg_len = 0;
+            const R = info.return_type.?;
+            const result = if (@typeInfo(R) == .error_union)
+                @call(.auto, f, call_args) catch |err| return pyRaise(me, @errorName(err), msg_buf[0..msg_len])
+            else
+                @call(.auto, f, call_args);
+            return pyEncode(result);
+        }
+    };
+}
+
+/// Native batch: items decoded once into the batched parameter's Zig type
+/// (text borrowed from the item objects, which the wrapper keeps alive).
+const NativeBatch = struct {
+    fn_id: u32,
+    param: u32,
+    mem: std.heap.ArenaAllocator,
+    run_mem: std.heap.ArenaAllocator,
+    items: *const anyopaque,
+    len: usize,
+};
+
+/// No mutable slice anywhere in T: decoded values can be shared by calls.
+fn constSlices(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .optional => |o| constSlices(o.child),
+        .pointer => |p| p.attrs.@"const" and constSlices(p.child),
+        else => true,
+    };
+}
+
+fn Payload(comptime f: anytype) type {
+    const R = @typeInfo(@TypeOf(f)).@"fn".return_type.?;
+    return if (@typeInfo(R) == .error_union) @typeInfo(R).error_union.payload else R;
+}
+
+/// A native batch over argument `pi` of `f`: native arguments, no mutable
+/// slices (items and other arguments are shared by the calls), and a bool
+/// or number result (kept without memory between the calls).
+fn pyBatchOk(comptime f: anytype, comptime pi: usize) bool {
+    if (!pyNative(f)) return false;
+    const info = @typeInfo(@TypeOf(f)).@"fn";
+    const first = if (info.param_types.len > 0 and info.param_types[0].? == Allocator) 1 else 0;
+    if (pi >= info.param_types.len - first) return false;
+    for (info.param_types[first..]) |p| if (!constSlices(p.?)) return false;
+    return switch (@typeInfo(Payload(f))) {
+        .bool, .float => true,
+        .int => |i| i.bits <= 64,
+        else => false,
+    };
+}
+
+fn PyBatch(comptime D: type, comptime k: usize, comptime pi: usize) type {
+    return struct {
+        const f = @field(D.PortType, D.functions[k]);
+        const info = @typeInfo(@TypeOf(f)).@"fn";
+        const takes_alloc = info.param_types.len > 0 and info.param_types[0].? == Allocator;
+        const first = if (takes_alloc) 1 else 0;
+        const Item = info.param_types[first + pi].?;
+        const R = Payload(f);
+        const Args = std.meta.ArgsTuple(@TypeOf(f));
+
+        /// Decodes every item, or returns false (the JSON batch is used).
+        fn fill(st: *NativeBatch, list: *PyObject) PyDecodeError!bool {
+            if (pyType(list) != py.t_list) return false;
+            const n: usize = @intCast(py.list_size(list));
+            const ma = st.mem.allocator();
+            const items = try ma.alloc(Item, n);
+            for (items, 0..) |*x, i| {
+                x.* = pyDecode(Item, ma, py.list_get(list, @intCast(i)).?) catch |e| switch (e) {
+                    error.Unsupported => return false,
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
+            }
+            st.items = @ptrCast(items.ptr);
+            st.len = n;
+            return true;
+        }
+
+        const Chunk2 = struct {
+            lo: usize,
+            hi: usize,
+            template: *const Args,
+            items: []const Item,
+            results: []R,
+            first_err: *usize,
+            err_index: usize = no_error,
+            err_name: []const u8 = &.{},
+            err_msg: [1024]u8 = undefined,
+            err_len: usize = 0,
+        };
+
+        fn runRange(c: *Chunk2) void {
+            var call_args = c.template.*;
+            var i = c.lo;
+            var calls: u64 = 0;
+            defer _ = statAdd(&stats.calls, calls);
+            while (i < c.hi) : (i += 1) {
+                if (i > @atomicLoad(usize, c.first_err, .monotonic)) break;
+                const s = scratchState();
+                _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
+                if (takes_alloc) call_args[0] = s.arena.allocator();
+                call_args[first + pi] = c.items[i];
+                if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
+                msg_len = 0;
+                calls += 1;
+                if (@typeInfo(info.return_type.?) == .error_union) {
+                    c.results[i] = @call(.auto, f, call_args) catch |err| {
+                        c.err_index = i;
+                        c.err_name = @errorName(err);
+                        c.err_len = msg_len;
+                        @memcpy(c.err_msg[0..msg_len], msg_buf[0..msg_len]);
+                        _ = @atomicRmw(usize, c.first_err, .Min, i, .monotonic);
+                        return;
+                    };
+                } else c.results[i] = @call(.auto, f, call_args);
+            }
+        }
+
+        fn worker(c: *Chunk2) void {
+            runRange(c);
+            if (scratch) |*sc| {
+                sc.arena.deinit();
+                scratch = null;
+            }
+        }
+
+        /// args: the other arguments (as for a call, without the batched one).
+        fn run(st: *NativeBatch, self: *PyObject, args: [*]const *PyObject, nargs: isize, threads: u32) ?*PyObject {
+            const nparams = info.param_types.len - first;
+            // args[0] is the batch object, for the JSON fallback.
+            if (nargs - 1 != nparams - 1) return pyFallback(self, args, nargs);
+            _ = st.run_mem.reset(.{ .retain_with_limit = scratch_retain });
+            const ra = st.run_mem.allocator();
+            var template: Args = undefined;
+            inline for (info.param_types, 0..) |p, j| {
+                if (takes_alloc and j == 0) continue;
+                if (j == first + pi) continue;
+                const at = if (j - first < pi) j - first else j - first - 1;
+                template[j] = pyDecode(p.?, ra, args[1 + at]) catch |e| switch (e) {
+                    error.Unsupported => return pyFallback(self, args, nargs),
+                    error.OutOfMemory => return py.err_no_memory(),
+                };
+            }
+            const items = @as([*]const Item, @ptrCast(@alignCast(st.items)))[0..st.len];
+            const n = items.len;
+            const results = ra.alloc(R, n) catch return py.err_no_memory();
+            var first_err: usize = no_error;
+            var want: usize = if (threads == 0) (if (can_thread) std.Thread.getCpuCount() catch 1 else 1) else threads;
+            if (!can_thread) want = 1;
+            const probe = if (threads == 0 and want > 1) @min(n, batch_probe) else 0;
+            var workers = @max(1, @min(want, (n - probe) / 16));
+            const chunks = ra.alloc(Chunk2, workers + 1) catch return py.err_no_memory();
+            for (chunks) |*c| c.* = .{ .lo = 0, .hi = probe, .template = &template, .items = items, .results = results, .first_err = &first_err };
+            if (probe > 0) {
+                const t0 = monoNs();
+                runRange(&chunks[0]);
+                const spent = monoNs() -| t0;
+                if (t0 != 0 and n > probe) {
+                    const rest_ns = spent / probe * (n - probe) + spent % probe * (n - probe) / probe;
+                    workers = @max(1, @min(workers, rest_ns / ns_per_worker));
+                }
+            }
+            const rest = chunks[1 .. workers + 1];
+            for (rest, 0..) |*c, w| {
+                c.lo = probe + (n - probe) * w / workers;
+                c.hi = probe + (n - probe) * (w + 1) / workers;
+            }
+            if (comptime can_thread) {
+                const handles = ra.alloc(?std.Thread, workers) catch return py.err_no_memory();
+                @memset(handles, null);
+                for (rest[1..], 1..) |*c, w| handles[w] = std.Thread.spawn(.{}, worker, .{c}) catch null;
+                runRange(&rest[0]);
+                for (rest[1..], 1..) |*c, w| {
+                    if (handles[w]) |h| h.join() else runRange(c);
+                }
+            } else for (rest) |*c| runRange(c);
+            if (first_err != no_error) {
+                for (chunks) |*c| if (c.err_index == first_err) return pyRaise(self, c.err_name, c.err_msg[0..c.err_len]);
+            }
+            const list = py.list_new(@intCast(n)) orelse return null;
+            for (results, 0..) |r, i| {
+                const o = pyEncode(r) orelse {
+                    py.decref(list);
+                    return null;
+                };
+                _ = py.list_set(list, @intCast(i), o);
+            }
+            return list;
+        }
+    };
+}
+
+/// METH_FASTCALL run(handle, threads, batch, *other_args) of function k.
+fn PyBatchEntry(comptime D: type, comptime k: usize) type {
+    return struct {
+        const name_z: [:0]const u8 = (D.functions[k] ++ "_batch\x00")[0 .. D.functions[k].len + 6 :0];
+        var def: PyMethodDef = .{ .name = name_z.ptr, .meth = @ptrCast(&call), .flags = METH_FASTCALL, .doc = null };
+        const nparams = blk: {
+            const info = @typeInfo(@TypeOf(@field(D.PortType, D.functions[k]))).@"fn";
+            break :blk info.param_types.len - @intFromBool(info.param_types.len > 0 and info.param_types[0].? == Allocator);
+        };
+
+        fn call(self: ?*PyObject, args: [*]const *PyObject, nargs: isize) callconv(.c) ?*PyObject {
+            const me = self orelse return null;
+            if (nargs < 3) return null;
+            var ovf: c_int = 0;
+            const h = py.long_as_ll(args[0], &ovf);
+            const threads = py.long_as_ll(args[1], &ovf);
+            if (ovf != 0 or h == 0 or threads < 0) return null;
+            const st: *NativeBatch = @ptrFromInt(@as(usize, @intCast(h)));
+            inline for (0..nparams) |pi| {
+                if (comptime pyBatchOk(@field(D.PortType, D.functions[k]), pi)) {
+                    if (st.param == pi) return PyBatch(D, k, pi).run(st, me, args + 2, nargs - 2, @intCast(@min(threads, std.math.maxInt(u32))));
+                }
+            }
+            return null;
+        }
+    };
+}
+
+fn exportPython(comptime D: type) void {
+    const S = struct {
+        /// Fills the C-API table. Returns 1, or 0 when `n` does not match
+        /// this zart's table (the wrapper then keeps the JSON path).
+        fn init(table: *const PyApi, n: u32) callconv(.c) u32 {
+            if (n * @sizeOf(usize) != @sizeOf(PyApi)) return 0;
+            py = table.*;
+            py_ready = true;
+            return 1;
+        }
+        /// A new function object for function `id` with `self` (see
+        /// pyFallback), or None when the function keeps the JSON path.
+        /// Call with the GIL held (ctypes.PyDLL).
+        fn function(id: u32, self: *PyObject) callconv(.c) ?*PyObject {
+            if (!py_ready) return null;
+            inline for (D.functions, 0..) |n, k| {
+                if (k == id) {
+                    if (comptime !pyNative(@field(D.PortType, n))) return pyNone();
+                    return py.cmethod_new(&PyEntry(D, k).def, self, null, null);
+                }
+            }
+            return pyNone();
+        }
+    };
+    const NB = struct {
+        /// A native batch of function `id` over argument `param` with the
+        /// items of `list`, or 0 (then the wrapper uses za_batch_new).
+        /// Call with the GIL held.
+        fn new(id: u32, param: u32, list: *PyObject) callconv(.c) usize {
+            if (!py_ready) return 0;
+            inline for (D.functions, 0..) |n, k| {
+                if (k == id) {
+                    const f = @field(D.PortType, n);
+                    const np = @typeInfo(@TypeOf(f)).@"fn".param_types.len;
+                    inline for (0..np) |pi| {
+                        if (comptime pyBatchOk(f, pi)) if (pi == param) {
+                            const st = allocator.create(NativeBatch) catch return 0;
+                            st.* = .{ .fn_id = id, .param = param, .mem = .init(allocator), .run_mem = .init(allocator), .items = undefined, .len = 0 };
+                            const ok = PyBatch(D, k, pi).fill(st, list) catch false;
+                            if (!ok) {
+                                free(@intFromPtr(st));
+                                return 0;
+                            }
+                            return @intFromPtr(st);
+                        };
+                    }
+                }
+            }
+            return 0;
+        }
+        fn free(h: usize) callconv(.c) void {
+            if (h == 0) return;
+            const st: *NativeBatch = @ptrFromInt(h);
+            st.mem.deinit();
+            st.run_mem.deinit();
+            allocator.destroy(st);
+        }
+        /// The run function of function `id`'s native batches, or None.
+        fn function(id: u32, self: *PyObject) callconv(.c) ?*PyObject {
+            if (!py_ready) return null;
+            inline for (D.functions, 0..) |_, k| {
+                if (k == id) return py.cmethod_new(&PyBatchEntry(D, k).def, self, null, null);
+            }
+            return pyNone();
+        }
+    };
+    @export(&S.init, .{ .name = "za_py_init" });
+    @export(&S.function, .{ .name = "za_py_function" });
+    @export(&NB.new, .{ .name = "za_py_batch_new" });
+    @export(&NB.free, .{ .name = "za_py_batch_free" });
+    @export(&NB.function, .{ .name = "za_py_batch_function" });
 }
 
 // ------------------------------------------------------------ clock and random

@@ -57,11 +57,11 @@ In every language, the suite checks that a mutation (one bug added on purpose) s
 * The recording is the limit of the proof. Inputs that the generator and `--inputs` do not reach are not checked.
 * JSON bridge cost per call (in this container: Python about 2–4 µs, JS about 1.5 µs, Ruby about 3–5 µs,
   Go about 3 µs). A function that takes a few hundred ns does not get faster when ported. `bench` gives this verdict.
-  Python numeric lists go packed (DECISIONS B5). On Apple M5 Pro, with rust-anything's `words.py` (`mean`, `chunk`),
-  `mean` of 100,000 floats takes 1.5 ms (28 ms before; rust-anything's PyO3 port: 0.57 ms) and `chunk` of 100,000 ints
-  6.3 ms (23 ms before; PyO3: 2.7 ms). A `PageCountBatch` run over 200,000 items takes 3.1–3.6 ms (22 ms before;
-  PyO3: 2.4–3 ms), and creating it 3.4 ms (PyO3: 1.1 ms). Nested list results still go through `json.loads`, and a
-  scalar call still costs about 1.1 µs (PyO3: about 30 ns).
+  Python units call the port natively (DECISIONS B6) and no longer pay this. Against rust-anything's PyO3 port of
+  `words.py` on Apple M5 Pro (2026-11-24): `page_count` 27 ns per call (PyO3: 36 ns), `mean` of 1,000 floats 2.9 µs
+  (6.1 µs), of 100,000 floats 0.31 ms (0.65 ms), `chunk` of 100,000 ints 2.0 ms (3.2–3.7 ms), working-set growth
+  6.0 MiB (7.6 MiB). `PageCountBatch` over 200,000 items: created in 0.71 ms (1.05 ms), run in 2.2 ms (2.2 ms),
+  16 MiB (16 MiB). Not measured: text-heavy functions, Linux, Windows, free-threaded CPython.
 * C: pointer+length buffers, output arguments and structs are not supported (reported as risks).
 * JS: wasm32 only, no N-API path. `export const` functions cannot be enabled.
 * Go float code: on arm64 (also ppc64, riscv64, s390x) Go fuses `x*y+z` into one FMA, and pure-Go
