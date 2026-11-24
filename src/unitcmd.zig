@@ -419,13 +419,35 @@ pub fn buildRequests(ctx: Ctx, u: Unit, count: usize, seed: u64, inputs_path: ?[
 }
 
 pub fn cmdRecord(ctx: Ctx, args: []const []const u8) !u8 {
-    const a = try parseArgs(ctx, args, &.{ "count", "seed", "inputs" }, &.{});
+    const fromtests = @import("fromtests.zig");
+    const split = fromtests.splitDashDash(args);
+    const a = try parseArgs(ctx, split.opts, &.{ "count", "seed", "inputs" }, &.{"from-tests"});
     const lu = try loadUnit(ctx, try needUnit(ctx, a));
     var u = lu.unit;
     u.count = try a.int(u32, "count", u.count);
     u.seed = try a.int(u64, "seed", u.seed);
 
-    const req = try buildRequests(ctx, u, u.count, u.seed, a.get("inputs"));
+    var inputs_path = a.get("inputs");
+    if (a.has("from-tests")) {
+        const command = split.command orelse {
+            try ctx.err.writeAll("error: give the test command after `--`: record <unit> --from-tests -- python3 -m pytest\n");
+            return error.Usage;
+        };
+        if (command.len == 0) return error.Usage;
+        const traced = try fromtests.trace(ctx, u, lu.lang, command);
+        const n = std.mem.count(u8, traced, "\n");
+        try ctx.out.print("traced {d} distinct call(s) of {s} from `{s}`\n", .{ n, u.name, try std.mem.join(ctx.arena, " ", command) });
+        // Traced calls join any --inputs file.
+        const extra = if (inputs_path) |p| Io.Dir.cwd().readFileAlloc(ctx.io, p, ctx.arena, .limited(256 << 20)) catch "" else "";
+        const merged = try std.fs.path.join(ctx.arena, &.{ lu.paths.dir, "from-tests.jsonl" });
+        try Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = merged, .data = try std.mem.concat(ctx.arena, u8, &.{ extra, if (extra.len > 0 and extra[extra.len - 1] != '\n') "\n" else "", traced }) });
+        inputs_path = merged;
+    } else if (split.command != null) {
+        try ctx.err.writeAll("error: a command after `--` needs --from-tests\n");
+        return error.Usage;
+    }
+
+    const req = try buildRequests(ctx, u, u.count, u.seed, inputs_path);
     const env: []const [2][]const u8 = &.{.{ "ZIG_ANYTHING_IMPORTING", "1" }};
     const run1 = try runDriver(ctx, lu.lang, u, lu.paths.unit_json, "original", req.text, req.funcs.len, env);
     const run2 = try runDriver(ctx, lu.lang, u, lu.paths.unit_json, "original", req.text, req.funcs.len, env);

@@ -18,6 +18,19 @@ expect_fail "$ZA" diff jskit
 cp "$ROOT/tests/fixtures/jskit/port.zig" zig/jskit/src/port.zig
 "$ZA" diff jskit
 test -f zig/jskit/zig-out/bin/za_jskit.wasm
+echo "-- record --from-tests: calls made by node --test become cases"
+cat > jskit.test.mjs <<'JSEOF'
+import { test } from "node:test";
+import assert from "node:assert";
+import { words, safeDiv } from "./jskit.ts";
+test("words", () => { assert.deepStrictEqual(words("  from   tests "), ["from", "tests"]); });
+test("div", () => { assert.throws(() => safeDiv(1, 0)); });
+JSEOF
+"$ZA" record jskit --from-tests -- node --experimental-strip-types --no-warnings --test jskit.test.mjs > ft.txt 2>&1
+grep -q "traced 2 distinct call(s) of jskit" ft.txt
+grep -q '{"fn":"words","args":\["  from   tests "\],"ok":\["from","tests"\]}' zig-anything/units/jskit/cases.jsonl
+grep -q '{"fn":"safeDiv","args":\[1.0,0.0\],"err":' zig-anything/units/jskit/cases.jsonl
+"$ZA" diff jskit | tail -1
 echo "-- profile: Node CPU profile finds words in the hot loop"
 cat > app.mjs <<'JSEOF'
 import { words } from "./jskit.ts";

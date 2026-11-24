@@ -31,6 +31,26 @@ expect_fail "$ZA" diff shellwords
 cp "$ROOT/tests/fixtures/shellwords/port.zig" zig/shellwords/src/port.zig
 "$ZA" diff shellwords
 "$ZA" gate shellwords
+echo "-- record --from-tests: calls made by a minitest suite become cases"
+cat > test_shellwords.rb <<'RBEOF'
+require "minitest/autorun"
+require_relative "shellwords"
+
+class TestShellwords < Minitest::Test
+  def test_escape
+    assert_equal "from\\ tests", Shellwords.shellescape("from tests")
+  end
+
+  def test_split
+    assert_raises(ArgumentError) { Shellwords.shellsplit("unclosed 'quote") }
+  end
+end
+RBEOF
+"$ZA" record shellwords --inputs "$ROOT/tests/fixtures/shellwords/inputs.jsonl" --from-tests -- ruby test_shellwords.rb > ft.txt 2>&1
+grep -q "traced 2 distinct call(s) of shellwords" ft.txt
+grep -q '{"fn":"shellescape","args":\["from tests"\],"ok":' zig-anything/units/shellwords/cases.jsonl
+grep -q '{"fn":"shellsplit","args":\["unclosed '"'"'quote"\],"err":' zig-anything/units/shellwords/cases.jsonl
+"$ZA" diff shellwords | tail -1
 echo "-- profile: the Ruby tracer counts shellescape calls and says to batch it"
 printf 'require_relative "shellwords"\ndef run(xs) = xs.map { |s| Shellwords.shellescape(s) }\nputs run(Array.new(20000) { |i| "it is #{i} $HOME" }).size\n' > app.rb
 "$ZA" profile -- ruby app.rb > prof.txt

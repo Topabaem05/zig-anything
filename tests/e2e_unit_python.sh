@@ -102,6 +102,32 @@ cp "$ROOT/tests/fixtures/textkit/textkit.py" .
 "$ZA" record textkit
 cp "$ROOT/tests/fixtures/textkit/port.zig" zig/textkit/src/port.zig
 "$ZA" diff textkit
+echo "-- record --from-tests: calls made by the project's own tests become cases"
+cat > test_textkit.py <<'PYEOF'
+import unittest
+import textkit
+from textkit import slug, split_words
+
+
+class T(unittest.TestCase):
+    def test_slug(self):
+        self.assertEqual(slug("Tëst  Suite, 2024!"), "t-st-suite-2024")
+        self.assertEqual(textkit.slug(s="--From--Tests--"), "from-tests")
+
+    def test_split(self):
+        self.assertEqual(split_words("one two three", limit=2), ["one", "two"])
+        with self.assertRaises(ValueError):
+            split_words("x", -7)
+
+
+if __name__ == "__main__":
+    unittest.main()
+PYEOF
+"$ZA" record textkit --from-tests -- $PY -m unittest -q test_textkit > ft.txt 2>&1
+grep -q "traced 4 distinct call(s) of textkit" ft.txt
+grep -q '{"fn":"slug","args":\["--From--Tests--"\],"ok":"from-tests"}' zig-anything/units/textkit/cases.jsonl
+grep -q '{"fn":"split_words","args":\["x",-7\],"err":' zig-anything/units/textkit/cases.jsonl
+"$ZA" diff textkit | tail -1
 echo "-- profile: finds slug in the hot loop and says to batch it"
 cat > app.py <<'PYEOF'
 from textkit import slug, vowels

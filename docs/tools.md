@@ -43,7 +43,7 @@ Regenerate bridge.zig, zart.zig and the wrapper from unit.json (port.zig untouch
 
 ## `record`
 
-CLI: `zig-anything record <unit> [--count …] [--seed …] [--inputs …]`
+CLI: `zig-anything record <unit> [--count …] [--seed …] [--inputs …] [--from-tests] -- <command…>`
 
 Run the original on generated edge cases (and optional inputs) twice and save the outcomes to cases.jsonl. Cases that differ between the runs are marked flaky.
 
@@ -53,6 +53,8 @@ Run the original on generated edge cases (and optional inputs) twice and save th
 | `count` | integer |  | Generated cases per function (default 200). |
 | `seed` | integer |  | Generator seed (default 1). |
 | `inputs` | string |  | Extra inputs: JSONL with {"fn": name, "args": [...]} per line. |
+| `from_tests` | boolean |  | Run the project's own test command (Python, Ruby, JS) with a tracer and add every distinct call of a ported function as an input. |
+| `command` | string[] |  | With from_tests: the test command, e.g. ["python3", "-m", "pytest"]. |
 
 ## `build`
 

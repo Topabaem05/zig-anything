@@ -39,6 +39,7 @@ const usage =
     \\  zig-anything refresh <unit> [--batch FN:PARAM]...
     \\                                                  regenerate bridge, runtime and wrapper; --batch adds batch classes
     \\  zig-anything record <unit> [--count N] [--seed S] [--inputs FILE]
+    \\                    [--from-tests -- <test command>]   also record the calls the project's tests make
     \\  zig-anything build <unit> [--optimize MODE] [--cpu C]
     \\  zig-anything diff <unit> [--float-tolerance X] [--ignore-key-order] [--messages] [--json]
     \\  zig-anything enable <unit> [--force]            route callers to the port (Python, JS, Ruby)
@@ -371,6 +372,7 @@ test {
     _ = @import("map.zig");
     _ = @import("profile.zig");
     _ = @import("effects.zig");
+    _ = @import("fromtests.zig");
     _ = @import("tools.zig");
     _ = @import("mcp.zig");
     _ = @import("agent.zig");
