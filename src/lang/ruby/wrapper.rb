@@ -17,6 +17,10 @@ module ZigAnything___UNIT__
   BATCHES = __BATCHES__
   TARGET = "__MODULE__"
   LIB_DIR = File.expand_path(__LIB_DIR_REL__, __dir__)
+  # Fiddle before Ruby 3.0 (macOS system Ruby 2.6) has no fixed-width types.
+  # C int is 32 bits on every target, and a negative type means unsigned.
+  I32 = defined?(Fiddle::TYPE_INT32_T) ? Fiddle::TYPE_INT32_T : Fiddle::TYPE_INT
+  U32 = defined?(Fiddle::TYPE_UINT32_T) ? Fiddle::TYPE_UINT32_T : -Fiddle::TYPE_INT
 
   # Environment, read when the wrapper loads; call refresh_config! after
   # changing it at run time.
@@ -44,7 +48,7 @@ module ZigAnything___UNIT__
   def self.load!
     @fns ||= begin
       lib = Fiddle.dlopen(lib_path)
-      v = Fiddle::Function.new(lib["za_abi_version"], [], Fiddle::TYPE_UINT32_T).call
+      v = Fiddle::Function.new(lib["za_abi_version"], [], U32).call
       raise LoadError, "zig-anything: unsupported ABI version #{v}" unless v == 1
       fns = {
         call: Fiddle::Function.new(lib["za_call"], [Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T, Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T, Fiddle::TYPE_VOIDP], Fiddle::TYPE_VOIDP),
@@ -52,13 +56,13 @@ module ZigAnything___UNIT__
       }
       id = (lib["za_call_id"] rescue nil)
       if id && same_order?(lib)
-        u32 = Fiddle::TYPE_UINT32_T
-        fns[:id] = Fiddle::Function.new(id, [u32, Fiddle::TYPE_VOIDP, u32, Fiddle::TYPE_VOIDP, u32], Fiddle::TYPE_INT32_T)
+        u32 = U32
+        fns[:id] = Fiddle::Function.new(id, [u32, Fiddle::TYPE_VOIDP, u32, Fiddle::TYPE_VOIDP, u32], I32)
         fns[:fetch] = Fiddle::Function.new(lib["za_fetch_tagged"], [Fiddle::TYPE_VOIDP, u32], u32)
         if (bn = (lib["za_batch_new"] rescue nil))
           up = Fiddle::TYPE_UINTPTR_T
           fns[:batch_new] = Fiddle::Function.new(bn, [u32, u32, Fiddle::TYPE_VOIDP, u32], up)
-          fns[:batch_run] = Fiddle::Function.new(lib["za_batch_run"], [up, Fiddle::TYPE_VOIDP, u32, u32, Fiddle::TYPE_VOIDP, u32], Fiddle::TYPE_INT32_T)
+          fns[:batch_run] = Fiddle::Function.new(lib["za_batch_run"], [up, Fiddle::TYPE_VOIDP, u32, u32, Fiddle::TYPE_VOIDP, u32], I32)
           fns[:batch_fetch] = Fiddle::Function.new(lib["za_batch_fetch"], [up, Fiddle::TYPE_VOIDP, u32], u32)
           fns[:batch_free] = Fiddle::Function.new(lib["za_batch_free"], [up], Fiddle::TYPE_VOID)
         end
@@ -69,10 +73,10 @@ module ZigAnything___UNIT__
 
   # True when the library lists the functions in the order of FUNCTIONS.
   def self.same_order?(lib)
-    u32 = Fiddle::TYPE_UINT32_T
+    u32 = U32
     count = Fiddle::Function.new(lib["za_fn_count"], [], u32).call
     return false unless count == FUNCTIONS.size
-    name_fn = Fiddle::Function.new(lib["za_fn_name"], [u32, Fiddle::TYPE_VOIDP, u32], Fiddle::TYPE_INT32_T)
+    name_fn = Fiddle::Function.new(lib["za_fn_name"], [u32, Fiddle::TYPE_VOIDP, u32], I32)
     buf = Fiddle::Pointer.malloc(512, Fiddle::RUBY_FREE)
     FUNCTIONS.each_with_index.all? do |n, i|
       len = name_fn.call(i, buf, 512)

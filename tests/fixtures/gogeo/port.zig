@@ -15,7 +15,13 @@ fn hypot(p: f64, q: f64) f64 {
     if (a < b) std.mem.swap(f64, &a, &b);
     if (a == 0) return 0;
     const r = b / a;
-    return a * @sqrt(1 + r * r);
+    // Go fuses 1+r*r into one FMA where math.Hypot is plain Go (arm64,
+    // ppc64, riscv64, s390x); amd64 and 386 use assembly without FMA.
+    const s = switch (@import("builtin").cpu.arch) {
+        .aarch64, .aarch64_be, .powerpc64, .powerpc64le, .riscv64, .s390x => @mulAdd(f64, r, r, 1),
+        else => 1 + r * r,
+    };
+    return a * @sqrt(s);
 }
 
 pub fn Dist(a: Point, b: Point) f64 {

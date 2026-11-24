@@ -52,7 +52,7 @@ grep -q '{"fn":"shellescape","args":\["from tests"\],"ok":' zig-anything/units/s
 grep -q '{"fn":"shellsplit","args":\["unclosed '"'"'quote"\],"err":' zig-anything/units/shellwords/cases.jsonl
 "$ZA" diff shellwords | tail -1
 echo "-- profile: the Ruby tracer counts shellescape calls and says to batch it"
-printf 'require_relative "shellwords"\ndef run(xs) = xs.map { |s| Shellwords.shellescape(s) }\nputs run(Array.new(20000) { |i| "it is #{i} $HOME" }).size\n' > app.rb
+printf 'require_relative "shellwords"\ndef run(xs)\n  xs.map { |s| Shellwords.shellescape(s) }\nend\nputs run(Array.new(20000) { |i| "it is #{i} $HOME" }).size\n' > app.rb
 "$ZA" profile -- ruby app.rb > prof.txt
 cat prof.txt
 grep -q "port first: Shellwords.shellescape (shellwords.rb:" prof.txt
@@ -61,8 +61,8 @@ echo "-- batch: ShellescapeBatch and ShellsplitBatch match the original loop, er
 "$ZA" refresh shellwords --batch shellescape:str --batch shellsplit:line >/dev/null
 "$ZA" build shellwords >/dev/null
 ruby -Eutf-8 -e '# encoding: utf-8
-require_relative "shellwords"
-require_relative "zig/shellwords/ruby/shellwords_zig"
+require "./shellwords"
+require "./zig/shellwords/ruby/shellwords_zig"
 w = ZigAnything_shellwords
 items = Array.new(3000) { |i| ["héllo wörld", "it'"'"'s", "", "a
 b", "$HOME", "x;y"][i % 6] + i.to_s }
@@ -81,11 +81,11 @@ puts "batch OK"
 
 echo "-- enable: Shellwords.split (an alias) and String#shellsplit reach the port"
 "$ZA" enable shellwords
-test "$(ruby -e 'require_relative "shellwords"; print Shellwords.split(%q{a "b c"}).inspect, " ", "x y".shellsplit.inspect')" = '["a", "b c"] ["x", "y"]'
-if ZIG_ANYTHING_STRICT=1 ZIG_ANYTHING_LIB_SHELLWORDS=/nonexistent.so ruby -e 'require_relative "shellwords"; Shellwords.split("a")' 2>/dev/null; then
+test "$(ruby -e 'require "./shellwords"; print Shellwords.split(%q{a "b c"}).inspect, " ", "x y".shellsplit.inspect')" = '["a", "b c"] ["x", "y"]'
+if ZIG_ANYTHING_STRICT=1 ZIG_ANYTHING_LIB_SHELLWORDS=/nonexistent.so ruby -e 'require "./shellwords"; Shellwords.split("a")' 2>/dev/null; then
   echo "enabled module did not use the port" >&2; exit 1
 fi
-test "$(ZIG_ANYTHING_LIB_SHELLWORDS=/nonexistent.so ruby -e 'require_relative "shellwords"; print Shellwords.split("a b").inspect')" = '["a", "b"]'
+test "$(ZIG_ANYTHING_LIB_SHELLWORDS=/nonexistent.so ruby -e 'require "./shellwords"; print Shellwords.split("a b").inspect')" = '["a", "b"]'
 "$ZA" disable shellwords
 cmp shellwords.rb shellwords.orig
 

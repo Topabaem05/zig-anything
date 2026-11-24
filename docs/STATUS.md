@@ -37,8 +37,10 @@ In every language, the suite checks that a mutation (one bug added on purpose) s
 
 * GitHub Actions: the workflow exists, but in this repository the jobs fail before any step runs
   (this looks like an account or repository Actions setting). The results above come from local Linux.
-* macOS: only cross-compilation is checked. The port library builds for aarch64-macos (`apple_m1`, `apple_m3`)
-  and x86_64-macos (`x86_64_v3`). But no timing has been done on real Apple Silicon hardware.
+* macOS (aarch64, Apple Silicon, 2026-11-24): `zig build test` and `zig build e2e` pass for app, HTTP, effects,
+  front door, agent/MCP/setup, Python, C, JS, Go, Java and Ruby (system Ruby 2.6 included). PHP and Kotlin
+  were not run there (no `php` or `kotlinc` on that machine). The port library also cross-compiles for
+  x86_64-macos (`x86_64_v3`). No `tune` comparison of Apple Silicon CPU levels has been done yet.
   Windows: cross-compilation only; the drivers' fork and POSIX paths do not work on Windows.
 * Speed per CPU: `tune` can compare x86-64 levels and `native`. In small units the difference
   is smaller than the measurement noise (the bridge dominates). In a compute-heavy unit (`mandel`), `x86_64_v3` is
@@ -57,6 +59,9 @@ In every language, the suite checks that a mutation (one bug added on purpose) s
   Go about 3 µs). A function that takes a few hundred ns does not get faster when ported. `bench` gives this verdict.
 * C: pointer+length buffers, output arguments and structs are not supported (reported as risks).
 * JS: wasm32 only, no N-API path. `export const` functions cannot be enabled.
+* Go float code: on arm64 (also ppc64, riscv64, s390x) Go fuses `x*y+z` into one FMA, and pure-Go
+  `math` functions such as `Hypot` do too. A Zig port must use `@mulAdd` there to match to the last bit
+  (see `tests/fixtures/gogeo/port.zig`); `diff` shows the 1-ulp mismatches if it does not.
 * Go: structs with exported fields work; pointer and interface types, methods and generics are skipped.
 * Java/Kotlin: boxed and nullable types, `List<T>` and `Map<String, T>` work; other object types,
   overloads (only the first one), varargs, Kotlin default arguments and generics are skipped.
