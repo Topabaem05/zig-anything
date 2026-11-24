@@ -26,9 +26,12 @@ const usage =
     \\Usage (whole app):
     \\  zig-anything app record [options] -- <original command...>
     \\  zig-anything app replay [options] -- <command to check...>
-    \\  zig-anything app front-door [--name N] -- <original command...>
+    \\  zig-anything app front-door [--name N] [--no-check] -- <original command...>
+    \\  zig-anything app front-door --library [--name N] a Zig package re-exporting every unit's port
     \\                                                  Zig program that forwards unported commands to the original
-    \\  zig-anything app wire --commands NAME...        mark subcommands as answered by Zig handlers
+    \\  zig-anything app wire --commands NAME... [--unit U]... [--skip-gate] [--no-check]
+    \\                                                  mark subcommands as answered by Zig handlers;
+    \\                                                  --unit lets the handlers @import a unit's port
     \\  zig-anything app lift                           standalone Zig program, once replay passes with 0% fallback
     \\
     \\Usage (one unit = functions of one source file):

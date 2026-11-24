@@ -201,6 +201,12 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   looked up in `src/libmap.zig`, which names only what the Zig standard library has (checked against Zig 0.17.1) with
   a fit (good, partial, none); a dependency not in the table is `unknown`, never guessed. PLAN.md also lists, per
   language in the repository, what the language does that a port must reproduce on purpose.
+* **A3. Front door: units, checks, libraries (2026-11-25).** `app wire --unit U` lets the handlers `@import("U")`
+  (the unit's port.zig as a module in the front door's build.zig), after `gate U` passes (`--skip-gate` skips it).
+  `app front-door` and `app wire` now build the front door and replay the recording through it, printing matches and
+  fallbacks (`--no-check` skips that). `app front-door --library` writes zig/<name>/, a Zig package whose root module
+  re-exports every unit's port, and checks that they compile together; the original package keeps its callers
+  through the wrappers until the lift.
 ## Build settings and memory (2026-11-23)
 
 * **T1. Build settings live in unit.json (`optimize`, `cpu`, `allocator`).** Without values, behavior is the same as

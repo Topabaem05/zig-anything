@@ -31,4 +31,11 @@ echo "-- port the rest; lift succeeds and the lifted program matches alone"
 test -x zig/app-lifted/zig-out/bin/app
 "$ZA" app replay -- ./zig/app-lifted/zig-out/bin/app
 grep -q "const original" zig/app-lifted/src/main.zig && { echo "lifted program still has the fallback" >&2; exit 1; }
+echo "-- library front door: every unit's port in one Zig package"
+mkdir -p "$WORK/lib" && cd "$WORK/lib"
+printf 'def twice(x: int) -> int:\n    return 2 * x\n' > mathy.py
+"$ZA" bridge mathy.py >/dev/null
+printf 'const zart = @import("zart.zig");\npub fn twice(x: i64) !i64 {\n    return 2 * x;\n}\n' > zig/mathy/src/port.zig
+"$ZA" app front-door --library --name lib | tail -1
+grep -q 'pub const mathy = @import("mathy");' zig/lib/src/root.zig
 echo "e2e front door OK"

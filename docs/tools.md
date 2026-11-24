@@ -280,7 +280,7 @@ Whole-app mode: run every recorded case against another build and report mismatc
 
 ## `app_front_door`
 
-CLI: `zig-anything app front-door [--out …] [--name …] -- <command…>`
+CLI: `zig-anything app front-door [--out …] [--name …] [--no-check] [--library] -- <command…>`
 
 Whole-app mode: create a Zig program that forwards every command to the original (100% fallback), as the start of a step-by-step port.
 
@@ -289,17 +289,22 @@ Whole-app mode: create a Zig program that forwards every command to the original
 | `command` | string[] | yes | The original program and its fixed arguments. |
 | `out` | string |  | Recording folder (default zig-anything). |
 | `name` | string |  | Program name (default app). |
+| `no_check` | boolean |  | Only write the files; skip the build and the replay through the front door. |
+| `library` | boolean |  | A library (no command): zig/<name>/ is a Zig package that re-exports every unit's port; command is not needed. |
 
 ## `app_wire`
 
-CLI: `zig-anything app wire [--commands …] [--out …]`
+CLI: `zig-anything app wire [--commands …] [--out …] [--unit …] [--skip-gate] [--no-check]`
 
 Whole-app mode: mark subcommands as answered by Zig handlers in the front door.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `commands` | string[] | yes | First arguments (subcommands) that the Zig front door now answers. |
+| `commands` | string[] |  | First arguments (subcommands) that the Zig front door now answers. |
 | `out` | string |  | Recording folder (default zig-anything). |
+| `unit` | string[] |  | Units whose port.zig the handlers may @import ("<unit>"); each must pass gate first. |
+| `skip_gate` | boolean |  | Wire the units without running their gate. |
+| `no_check` | boolean |  | Skip the build and the replay through the front door. |
 
 ## `app_lift`
 
