@@ -32,8 +32,8 @@ pub const Lang = enum {
     pub fn detect(path: []const u8) ?Lang {
         const ext = std.fs.path.extension(path);
         const table = [_]struct { []const u8, Lang }{
-            .{ ".py", .python }, .{ ".c", .c },   .{ ".h", .c },    .{ ".js", .js }, .{ ".mjs", .js },
-            .{ ".cjs", .js },    .{ ".ts", .js }, .{ ".mts", .js }, .{ ".go", .go }, .{ ".rb", .ruby },
+            .{ ".py", .python }, .{ ".c", .c },     .{ ".h", .c },    .{ ".js", .js }, .{ ".mjs", .js },
+            .{ ".cjs", .js },    .{ ".ts", .js },   .{ ".mts", .js }, .{ ".go", .go }, .{ ".rb", .ruby },
             .{ ".java", .java }, .{ ".php", .php },
         };
         for (table) |e| if (std.mem.eql(u8, ext, e[0])) return e[1];
