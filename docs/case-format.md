@@ -1,55 +1,55 @@
-# 기록 형식 (whole-app, `zig-anything/app-case@1`)
+# Recording format (whole-app, `zig-anything/app-case@1`)
 
-`zig-anything app record`는 기록 폴더(기본값 `zig-anything/`)에 아래 파일을 쓴다.
-같은 입력으로 두 번 기록하면 바이트 단위로 같은 파일이 나온다. 시각, 임시 경로,
-난수는 파일에 들어가지 않는다.
+`zig-anything app record` writes the files below to the recording folder (default `zig-anything/`).
+Two recordings with the same input give byte-for-byte identical files. Timestamps, temporary paths
+and random numbers do not go into the files.
 
 ```
 zig-anything/
-  inputs.jsonl                 입력 목록 (사용자가 쓴다. 선택)
-  app.json                     기록 설정
-  app-cases/<case>/case.json   케이스 메타데이터
-  app-cases/<case>/stdin       stdin 바이트 (있을 때만)
-  app-cases/<case>/in/<path>   샌드박스에 복사할 입력 파일
-  app-cases/<case>/stdout      stdout 패턴
-  app-cases/<case>/stderr      stderr 패턴
-  app-cases/<case>/out/<path>  프로그램이 쓴 파일의 패턴
-  replay-report.md             마지막 replay 보고서
+  inputs.jsonl                 input list (written by you; optional)
+  app.json                     recording settings
+  app-cases/<case>/case.json   case metadata
+  app-cases/<case>/stdin       stdin bytes (only when present)
+  app-cases/<case>/in/<path>   input files to copy into the sandbox
+  app-cases/<case>/stdout      stdout pattern
+  app-cases/<case>/stderr      stderr pattern
+  app-cases/<case>/out/<path>  patterns of files the program wrote
+  replay-report.md             last replay report
 ```
 
-## 입력: `inputs.jsonl`
+## Input: `inputs.jsonl`
 
-한 줄에 JSON 객체 하나. `#`으로 시작하는 줄과 빈 줄은 건너뛴다.
+One JSON object per line. Lines that start with `#` and empty lines are skipped.
 
-| 필드 | 타입 | 뜻 |
+| Field | Type | Meaning |
 |---|---|---|
-| `name` | 문자열, 선택 | 케이스 이름. 없으면 `c0001`처럼 번호를 붙인다. `[A-Za-z0-9._-]` 밖의 글자는 `_`가 된다. |
-| `args` | 문자열 배열 | 원본 명령 뒤에 붙일 인자. |
-| `stdin` | 문자열, 선택 | stdin으로 보낼 내용. 없으면 stdin은 `/dev/null`이다. |
-| `env` | `"KEY=VALUE"` 배열, 선택 | 이 케이스에만 더할 환경 변수. |
-| `files` | `[경로, 내용]` 배열, 선택 | 실행 전에 샌드박스에 만들 파일. |
+| `name` | string, optional | Case name. Without it, a number like `c0001` is used. Characters outside `[A-Za-z0-9._-]` become `_`. |
+| `args` | array of strings | Arguments to append after the original command. |
+| `stdin` | string, optional | Content to send on stdin. Without it, stdin is `/dev/null`. |
+| `env` | array of `"KEY=VALUE"`, optional | Environment variables to add for this case only. |
+| `files` | array of `[path, content]`, optional | Files to create in the sandbox before the run. |
 
 ```json
 {"name":"copy","args":["copy","in.txt","out.txt"],"files":[["in.txt","line one\n"]]}
 ```
 
-`--traps`를 주면 각 입력의 두 번째 인자부터 하나씩 함정 값으로 바꾼 변형을 더한다:
-빈 문자열, `straße`, `İstanbul`, `ıd`, U+212A KELVIN SIGN으로 시작하는 `Kelvin`, 이모지, `-0`, `NaN`,
-`1e309`, `" 42 "`, 300자 문자열. 이미 있는 argv와 같은 변형은 건너뛴다.
+With `--traps`, each input gets variants that replace one argument at a time, from the second argument on, with a trap value:
+the empty string, `straße`, `İstanbul`, `ıd`, `Kelvin` starting with U+212A KELVIN SIGN, an emoji, `-0`, `NaN`,
+`1e309`, `" 42 "`, a 300-character string. A variant that equals an existing argv is skipped.
 
-## 실행 환경
+## Run environment
 
-케이스마다 새 샌드박스 폴더(`$TMPDIR/za-<난수>`)를 만들고, 그 폴더를 작업 폴더로
-실행한다. 환경 변수는 고정한다.
+Each case gets a new sandbox folder (`$TMPDIR/za-<random>`) and runs with that folder as the working
+folder. The environment variables are fixed.
 
-* `PATH` = 부모의 `PATH`
-* `HOME` = 샌드박스 폴더
+* `PATH` = the parent's `PATH`
+* `HOME` = the sandbox folder
 * `LANG` = `LC_ALL` = `C.UTF-8`, `TZ` = `UTC`, `TERM` = `dumb`
-* 그 위에 `--env`로 준 값, 그 위에 케이스의 `env`
+* on top of that, the values given with `--env`, and on top of those, the case's `env`
 
-원본 명령의 인자 가운데 실제 파일을 가리키는 상대 경로는 절대 경로로 바꾼다
-(샌드박스 안에서도 찾을 수 있도록). 그 파일들의 SHA-256을 `app.json`의
-`fingerprint`에 남긴다.
+Relative paths among the original command's arguments that point to real files become absolute paths
+(so they are found inside the sandbox too). The SHA-256 of those files goes into the `fingerprint` of
+`app.json`.
 
 ## `app.json`
 
@@ -64,61 +64,61 @@ zig-anything/
 }
 ```
 
-replay는 여기 적힌 정규화기와 환경을 그대로 쓴다.
+replay uses the normalizers and the environment written here as they are.
 
 ## `case.json`
 
-| 필드 | 뜻 |
+| Field | Meaning |
 |---|---|
 | `schema` | `zig-anything/app-case@1` |
-| `name`, `args`, `env` | 입력에서 온 값 |
-| `stdin` | `stdin` 파일이 있으면 `true` |
-| `files_in` | `in/` 아래 파일 경로 목록 |
-| `exit` | 종료 코드. 신호로 끝났거나 시간 초과면 `null` |
-| `signal` | 신호 이름(예: `SEGV`) 또는 `null` |
-| `timeout` | 시간 제한을 넘었으면 `true` |
-| `flaky` | 두 번의 실행이 종료 상태, 쓴 파일 목록, 바이너리 출력에서 달랐으면 `true` |
-| `stdout_binary`, `stderr_binary` | 출력을 바이트 그대로 저장·비교하면 `true` |
-| `files_out` | 프로그램이 새로 쓰거나 바꾼 파일 경로 (정렬됨) |
-| `files_binary` | `files_out` 가운데 바이트 그대로 비교하는 파일 |
+| `name`, `args`, `env` | Values from the input |
+| `stdin` | `true` if a `stdin` file exists |
+| `files_in` | List of file paths under `in/` |
+| `exit` | Exit code. `null` if the run ended by a signal or timed out |
+| `signal` | Signal name (for example `SEGV`) or `null` |
+| `timeout` | `true` if the run went over the time limit |
+| `flaky` | `true` if the two runs differed in exit status, list of written files, or binary output |
+| `stdout_binary`, `stderr_binary` | `true` if the output is stored and compared as raw bytes |
+| `files_out` | Paths of files the program created or changed (sorted) |
+| `files_binary` | Files in `files_out` that are compared as raw bytes |
 
-출력에 NUL 바이트가 있거나 UTF-8이 아니면 바이너리로 본다.
+Output that contains a NUL byte or is not UTF-8 counts as binary.
 
-## 패턴 문법
+## Pattern syntax
 
-텍스트 출력은 다음 순서로 바꾼 다음 저장한다.
+Text output goes through the following steps, in this order, before it is stored.
 
-1. **정규형(canon)**: 줄마다 `{{`를 `{{lb}}`로, 정확히 `...`인 줄을 `{{}}...`로 바꾼다.
-2. **정규화**: 샌드박스 경로를 `{{tmpdir}}`로 바꾼다. 그다음 정규화기마다 일치하는
-   부분을 `{{이름}}`으로 바꾼다. 기본 정규화기는 `timestamp`, `uuid`이다.
-   `--normalize epoch`, `--normalize hexaddr`, `--normalize 이름=정규식`으로 더한다.
-3. **병합**: 두 번의 실행 결과가 다르면 와일드카드를 넣는다.
-   * 줄 수가 같으면, 다른 줄마다 공통 앞부분과 뒷부분을 남기고 가운데를 `{{*}}`로
-     바꾼다. `{{*}}`는 항상 토큰 전체를 덮는다 (`pid: 9600`/`pid: 9612` →
+1. **Canonical form (canon)**: on each line, `{{` becomes `{{lb}}`, and a line that is exactly `...` becomes `{{}}...`.
+2. **Normalization**: the sandbox path becomes `{{tmpdir}}`. Then, for each normalizer, the matching
+   parts become `{{name}}`. The default normalizers are `timestamp` and `uuid`.
+   Add more with `--normalize epoch`, `--normalize hexaddr`, `--normalize name=regex`.
+3. **Merge**: if the two runs differ, wildcards go in.
+   * If the line count is the same, each differing line keeps its common prefix and suffix, and the middle
+     becomes `{{*}}`. `{{*}}` always covers whole tokens (`pid: 9600`/`pid: 9612` →
      `pid: {{*}}`).
-   * 줄 수가 다르면, 다른 구간 전체를 `...` 한 줄로 바꾼다.
+   * If the line count differs, the whole differing range becomes a single `...` line.
 
-비교할 때 새 출력에도 1과 2를 똑같이 적용한 다음 패턴과 맞춘다.
+On comparison, steps 1 and 2 apply to the new output in the same way, and then it is matched against the pattern.
 
-* `{{*}}`: 한 줄 안에서 아무 텍스트(빈 문자열 포함)와 맞는다.
-* 정확히 `...`인 줄: 0줄 이상과 맞는다.
-* 나머지는 모두 글자 그대로 같아야 한다. 줄 끝 개행 유무와 `\r`도 비교한다.
+* `{{*}}`: matches any text within one line (the empty string included).
+* A line that is exactly `...`: matches 0 or more lines.
+* Everything else must be the same character for character. A trailing newline at the end of a line, or its absence, and `\r` are compared too.
 
-1단계는 `{{*}}`나 `...` 줄을 만들지 않는다. 그래서 원본 출력에 같은 글자가
-있어도 와일드카드로 오해하지 않는다.
+Step 1 does not create `{{*}}` or `...` lines. So the same characters in the original output
+are not mistaken for wildcards.
 
-## 정규식 문법
+## Regex syntax
 
-정규화기 정규식은 바이트 단위 백트래킹 엔진으로 돌린다.
-리터럴, `.`(UTF-8 한 글자), `[abc]`, `[^a-z]`, `\d \D \w \W \s \S \b \B`,
-`* + ? {m} {m,} {m,n}`(뒤에 `?`를 붙이면 lazy), `( )`, `(?: )`, `|`, `^ $`.
-문자 클래스는 ASCII만 다룬다. 캡처와 역참조는 없다.
+Normalizer regexes run on a byte-level backtracking engine.
+Literals, `.` (one UTF-8 character), `[abc]`, `[^a-z]`, `\d \D \w \W \s \S \b \B`,
+`* + ? {m} {m,} {m,n}` (lazy with a trailing `?`), `( )`, `(?: )`, `|`, `^ $`.
+Character classes handle ASCII only. There are no captures or backreferences.
 
-## replay 결과
+## Replay result
 
-`zig-anything app replay -- <명령>`은 모든 케이스를 새 명령으로 다시 돌린다.
-종료 상태, stdout, stderr, 쓴 파일(경로 집합과 내용)을 비교한다.
+`zig-anything app replay -- <command>` runs every case again with the new command.
+It compares the exit status, stdout, stderr and written files (the set of paths and their contents).
 
-* `replay-report.md`: 합계와 불일치 표. 시각과 샌드박스 경로를 넣지 않는다.
-* `--json`: `zig-anything/replay@1` 형식을 stdout에 쓴다.
-* 종료 코드: 모두 일치 0, 불일치 1, 사용법 오류·기록 없음 2.
+* `replay-report.md`: totals and a table of mismatches. It contains no timestamps or sandbox paths.
+* `--json`: writes the `zig-anything/replay@1` format to stdout.
+* Exit code: 0 if all match, 1 on a mismatch, 2 on a usage error or a missing recording.

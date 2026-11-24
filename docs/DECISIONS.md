@@ -1,183 +1,183 @@
-# 설계 결정
+# Design decisions
 
-결정마다 ID, 내용, 이유를 쓴다. 결정을 바꾸면 줄을 지우지 않고 "대체됨: Dxx"를 붙인다.
+Each decision has an ID, the decision and the reason. When a decision changes, do not delete the line. Add "Superseded: Dxx" instead.
 
-## 제품
+## Product
 
-* **P1. 원본 프로그램이 정답이다.** 사양 문서나 테스트가 아니라 원본이 실제로 한 일을
-  기록하고 비교한다. 이유: 옮기는 사람이 모르는 동작(오류 메시지, 정렬 순서,
-  Unicode 처리)까지 지켜야 한다.
-* **P2. 도구는 모델을 호출하지 않는다.** 포트 코드는 코딩 에이전트나 사람이 쓴다.
-  zig-anything은 기록, 비교, 관문만 맡는다. 이유: 모델 비용과 선택을 사용자에게 둔다.
-* **P3. 도구 자체를 Zig로 쓰고 외부 의존을 두지 않는다.** 표준 라이브러리만 쓴다
-  (정규식 엔진도 직접 쓴다). 이유: 단일 정적 바이너리, 쉬운 크로스 컴파일.
-* **P4. whole-app 모드를 먼저 만든다.** 프로세스 단위 기록·대조는 언어와 무관하다.
-  이유: 첫 번째 종단 흐름을 가장 빨리 증명하고, unit 모드도 같은 비교 엔진을 쓴다.
-* **P5. 개념만 참조한다.** [erkamyaman/rust-anything](https://github.com/erkamyaman/rust-anything)의
-  설계 개념(record → port → check → lift)을 참조한다. 코드와 문서는 복사하지 않는다.
+* **P1. The original program is the source of truth.** The tool records and compares what the original
+  actually did, not a spec or a test suite. Reason: the port must keep behavior the porter does not know
+  about too (error messages, sort order, Unicode handling).
+* **P2. The tool does not call a model.** A coding agent or a person writes the port code.
+  zig-anything only records, compares and gates. Reason: the user keeps control of model cost and choice.
+* **P3. The tool itself is written in Zig and has no external dependencies.** It uses only the standard
+  library (it has its own regex engine too). Reason: a single static binary and easy cross-compilation.
+* **P4. Whole-app mode comes first.** Process-level recording and matching does not depend on the language.
+  Reason: it proves the first end-to-end flow fastest, and unit mode uses the same comparison engine.
+* **P5. Concepts only.** zig-anything takes the design concepts (record → port → check → lift) from
+  [erkamyaman/rust-anything](https://github.com/erkamyaman/rust-anything). It copies no code or docs.
 
-## 기록 (M1)
+## Recording (M1)
 
-* **R1. 케이스마다 두 번 실행한다.** 다른 부분을 와일드카드로 바꾼다. 이유: 시각, pid,
-  해시 순서처럼 실행마다 바뀌는 값을 사람이 일일이 지정하지 않아도 된다.
-* **R2. 와일드카드는 토큰 전체를 덮는다.** 이유: `9600`/`9612`에서 `96{{*}}`를 만들면
-  다시 기록할 때 패턴이 달라져 기록이 결정적이지 않다.
-* **R3. 정규화기를 와일드카드보다 먼저 적용한다.** 이유: 두 번 실행해도 같은 값이 나올
-  수 있는 timestamp(초 단위)나 uuid도 확실히 가린다. 정규화기 목록은 `app.json`에
-  저장해 replay가 같은 규칙을 쓴다.
-* **R4. 패턴 문법은 이스케이프가 닫혀 있다.** `canon`은 `{{*}}`와 `...` 줄을 절대
-  만들지 않는다. 이유: 원본 출력에 같은 글자가 있어도 와일드카드로 오해하지 않는다.
-* **R5. 샌드박스와 고정 환경.** 케이스마다 새 폴더, `HOME`=샌드박스, `TZ=UTC`,
-  `LC_ALL=C.UTF-8`. 이유: 실행 사이에 상태가 새지 않고, 쓴 파일을 부수효과로 기록한다.
-* **R6. 기록 파일에 시각과 임시 경로를 넣지 않는다.** 이유: 같은 입력이면 같은
-  파일 → 기록을 git에 넣고 diff로 검토할 수 있다.
-* **R7. 원본 명령의 파일 인자를 절대 경로로 바꾸고 해시를 남긴다.** 이유: 샌드박스
-  안에서도 실행되고, 원본이 바뀌면 기록이 오래됐음을 알 수 있다.
+* **R1. Each case runs twice.** The parts that differ become wildcards. Reason: values that change between
+  runs, such as times, pids and hash order, need no manual marking.
+* **R2. A wildcard covers the whole token.** Reason: if `9600`/`9612` gave `96{{*}}`, the pattern would
+  change on the next recording, and recording would not be deterministic.
+* **R3. Normalizers apply before wildcards.** Reason: they reliably hide timestamps (in seconds) and uuids
+  that can come out the same in both runs. The normalizer list is stored in `app.json`, so replay uses
+  the same rules.
+* **R4. The pattern syntax is closed under escaping.** `canon` never produces `{{*}}` or a `...`
+  line. Reason: the same characters in the original output are never mistaken for wildcards.
+* **R5. Sandbox and fixed environment.** Each case gets a new folder, `HOME`=sandbox, `TZ=UTC`,
+  `LC_ALL=C.UTF-8`. Reason: no state leaks between runs, and written files are recorded as side effects.
+* **R6. Recording files contain no times or temporary paths.** Reason: the same input gives the same
+  file → recordings can go into git and be reviewed as diffs.
+* **R7. File arguments of the original command become absolute paths, and their hashes are kept.** Reason:
+  the command still runs inside the sandbox, and a changed original shows that the recording is stale.
 
-## 대조 (M2)
+## Matching (M2)
 
-* **C1. `...`는 고정 구간 사이의 가장 이른 위치에 맞춘다.** 이유: 구간 길이가 고정이라
-  가장 이른 배치가 최적이고, 백트래킹이 필요 없다.
-* **C2. 보고서는 결정적이다.** 이유: CI 산출물을 비교할 수 있다.
-* **C3. 종료 코드 0/1/2.** 0 일치, 1 불일치, 2 사용법 오류·기록 없음.
+* **C1. `...` matches at the earliest position between fixed segments.** Reason: segment lengths are fixed,
+  so the earliest placement is optimal and no backtracking is needed.
+* **C2. Reports are deterministic.** Reason: CI artifacts can be compared.
+* **C3. Exit codes 0/1/2.** 0 match, 1 mismatch, 2 usage error or no recording.
 
-## Zig 특유
+## Zig specifics
 
-* **Z1. 모든 언어 브리지의 바탕은 C ABI 하나다.** Zig는 `export fn`으로 C ABI를
-  직접 낸다. Python ctypes, Go cgo, Ruby Fiddle이 이것을 부르고, JS는 같은 함수를 wasm
-  export로, Java는 JNI 심으로 부른다. (Node N-API·Java FFM 부분은 대체됨: L3, L6)
-* **Z2. 포인터 캐스트는 생성된 `bridge.zig`에만.** 사람이나 에이전트가 쓰는
-  `port.zig`에는 `@ptrCast`, `@intFromPtr`, `unreachable`, `@panic`을 두지 않는다
-  (`// INFALLIBLE:` 주석으로 예외). gate가 검사한다 (M7). (검사 방법은 대체됨: U8)
-* **Z3. 오류는 Zig 오류 집합으로 낸다.** 브리지가 오류 이름을 원본 예외 타입으로
-  바꾼다. 이유: 패닉은 호출자 프로세스를 죽인다.
-* **Z4. Zig 버전을 고정한다.** 0.17.1. 표준 라이브러리 API가 버전마다 바뀌기 때문이다.
+* **Z1. Every language bridge rests on one C ABI.** Zig exports the C ABI directly with `export fn`.
+  Python ctypes, Go cgo and Ruby Fiddle call it. JS calls the same functions as wasm
+  exports, and Java calls them through a JNI shim. (The Node N-API and Java FFM parts are superseded: L3, L6)
+* **Z2. Pointer casts only in the generated `bridge.zig`.** The `port.zig` that a person or agent writes
+  contains no `@ptrCast`, `@intFromPtr`, `unreachable` or `@panic`
+  (a `// INFALLIBLE:` comment marks an exception). The gate checks this (M7). (The check method is superseded: U8)
+* **Z3. Errors are Zig error sets.** The bridge maps error names to the original exception
+  types. Reason: a panic kills the caller's process.
+* **Z4. The Zig version is pinned.** 0.17.1. Reason: the standard library API changes between versions.
 
-## unit 모드 (M3–M8)
+## Unit mode (M3–M8)
 
-* **U1. 모든 언어 드라이버가 같은 프로토콜을 쓴다.** stdin에 JSONL 요청
-  `{"fn","args"}`, stdout에 요청마다 결과 한 줄. 모드는 analyze / original / port / bench.
-  이유: 코어(생성, 비교, 파일)가 언어를 몰라도 된다.
-* **U2. 무손실 값 코덱.** JSON에 표식 객체(`$nan`, `$inf`, `$negzero`, `$int`, `$bytes`,
-  `$tuple`, `$str16`, ...)를 얹는다. 정수와 실수는 다른 값이다. 이유: Python은 `1`과 `1.0`을
-  다르게 출력한다. JS는 숫자가 하나라서 항상 실수 형태로 쓴다.
-* **U3. 오류는 타입으로 비교한다(메시지는 선택).** 예외: Go는 오류에 타입이 없으므로 메시지로
-  비교한다. 이유: 메시지는 쉽게 바뀌지만 타입은 호출자 코드가 잡는다.
-* **U4. diff는 호출자가 쓰는 래퍼를 거친다(strict, fallback 없음).** 이유: 래퍼의 코덱·오류
-  변환 버그도 같이 잡고, fallback이 원본끼리 비교하는 일을 막는다.
-* **U5. 기록을 두 번 하고 다르면 flaky로 뺀다.** 이유: 비결정 함수를 거짓 불일치로 보고하지
-  않는다.
-* **U6. `port.zig`는 한 번만 만들고 다시 쓰지 않는다.** `bridge.zig`, `zart.zig`, 래퍼는
-  `refresh`로 언제든 다시 만든다.
-* **U7. enable은 원본 파일 끝에 표시된 블록 하나를 붙인다.** disable은 그 블록만 지운다.
-  기록 해시는 블록을 뺀 원본으로 계산한다. 이유: 되돌리기가 바이트 단위로 정확하다.
-* **U8. gate는 Zig 토크나이저로 port.zig를 검사한다.** 이유: 주석·문자열 속 `@ptrCast`에
-  걸리지 않는다. 포트가 낼 수 있는 오류마다 기록된 케이스를 요구한다(colorsys에서 실제
-  빈틈을 찾았다).
-* **U9. bench는 솔직한 판정을 낸다.** 브리지 비용이 일보다 크면 "port a bigger unit".
-* **U10. 도구 표 하나에서 MCP 스키마와 docs/tools.md를 만든다.** 이유: CLI·MCP·문서가
-  어긋나지 않는다.
+* **U1. All language drivers use the same protocol.** JSONL requests
+  `{"fn","args"}` on stdin, one result line per request on stdout. Modes are analyze / original / port / bench.
+  Reason: the core (generation, comparison, files) does not need to know the language.
+* **U2. Lossless value codec.** Marker objects (`$nan`, `$inf`, `$negzero`, `$int`, `$bytes`,
+  `$tuple`, `$str16`, ...) sit on top of JSON. Integers and floats are different values. Reason: Python prints `1` and `1.0`
+  differently. JS has only one number type, so it always writes the float form.
+* **U3. Errors are compared by type (the message is optional).** Exception: Go errors have no type, so they are
+  compared by message. Reason: messages change easily, but caller code catches types.
+* **U4. diff goes through the wrapper that callers use (strict, no fallback).** Reason: it also catches codec and error
+  mapping bugs in the wrapper, and it stops a fallback from comparing the original with itself.
+* **U5. Recording runs twice, and functions that differ are excluded as flaky.** Reason: nondeterministic functions are not
+  reported as false mismatches.
+* **U6. `port.zig` is generated once and never rewritten.** `bridge.zig`, `zart.zig` and the wrappers
+  can be regenerated at any time with `refresh`.
+* **U7. enable appends one marked block to the end of the original file.** disable removes only that block.
+  The recording hash is computed on the original without the block. Reason: undo is exact to the byte.
+* **U8. The gate checks port.zig with the Zig tokenizer.** Reason: `@ptrCast` inside comments or strings
+  does not trigger it. The gate requires a recorded case for every error the port can return (this found a real
+  gap in colorsys).
+* **U9. bench gives an honest verdict.** When the bridge cost is larger than the work, it says "port a bigger unit".
+* **U10. One tool table generates the MCP schema and docs/tools.md.** Reason: the CLI, MCP and docs
+  do not drift apart.
 
-## 언어별
+## Per language
 
-* **L1. C는 JSON 없이 같은 심볼을 `export fn`으로 낸다.** 이유: 링크만 바꾸면 되는 진짜
-  drop-in이다. 원본은 `zig cc -O2 -ffp-contract=off`로 빌드해 FMA 축약 차이를 막는다.
-* **L2. C는 호출마다 fork한다.** 이유: 크래시를 `crash:SEGV`로 기록하고 기록을 계속한다.
-* **L3. JS는 N-API 대신 wasm32를 쓴다.** 이유: 헤더·플랫폼별 애드온 없이 Node와 브라우저에서
-  같은 모듈을 쓴다. `enable`은 `export function` 바인딩만 다시 지정할 수 있다.
-* **L4. Ruby `install`은 singleton class에 prepend하고 별칭도 감싼다.** 이유: `alias`는
-  원래 본문에 묶인다(`Shellwords.split`).
-* **L5. Go 드라이버는 유닛마다 생성하는 Go 모듈이다.** 원본 호출 바이너리와 래퍼 호출
-  바이너리를 따로 만든다. 이유: 녹화할 때 Zig 라이브러리가 없어도 된다.
-* **L6. Java는 FFM 대신 JNI 심을 쓴다.** 이유: FFM은 JDK 21에서 preview이고 22에서 API가
-  바뀌었다. JNI는 21+에서 모두 같다.
-* **L7. 래퍼는 원래 서명을 유지한다(Go, Java).** 이유: 호출자는 import 경로만 바꾼다.
-* **L8. Go와 Java bench는 원본과 래퍼를 같은 리플렉션 경로로 부른다.** Go는 생성된
-  `bin/bench`, Java는 `Driver bench`다. 이유: 리플렉션 비용이 양쪽에 같게 들어가 비율이 공정하다.
-  호스트 쪽 메모리는 Go `runtime.MemStats.Mallocs`, Java 스레드 할당 바이트로 잰다.
-* **L11. Kotlin은 Java 브리지를 그대로 쓴다.** 최상위 함수는 `<package>.<File>Kt`의 static
-  메서드로 컴파일되므로, 분석기가 Kotlin 타입을 Java 타입으로 옮기면 래퍼·드라이버·JNI 심이 같다.
-  `kotlinc`는 몇 초 걸려서 소스 해시가 같으면 다시 컴파일하지 않는다. 기본값·vararg·제네릭·확장·
-  suspend 함수와 nullable 타입은 risk로 보고 건너뛴다.
-* **L10. PHP 래퍼는 원본 대신 `require`하는 파일이다.** PHP는 함수를 다시 선언할 수 없어서
-  `enable`과 shadow 모드가 없다. 래퍼는 같은 네임스페이스에 같은 서명(원문 매개변수와 반환
-  타입)으로 함수를 조건부 선언한다. 포트를 못 실으면(또는 old 모드) 원본을 `require`한다.
-  bench는 원본과 래퍼를 한 프로세스에 둘 수 없어서 쪽마다 프로세스를 따로 띄운다.
-* **L9. Java 래퍼도 `za_call_id`를 쓴다.** JNI 심이 스레드별 64 KiB 버퍼로 결과를 받는다.
-  인자는 `GetPrimitiveArrayCritical`로 복사 없이 넘긴다. 불러올 때 `za_fn_name`으로 순서를
-  확인하고(`ZigPort.zaFastPath()`), 다르면 `za_call` 경로로 돌아간다.
+* **L1. C exports the same symbols with `export fn`, without JSON.** Reason: this is a true drop-in that needs
+  only a relink. The original is built with `zig cc -O2 -ffp-contract=off` to prevent FMA contraction differences.
+* **L2. C forks for each call.** Reason: a crash is recorded as `crash:SEGV`, and recording continues.
+* **L3. JS uses wasm32 instead of N-API.** Reason: the same module works in Node and the browser, with no headers
+  and no per-platform addons. `enable` can rebind only `export function` bindings.
+* **L4. Ruby `install` prepends to the singleton class and wraps aliases too.** Reason: an `alias` is
+  bound to the original body (`Shellwords.split`).
+* **L5. The Go driver is a Go module generated for each unit.** It builds one binary that calls the original and a separate
+  binary that calls the wrapper. Reason: recording works without the Zig library.
+* **L6. Java uses a JNI shim instead of FFM.** Reason: FFM is a preview in JDK 21, and its API
+  changed in 22. JNI is the same in all of 21+.
+* **L7. Wrappers keep the original signatures (Go, Java).** Reason: callers change only the import path.
+* **L8. Go and Java bench call the original and the wrapper through the same reflection path.** Go uses the generated
+  `bin/bench`, Java uses `Driver bench`. Reason: both sides pay the same reflection cost, so the ratio is fair.
+  Host-side memory is measured with Go `runtime.MemStats.Mallocs` and with Java per-thread allocated bytes.
+* **L11. Kotlin reuses the Java bridge as is.** Top-level functions compile to static
+  methods on `<package>.<File>Kt`, so once the analyzer maps Kotlin types to Java types, the wrapper, driver and JNI shim are the same.
+  `kotlinc` takes a few seconds, so it does not recompile when the source hash is unchanged. Functions with defaults, varargs, generics, extensions or
+  suspend, and nullable types, are reported as risks and skipped.
+* **L10. The PHP wrapper is a file that you `require` in place of the original.** PHP cannot redeclare functions, so
+  there is no `enable` and no shadow mode. The wrapper conditionally declares the functions in the same namespace with the same signatures (the original parameter and return
+  types). When the port does not load (or in old mode), it `require`s the original.
+  bench cannot hold the original and the wrapper in one process, so it starts a separate process for each side.
+* **L9. The Java wrapper uses `za_call_id` too.** The JNI shim receives results in a 64 KiB buffer per thread.
+  Arguments pass without a copy through `GetPrimitiveArrayCritical`. On load, it checks the function order with `za_fn_name`
+  (`ZigPort.zaFastPath()`), and when the order differs, it falls back to the `za_call` path.
 
-## app 모드 (M9)
+## App mode (M9)
 
-* **A1. front door는 처음에 100% fallback이다.** 서브커맨드를 하나씩 wire한다. lift는
-  replay가 모두 일치하고 fallback이 0%일 때만 한다.
-* **A3. 부수효과는 로컬 싱크로 받는다(`--effects smtp,http`).** 프로그램은 환경 변수
-  (`SMTP_HOST`/`SMTP_PORT`, `WEBHOOK_URL`)에서 주소를 읽는다. 이유: 프록시나 시스템 설정을 건드리지
-  않고 기록과 재생이 같은 방법으로 받는다. 받은 내용은 정규화된 텍스트로 stdout과 같은 패턴 기계를
-  탄다(두 번 실행, 와일드카드). 종류별 도착 순서를 지키고 종류 사이 순서는 무시한다. Date와
-  Message-ID 헤더는 실행마다 바뀌어서 뺀다. 메시지는 응답을 보내기 전에 저장한다. 그래서 프로그램이
-  끝나면 그 케이스의 효과는 다 모여 있다.
-* **A2. HTTP 모드는 서버를 두 번 띄워 기록한다.** 이유: 서버 재시작마다 바뀌는 값(pid 등)을
-  와일드카드로 만든다.
+* **A1. The front door starts at 100% fallback.** Subcommands are wired one at a time. Lift happens only
+  when replay matches fully and fallback is 0%.
+* **A3. Side effects go to local sinks (`--effects smtp,http`).** The program reads addresses from environment variables
+  (`SMTP_HOST`/`SMTP_PORT`, `WEBHOOK_URL`). Reason: recording and replay receive effects the same way, without touching proxies or system
+  settings. Received content becomes normalized text and goes through the same pattern machinery as stdout
+  (two runs, wildcards). Arrival order is kept within each kind, and order between kinds is ignored. The Date and
+  Message-ID headers change on every run, so they are dropped. Each message is stored before the response is sent. So when the program
+  exits, all effects of that case are already collected.
+* **A2. HTTP mode records by starting the server twice.** Reason: values that change with each server restart (pid and so on)
+  become wildcards.
 
-## 브리지 비용 (2026-11-23)
+## Bridge cost (2026-11-23)
 
-* **B1. 호출마다 만들던 메모리를 스레드별로 재사용한다.** zart의 arena는 호출 시작에
-  reset하고 최대 1 MiB까지 남긴다. 이유: 할당·해제가 작은 호출의 큰 몫이었다.
-* **B2. `za_call_id`를 더한다(ABI 버전은 1 그대로, 추가만).** 함수 번호, 32비트 정수만,
-  호출자가 재사용하는 출력 버퍼, 태그 한 바이트(`o`/`e`) + JSON 결과. 이유: 이름 비교와
-  출력 할당·`za_free` 호출이 없어지고, ctypes·Fiddle이 인자 변환기 없이 부를 수 있다.
-  래퍼는 처음 싣을 때 `za_fn_name`으로 함수 순서를 확인하고, 다르거나 없으면 `za_call`
-  경로로 돌아간다. 결과가 버퍼보다 크면 `za_fetch_tagged`가 다시 실행하지 않고 복사한다.
-* **B3. 래퍼는 환경 변수를 불러올 때 한 번 읽는다.** `refresh_config()`(Ruby:
-  `refresh_config!`)로 다시 읽는다. 이유: 호출마다 세 번 읽는 비용(Python 약 1.5 µs)이
-  작은 함수 전체보다 컸다. 동작 변화: 실행 중에 환경을 바꾸면 refresh가 필요하다.
-* **B4. 평범한 스칼라 인자는 코덱을 건너뛴다.** Python: 유한 float와 2^53 이내 int는
-  `repr`로, 그 밖의 스칼라는 한 번 만든 JSONEncoder로. Ruby: 한 번 만든 `JSON::State`.
-  NaN·inf·큰 정수·컨테이너는 예전처럼 코덱을 거친다.
+* **B1. Memory that each call used to allocate is reused per thread.** The zart arena resets at the start of
+  each call and keeps up to 1 MiB. Reason: allocation and freeing were a large share of a small call.
+* **B2. `za_call_id` is added (the ABI version stays 1; additions only).** It takes a function number, 32-bit integers only,
+  an output buffer that the caller reuses, and returns a one-byte tag (`o`/`e`) + the JSON result. Reason: name comparison,
+  output allocation and the `za_free` call go away, and ctypes and Fiddle can call it without argument converters.
+  On first load, the wrapper checks the function order with `za_fn_name`, and when the order differs or the function is missing, it falls back to the `za_call`
+  path. When the result is larger than the buffer, `za_fetch_tagged` copies it without running the call again.
+* **B3. Wrappers read environment variables once, at load time.** `refresh_config()` (Ruby:
+  `refresh_config!`) reads them again. Reason: reading three variables on every call (about 1.5 µs in Python) cost
+  more than a whole small function. Behavior change: changing the environment at run time needs a refresh.
+* **B4. Plain scalar arguments skip the codec.** Python: finite floats and ints within 2^53 go through
+  `repr`, and other scalars go through a JSONEncoder built once. Ruby: a `JSON::State` built once.
+  NaN, inf, big integers and containers still go through the codec as before.
 
-## 빌드 설정과 메모리 (2026-11-23)
+## Build settings and memory (2026-11-23)
 
-* **T1. 빌드 설정은 unit.json에 있다(`optimize`, `cpu`, `allocator`).** 값이 없으면 예전과
-  같다: diff·gate·package는 ReleaseSafe, bench는 ReleaseFast, CPU는 빌드 머신, 할당자는 smp.
-  할당자는 생성된 bridge.zig의 `zart_allocator`로 정해진다. 그래서 손으로 바꾸면 `refresh`가
-  필요하고, `build`가 그것을 경고한다.
-* **T2. `package`는 기본으로 `baseline` CPU로 빌드한다.** 이유: `native` 빌드는 빌드 머신보다
-  오래된 CPU에서 SIGILL로 죽을 수 있다. 배포물은 같은 아키텍처의 모든 CPU에서 돌아야 한다.
-* **T3. zart는 할당을 센다(`za_stats`, `za_stats_reset`, ABI는 추가만).** 백엔드 할당자 위에
-  얇은 계수기를 둔다(64비트 원자 연산, wasm32는 단일 스레드라 일반 덧셈).
-  `za_stats_reset`은 그 스레드의 scratch arena를 비운다. 이유: 그래야 측정 패스가 차가운
-  상태에서 시작하고, 함수의 작업 집합이 피크에 보인다.
-* **T4. `tune`은 기록과 일치하지 않는 빌드를 절대 고르지 않는다.** 각 조합을 `--repeat`번
-  재고 함수별 최솟값을 쓴다. 최고 점수에서 `--noise`% 안이면 동점이다. 동점이면 baseline >
-  x86-64 레벨 > native, ReleaseSafe > ReleaseFast > ReleaseSmall, smp > 나머지 순으로 고른다.
-  이유: 잡음 때문에 이식성과 안전 검사를 포기하지 않는다.
+* **T1. Build settings live in unit.json (`optimize`, `cpu`, `allocator`).** Without values, behavior is the same as
+  before: ReleaseSafe for diff, gate and package, ReleaseFast for bench, the build machine's CPU, and the smp allocator.
+  The allocator is set by `zart_allocator` in the generated bridge.zig. So a manual change needs a
+  `refresh`, and `build` warns about it.
+* **T2. `package` builds for the `baseline` CPU by default.** Reason: a `native` build can die with SIGILL on a CPU
+  older than the build machine. A release must run on every CPU of the same architecture.
+* **T3. zart counts allocations (`za_stats`, `za_stats_reset`; the ABI gets additions only).** A thin counter sits on top of the
+  backend allocator (64-bit atomics; wasm32 is single-threaded, so plain addition).
+  `za_stats_reset` empties that thread's scratch arena. Reason: the measurement pass then starts from a cold
+  state, and the function's working set shows up in the peak.
+* **T4. `tune` never picks a build that does not match the recording.** It measures each combination `--repeat` times
+  and uses the minimum per function. A result within `--noise`% of the best score is a tie. Ties go to baseline >
+  x86-64 levels > native, ReleaseSafe > ReleaseFast > ReleaseSmall, and smp > the rest, in that order.
+  Reason: noise is no reason to give up portability or safety checks.
 
-## 배치 (2026-11-23)
+## Batches (2026-11-23)
 
-* **K1. 배치는 zart가 일반적으로 처리한다(`za_batch_new/run/fetch/free/len`, ABI는 추가만).**
-  항목 JSON 배열을 한 번 받아 원소별 텍스트로 나눠 둔다. `run`은 나머지 인자를 받아 항목마다
-  기존 디스패처를 부른다. 이유: bridge.zig를 바꾸지 않고, 항목마다의 동작이 이미 기록으로
-  검증된 단일 호출과 같다.
-* **K2. 오류는 반복문처럼 가장 앞 항목의 오류다.** 스레드는 더 앞선 오류가 나오면 멈춘다.
-  결과는 'e' + `{"index":i,"type","message"}`다.
-* **K3. 스레드는 항목 16개당 하나까지, 기본은 CPU 수만큼이다.** 이유: 스레드를 띄우는 비용이
-  작은 묶음보다 크다. wasm은 한 스레드다.
-* **K4. 네이티브 포트는 항상 libc를 링크한다.** 이유: libc 없는 Zig 스레드는 raw clone이라,
-  libc 프로세스(Python 등)에 실린 공유 라이브러리의 스레드 로컬 변수가 그 스레드에서 동작하지
-  않았다(빈 결과). 포트는 어차피 libc 프로세스 안에서 돈다.
-* **K5. Go, Java, C에는 배치가 없다.** 이유: 원본 rust-anything과 같다. Go와 Java 호출자는
-  원본을 스레드로 쉽게 돌릴 수 있다.
+* **K1. zart handles batches generically (`za_batch_new/run/fetch/free/len`; the ABI gets additions only).**
+  It receives the JSON array of items once and splits it into per-element text. `run` takes the remaining arguments and calls
+  the existing dispatcher for each item. Reason: bridge.zig does not change, and each item behaves exactly like a single call
+  that the recording already verifies.
+* **K2. The error is the error of the earliest item, as in a loop.** A thread stops when an earlier error appears.
+  The result is 'e' + `{"index":i,"type","message"}`.
+* **K3. At most one thread per 16 items, and by default as many threads as CPUs.** Reason: starting a thread costs more than
+  a small batch. wasm uses one thread.
+* **K4. Native ports always link libc.** Reason: Zig threads without libc are raw clones, so thread-local variables of
+  a shared library loaded into a libc process (Python and so on) did not work on those threads
+  (empty results). The port runs inside a libc process anyway.
+* **K5. Go, Java and C have no batches.** Reason: the original rust-anything is the same. Go and Java callers can easily
+  run the original on threads.
 
-## 프로파일 (2026-11-23)
+## Profiling (2026-11-23)
 
-* **P1. `profile`은 언어의 프로파일러를 쓴다.** Python은 cProfile(호출 수 있음), Node는
-  `--cpu-prof`(표본, 호출 수 없음), Ruby는 TracePoint 추적기(호출 수 있음, 느리다). 도우미가
-  같은 JSON 요약을 쓰고, Zig 쪽이 순위와 제안을 정한다.
-* **P2. 먼저 옮길 함수는 포함 시간이 가장 큰, 옮길 수 있는 함수다.** 인자 없는 함수(기록할
-  것이 없다)와 진입 스크립트의 함수(기록하면 프로그램 전체가 돈다)는 고르지 않는다.
-* **P3. 호출이 1000번 이상이고 한 번에 100 µs 미만이면 배치를 제안한다.** Node는 호출 수가
-  없어서, 옮길 수 있는 뜨거운 함수에는 항상 배치를 제안한다.
-* **P4. 한 번에 50 µs 이상 걸린 컴파일 코드 호출만 "이미 컴파일된 코드"로 본다.** 이유:
-  `list.append` 같은 작은 내장 호출은 인터프리터 비용이라 포트가 없앤다. 기다린 시간(벽시계 −
-  CPU 시간)은 여기서 뺀다.
+* **P1. `profile` uses the language's own profiler.** Python uses cProfile (with call counts), Node uses
+  `--cpu-prof` (sampling, no call counts), and Ruby uses a TracePoint tracer (with call counts, slow). The helpers
+  write the same JSON summary, and the Zig side decides the ranking and the suggestions.
+* **P2. The function to port first is the portable function with the largest inclusive time.** It does not pick functions without arguments (there is
+  nothing to record) or functions in the entry script (recording them runs the whole program).
+* **P3. It suggests a batch when a function has 1000 or more calls and takes under 100 µs per call.** Node has no call counts,
+  so it always suggests a batch for portable hot functions.
+* **P4. Only calls into compiled code that take 50 µs or more per call count as "already compiled code".** Reason:
+  small builtin calls such as `list.append` are interpreter cost, and the port removes it. Wait time (wall clock −
+  CPU time) is excluded here.

@@ -1,44 +1,44 @@
 # FAQ
 
-**zig-anything이 코드를 Zig로 번역하나?**
-아니다. 원본을 기록하고 포트를 대조한다. 포트는 사람이나 코딩 에이전트가 쓴다.
-`go`는 에이전트를 돌릴 수 있지만 모델을 직접 부르지 않는다.
+**Does zig-anything translate code to Zig?**
+No. It records the original and checks the port against it. A person or a coding agent writes the port.
+`go` can run an agent, but it does not call a model itself.
 
-**"동작이 같다"는 무엇을 뜻하나?**
-기록된 모든 케이스에서 결과가 같다는 뜻이다. 정수와 실수, 키 순서, NaN과 -0, 오류 타입
-(Go는 메시지까지), C 크래시 신호를 구분한다. 기록하지 않은 입력에 대해서는 아무것도
-증명하지 않는다. `fuzz`와 `--inputs`로 범위를 넓힌다.
+**What does "the same behavior" mean?**
+It means the result is the same in every recorded case. It tells apart ints and floats, key order, NaN and -0, error types
+(Go: messages too) and C crash signals. It proves nothing about inputs that
+are not recorded. `fuzz` and `--inputs` widen the range.
 
-**원본에 버그가 있으면?**
-원본이 정답이므로 포트도 그 버그를 따라 한다. 고칠지는 사용자가 정한다. 고친다면 원본을 먼저
-고치고 다시 `record`한다(tcli의 쓰기 오류가 그 예다).
+**What if the original has a bug?**
+The original is the reference, so the port copies that bug too. You decide whether to fix it. To fix it, fix the original
+first and `record` again (the write error in tcli is an example).
 
-**기록이 오래되면?**
-`record`는 원본 파일의 SHA-256을 저장한다. 원본이 바뀌면 `diff`와 `gate`가 실패하고
-다시 기록하라고 알린다. `enable`이 붙인 블록은 해시에서 뺀다.
+**What if the recording goes stale?**
+`record` stores the SHA-256 of the original file. When the original changes, `diff` and `gate` fail and
+tell you to record again. The hash leaves out the block that `enable` adds.
 
-**두 번 실행해서 결과가 다르면?**
-unit 모드는 그 케이스를 flaky로 표시하고 대조에서 뺀다. app 모드는 다른 토큰을 `{{*}}`,
-다른 줄 구간을 `...`로 바꾼다. 시각·UUID는 정규화기가 먼저 가린다.
+**What if two runs give different results?**
+Unit mode marks that case flaky and leaves it out of the check. App mode replaces differing tokens with `{{*}}` and
+differing line ranges with `...`. The normalizers mask timestamps and UUIDs first.
 
-**왜 내 포트가 원본보다 느린가?**
-호출마다 값을 JSON으로 주고받는 비용(Python 약 6 µs, JS 약 1.5 µs)이 든다. 함수 하나가
-수백 ns라면 이 비용이 더 크다. `bench`가 "port a bigger unit"이라고 하면 그 함수들을 부르는 더 큰 코드를 옮긴다.
-C 유닛은 JSON 없이 같은 심볼을 직접 링크한다.
+**Why is my port slower than the original?**
+Each call passes values as JSON, and that costs time (Python about 6 µs, JS about 1.5 µs). When one function
+takes a few hundred ns, this cost is larger. When `bench` says "port a bigger unit", port the larger code that calls those functions.
+C units link the same symbols directly, without JSON.
 
-**port.zig에서 `@ptrCast`를 쓰면 안 되나?**
-`gate`가 막는다. 안전하지 않은 코드는 생성된 `bridge.zig`와 `zart.zig`만 가진다. 꼭 필요하면
-같은 줄이나 바로 위 줄에 `// INFALLIBLE: 이유`를 쓴다.
+**Can I use `@ptrCast` in port.zig?**
+`gate` blocks it. Only the generated `bridge.zig` and `zart.zig` contain unsafe code. If you really need it,
+write `// INFALLIBLE: reason` on the same line or the line just above.
 
-**오류는 어떻게 내나?**
-원본 예외 이름과 같은 Zig 오류를 돌려준다(`error.ValueError`, `error.RangeError`,
-`error.ArithmeticException`). 메시지는 `zart.message(...)`로 정한다. Go는 반환 오류에
-`error.GoError`, 패닉에 `error.GoPanic`을 쓴다.
+**How do I return an error?**
+Return a Zig error with the same name as the original exception (`error.ValueError`, `error.RangeError`,
+`error.ArithmeticException`). Set the message with `zart.message(...)`. Go uses `error.GoError` for returned
+errors and `error.GoPanic` for panics.
 
-**기록 파일을 git에 넣어도 되나?**
-넣는 것을 권한다. 같은 입력이면 같은 파일이 나오도록 만들었다(시각, 임시 경로, 난수가 없다).
-`zig-anything/.drivers/`와 `zig-anything/.cache/`는 빼도 된다.
+**Can I commit the recording files to git?**
+Yes, we recommend it. The same input gives the same file (no timestamps, temporary paths or random numbers).
+You can leave out `zig-anything/.drivers/` and `zig-anything/.cache/`.
 
-**Windows에서 도나?**
-도구는 Windows용으로 빌드되지만, 드라이버가 fork와 POSIX 경로를 쓰므로 Linux와 macOS를
-대상으로 한다.
+**Does it run on Windows?**
+The tool builds for Windows, but the drivers use fork and POSIX paths, so it targets Linux and
+macOS.
