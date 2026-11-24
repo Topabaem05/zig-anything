@@ -164,18 +164,27 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
 ## Batches (2026-11-23)
 
 * **K1. zart handles batches generically (`za_batch_new/run/fetch/free/len`; the ABI gets additions only).**
-  It receives the JSON array of items once and splits it into per-element text. `run` takes the remaining arguments and calls
-  the existing dispatcher for each item. Reason: bridge.zig does not change, and each item behaves exactly like a single call
-  that the recording already verifies.
+  It receives the items once and keeps them parsed (since 2026-11-24, K6; before, as per-element text). `run` parses the
+  remaining arguments once and gives each item to the same `invoke` that a single call uses. Reason: bridge.zig does not
+  change, and each item behaves exactly like a single call that the recording already verifies.
 * **K2. The error is the error of the earliest item, as in a loop.** A thread stops when an earlier error appears.
   The result is 'e' + `{"index":i,"type","message"}`.
 * **K3. At most one thread per 16 items, and by default as many threads as CPUs.** Reason: starting a thread costs more than
-  a small batch. wasm uses one thread.
+  a small batch. wasm uses one thread. Since 2026-11-24, with `threads=0` the first 512 items run on the calling thread
+  and are timed; the rest gets one thread per 250 µs of estimated work, up to the CPU count. Calls are counted in
+  `za_stats` once per chunk. Reason: for a 14 ns function, 15 threads took 5 ms and one thread 3 ms, and a shared atomic
+  counter per call stopped the threads from scaling.
 * **K4. Native ports always link libc.** Reason: Zig threads without libc are raw clones, so thread-local variables of
   a shared library loaded into a libc process (Python and so on) did not work on those threads
   (empty results). The port runs inside a libc process anyway.
 * **K5. Go, Java and C have no batches.** Reason: the original rust-anything is the same. Go and Java callers can easily
   run the original on threads.
+* **K6. Number batches cross packed (2026-11-24).** For a number parameter (`za_packed_scalars`), Python sends the items
+  as `{"$i64"|"$f64":[0,n]}` NUL + raw values (B5), and zart keeps them as 8-byte numbers, not JSON values. After
+  `za_batch_packed(h)`, a function that returns an integer (up to 64 bits) or a float answers 'q' + i64s or 'd' + f64s
+  instead of 'o' + JSON; errors stay 'e' + JSON. Other languages do not call it and keep JSON results. Reason: with
+  rust-anything's `page_count` over 200,000 items on Apple M5 Pro, a run took 22 ms (PyO3: 2.4–3 ms), mostly per-item
+  JSON text in Zig and `json.loads` + `_za_dec` in Python; now 3.1–3.6 ms, and the working-set growth 45 → 23 MiB.
 
 ## Profiling (2026-11-23)
 

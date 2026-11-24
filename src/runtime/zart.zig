@@ -10,6 +10,8 @@
 //!   za_call_id(fn_index, args_json, args_len, out, out_cap) -> i32 (tagged result)
 //!   za_fetch_tagged(out, out_cap)   za_fn_count()   za_fn_name(i, out, cap)
 //!   za_packed_params(fn_index) -> u32   arguments that take $f64/$i64
+//!   za_packed_scalars(fn_index) -> u32  number arguments (packed batch items)
+//!   za_batch_new / _len / _run / _fetch / _free, za_batch_packed(h)
 //!   za_stats(*Stats)   za_stats_reset()      memory counters (bench, tune)
 //! za_call_into and za_call_id write into a buffer the caller keeps and
 //! reuses (no allocation and no za_free per call). za_call_id also skips the
@@ -414,13 +416,21 @@ fn takesPacked(comptime T: type) bool {
     };
 }
 
-/// Bit i is set when argument i of `f` (after an Allocator) takes a packed list.
-fn packedMask(comptime f: anytype) u32 {
+fn isScalar(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .optional => |o| isScalar(o.child),
+        .int, .float => true,
+        else => false,
+    };
+}
+
+/// Bit i is set when argument i of `f` (after an Allocator) passes `pred`.
+fn argMask(comptime f: anytype, comptime pred: fn (type) bool) u32 {
     const info = @typeInfo(@TypeOf(f)).@"fn";
     const first = if (info.param_types.len > 0 and info.param_types[0].? == Allocator) 1 else 0;
     var mask: u32 = 0;
     for (info.param_types[first..], 0..) |p, i| {
-        if (i < 32 and takesPacked(p.?)) mask |= @as(u32, 1) << @intCast(i);
+        if (i < 32 and pred(p.?)) mask |= @as(u32, 1) << @intCast(i);
     }
     return mask;
 }
@@ -476,7 +486,22 @@ fn writeErr(w: *Writer, typ: []const u8, msg: []const u8) Writer.Error!void {
     try w.writeAll("}}");
 }
 
-fn invoke(comptime f: anytype, arena: Allocator, args: []const Value, w: *Writer) !void {
+/// Number type a packed result of `f` takes (i64 or f64), or null when its
+/// result is written as JSON only. f32 widens exactly as writeFloat does.
+fn PackedRet(comptime f: anytype) ?type {
+    const R = @typeInfo(@TypeOf(f)).@"fn".return_type.?;
+    const P = if (@typeInfo(R) == .error_union) @typeInfo(R).error_union.payload else R;
+    return switch (@typeInfo(P)) {
+        .int => |i| if ((i.signedness == .signed and i.bits <= 64) or (i.signedness == .unsigned and i.bits <= 63)) i64 else null,
+        .float => |fl| if (fl.bits <= 64) f64 else null,
+        else => null,
+    };
+}
+
+/// Calls `f` on decoded `args`. Writes `{"ok":...}` or `{"err":...}` to `w`
+/// and returns false, except when `bits` is set and `f` has a PackedRet:
+/// then a success stores the result's bits there and returns true.
+fn invoke(comptime f: anytype, arena: Allocator, args: []const Value, w: *Writer, bits: ?*u64) !bool {
     const F = @TypeOf(f);
     const info = @typeInfo(F).@"fn";
     const takes_alloc = info.param_types.len > 0 and info.param_types[0].? == Allocator;
@@ -484,7 +509,8 @@ fn invoke(comptime f: anytype, arena: Allocator, args: []const Value, w: *Writer
     const want = info.param_types.len - first;
     if (args.len != want) {
         var buf: [96]u8 = undefined;
-        return writeErr(w, "TypeError", std.fmt.bufPrint(&buf, "expected {d} arguments, got {d}", .{ want, args.len }) catch "wrong number of arguments");
+        try writeErr(w, "TypeError", std.fmt.bufPrint(&buf, "expected {d} arguments, got {d}", .{ want, args.len }) catch "wrong number of arguments");
+        return false;
     }
     var call_args: std.meta.ArgsTuple(F) = undefined;
     inline for (info.param_types, 0..) |p, i| {
@@ -494,7 +520,8 @@ fn invoke(comptime f: anytype, arena: Allocator, args: []const Value, w: *Writer
             call_args[i] = decode(p.?, arena, args[i - first]) catch |e| switch (e) {
                 error.TypeError => {
                     var buf: [160]u8 = undefined;
-                    return writeErr(w, "TypeError", std.fmt.bufPrint(&buf, "argument {d}: expected {s}", .{ i - first + 1, @typeName(p.?) }) catch "bad argument");
+                    try writeErr(w, "TypeError", std.fmt.bufPrint(&buf, "argument {d}: expected {s}", .{ i - first + 1, @typeName(p.?) }) catch "bad argument");
+                    return false;
                 },
                 error.OutOfMemory => return error.OutOfMemory,
             };
@@ -502,17 +529,21 @@ fn invoke(comptime f: anytype, arena: Allocator, args: []const Value, w: *Writer
     }
     msg_len = 0;
     const R = info.return_type.?;
-    if (@typeInfo(R) == .error_union) {
-        const result = @call(.auto, f, call_args) catch |err| return writeErr(w, @errorName(err), msg_buf[0..msg_len]);
-        try w.writeAll("{\"ok\":");
-        try encode(w, result);
-        try w.writeByte('}');
-    } else {
-        const result = @call(.auto, f, call_args);
-        try w.writeAll("{\"ok\":");
-        try encode(w, result);
-        try w.writeByte('}');
-    }
+    const result = if (@typeInfo(R) == .error_union)
+        @call(.auto, f, call_args) catch |err| {
+            try writeErr(w, @errorName(err), msg_buf[0..msg_len]);
+            return false;
+        }
+    else
+        @call(.auto, f, call_args);
+    if (comptime PackedRet(f)) |N| if (bits) |b| {
+        b.* = if (N == i64) @bitCast(@as(i64, @intCast(result))) else @bitCast(@as(f64, @floatCast(result)));
+        return true;
+    };
+    try w.writeAll("{\"ok\":");
+    try encode(w, result);
+    try w.writeByte('}');
+    return false;
 }
 
 /// Splits `{"ok":V}` / `{"err":E}` into a tag byte and V / E.
@@ -544,9 +575,45 @@ pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
         pub const functions = names;
         pub const packed_masks: [names.len]u32 = blk: {
             var m: [names.len]u32 = undefined;
-            for (names, 0..) |n, i| m[i] = packedMask(@field(Port, n));
+            for (names, 0..) |n, i| m[i] = argMask(@field(Port, n), takesPacked);
             break :blk m;
         };
+        /// Bit i: argument i is a number (or an optional one), so batch items
+        /// for it may arrive packed.
+        pub const scalar_masks: [names.len]u32 = blk: {
+            var m: [names.len]u32 = undefined;
+            for (names, 0..) |n, i| m[i] = argMask(@field(Port, n), isScalar);
+            break :blk m;
+        };
+        /// 'q' (i64) or 'd' (f64) when function i can return packed results, else 0.
+        pub const packed_ret: [names.len]u8 = blk: {
+            var m: [names.len]u8 = undefined;
+            for (names, 0..) |n, i| m[i] = if (PackedRet(@field(Port, n))) |N| (if (N == i64) 'q' else 'd') else 0;
+            break :blk m;
+        };
+
+        /// Runs function `id` on decoded arguments with this thread's scratch
+        /// memory, as callScratch does with JSON text. Returns null when
+        /// `bits` received a packed result (see invoke), else the result
+        /// text, valid until the next call on this thread. The caller counts
+        /// the call in stats.calls (batches add theirs once per chunk: one
+        /// shared atomic per call stops threads from scaling).
+        pub fn callValues(id: u32, args: []const Value, bits: ?*u64) Allocator.Error!?[]const u8 {
+            const s = scratchState();
+            _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
+            if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
+            const arena = s.arena.allocator();
+            var out: Writer.Allocating = .init(arena);
+            inline for (names, 0..) |n, k| {
+                if (k == id) {
+                    const stored = invoke(@field(Port, n), arena, args, &out.writer, bits) catch return error.OutOfMemory;
+                    if (stored) return null;
+                    s.last = out.written();
+                    return s.last;
+                }
+            }
+            return "{\"err\":{\"type\":\"ZartUnknownFunction\",\"message\":\"bad function index\"}}";
+        }
 
         /// Runs one call. The result is owned by `gpa`.
         pub fn call(gpa: Allocator, name: []const u8, input: []const u8) Allocator.Error![]u8 {
@@ -579,7 +646,10 @@ pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
                 return writeErr(w, "ZartProtocolError", "arguments are not valid JSON");
             if (args != .array) return writeErr(w, "ZartProtocolError", "arguments must be a JSON array");
             inline for (names) |n| {
-                if (std.mem.eql(u8, n, name)) return invoke(@field(Port, n), arena, args.array.items, w);
+                if (std.mem.eql(u8, n, name)) {
+                    _ = try invoke(@field(Port, n), arena, args.array.items, w, null);
+                    return;
+                }
             }
             return writeErr(w, "ZartUnknownFunction", name);
         }
@@ -656,6 +726,11 @@ pub fn exportAbi(comptime D: type) void {
         fn packedParams(id: u32) callconv(.c) u32 {
             return if (id < D.packed_masks.len) D.packed_masks[id] else 0;
         }
+        /// Arguments of function `id` that are numbers: batch items for them
+        /// may arrive packed (za_batch_new).
+        fn packedScalars(id: u32) callconv(.c) u32 {
+            return if (id < D.scalar_masks.len) D.scalar_masks[id] else 0;
+        }
         fn fnCount() callconv(.c) u32 {
             return D.functions.len;
         }
@@ -694,6 +769,7 @@ pub fn exportAbi(comptime D: type) void {
     @export(&S.resetStats, .{ .name = "za_stats_reset" });
     @export(&S.fnName, .{ .name = "za_fn_name" });
     @export(&S.packedParams, .{ .name = "za_packed_params" });
+    @export(&S.packedScalars, .{ .name = "za_packed_scalars" });
     @export(&S.fetch, .{ .name = "za_fetch" });
     @export(&S.free, .{ .name = "za_free" });
     @export(&S.alloc, .{ .name = "za_alloc" });
@@ -873,62 +949,41 @@ fn freeRng() std.Random {
 
 // ------------------------------------------------------------ batches
 
-/// Splits the text of a JSON array into the exact texts of its top-level
-/// elements. Returns null when `text` is not one well-formed array.
-pub fn splitArray(arena: Allocator, text: []const u8) Allocator.Error!?[]const []const u8 {
-    const ws = " \t\r\n";
-    const t = std.mem.trim(u8, text, ws);
-    if (t.len < 2 or t[0] != '[' or t[t.len - 1] != ']') return null;
-    var list: std.ArrayList([]const u8) = .empty;
-    var depth: usize = 0;
-    var in_str = false;
-    var esc = false;
-    var start: usize = 1;
-    const end = t.len - 1;
-    var i: usize = 1;
-    while (i < end) : (i += 1) {
-        const c = t[i];
-        if (in_str) {
-            if (esc) {
-                esc = false;
-            } else if (c == '\\') {
-                esc = true;
-            } else if (c == '"') in_str = false;
-            continue;
-        }
-        switch (c) {
-            '"' => in_str = true,
-            '[', '{' => depth += 1,
-            ']', '}' => {
-                if (depth == 0) return null;
-                depth -= 1;
-            },
-            ',' => if (depth == 0) {
-                const e = std.mem.trim(u8, t[start..i], ws);
-                if (e.len == 0) return null;
-                try list.append(arena, e);
-                start = i + 1;
-            },
-            else => {},
-        }
-    }
-    if (in_str or depth != 0) return null;
-    const last = std.mem.trim(u8, t[start..end], ws);
-    if (last.len > 0) {
-        try list.append(arena, last);
-    } else if (list.items.len > 0) return null;
-    return list.items;
-}
-
-/// Items of one batch: kept in Zig between runs so they cross the bridge once.
+/// Items of one batch: kept in Zig between runs so they cross the bridge
+/// once, already parsed. Each run decodes them per call, as a loop would.
 const BatchState = struct {
     fn_id: u32,
     param: u32,
     mem: std.heap.ArenaAllocator,
-    items: []const []const u8,
+    items: Items,
     out: std.heap.ArenaAllocator,
-    /// Tagged result of the last run ('o' + array, or 'e' + error).
+    /// Results as raw numbers ('q'/'d' + 8 bytes each) when the caller asked
+    /// for them (za_batch_packed) and the function returns a number.
+    packed_results: bool = false,
+    /// Tagged result of the last run ('o' + array, 'e' + error, or 'q'/'d').
     result: []const u8 = &.{},
+};
+
+/// Batch items: parsed JSON values, or packed numbers (8 bytes each, made
+/// into a Value only when the item runs).
+const Items = union(enum) {
+    json: []const Value,
+    ints: []const i64,
+    floats: []const f64,
+
+    fn len(self: Items) usize {
+        return switch (self) {
+            inline else => |x| x.len,
+        };
+    }
+
+    fn get(self: Items, i: usize) Value {
+        return switch (self) {
+            .json => |x| x[i],
+            .ints => |x| .{ .integer = x[i] },
+            .floats => |x| .{ .float = x[i] },
+        };
+    }
 };
 
 const no_error = std.math.maxInt(usize);
@@ -936,11 +991,14 @@ const no_error = std.math.maxInt(usize);
 const Chunk = struct {
     lo: usize,
     hi: usize,
-    name: []const u8,
-    items: []const []const u8,
-    prefix: []const u8,
-    suffix: []const u8,
+    fn_id: u32,
+    param: u32,
+    items: Items,
+    /// This chunk's copy of the arguments; the batched slot changes per item.
+    args: []Value,
     results: [][]const u8,
+    /// Packed results (bits per item), or null for JSON results.
+    bits: ?[]u64,
     first_err: *usize,
     arena: std.heap.ArenaAllocator,
     err_index: usize = no_error,
@@ -950,16 +1008,17 @@ const Chunk = struct {
 
 fn runChunk(comptime D: type, c: *Chunk) void {
     const a = c.arena.allocator();
-    var input: std.ArrayList(u8) = .empty;
     var i = c.lo;
+    var calls: u64 = 0;
+    defer _ = statAdd(&stats.calls, calls);
     while (i < c.hi) : (i += 1) {
         // An earlier item already failed: the result is that error.
         if (i > @atomicLoad(usize, c.first_err, .monotonic)) break;
-        input.clearRetainingCapacity();
-        input.appendSlice(a, c.prefix) catch return markOom(c);
-        input.appendSlice(a, c.items[i]) catch return markOom(c);
-        input.appendSlice(a, c.suffix) catch return markOom(c);
-        const res = D.callScratch(c.name, input.items) catch return markOom(c);
+        c.args[c.param] = c.items.get(i);
+        const slot = if (c.bits) |b| &b[i] else null;
+        const out = D.callValues(c.fn_id, c.args, slot) catch return markOom(c);
+        calls += 1;
+        const res = out orelse continue;
         const t = tagged(res);
         if (t.tag == 'e') {
             c.err_index = i;
@@ -987,66 +1046,96 @@ fn workerMain(comptime D: type, c: *Chunk) void {
 
 const can_thread = !builtin.single_threaded and !builtin.cpu.arch.isWasm();
 
-/// Runs `name` over every item with the other arguments in `args_text` (a
-/// JSON array without the batched one), on up to `threads` threads (0: one
-/// per CPU). Writes the tagged result to `st.result`.
+/// Monotonic nanoseconds, or 0 without a clock (then batches use the CPU count).
+fn monoNs() u64 {
+    if (comptime builtin.cpu.arch.isWasm() or !builtin.link_libc) return 0;
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// Items a batch first runs on the calling thread to time the function.
+const batch_probe = 512;
+/// Work each extra thread must get to pay for starting it.
+const ns_per_worker = 250 * std.time.ns_per_us;
+
+/// Runs the function over every item with the other arguments in
+/// `args_text` (a JSON array without the batched one), on up to `threads`
+/// threads (0: one per CPU). Writes the tagged result to `st.result`.
 fn runBatch(comptime D: type, st: *BatchState, args_text: []const u8, threads: u32) Allocator.Error!void {
     _ = st.out.reset(.{ .retain_with_limit = scratch_retain });
     const oa = st.out.allocator();
-    const name = D.functions[st.fn_id];
-    const other = try splitArray(oa, args_text) orelse {
+    const parsed = std.json.parseFromSliceLeaky(Value, oa, args_text, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    const other = if (parsed) |v| (if (v == .array) v.array.items else null) else null;
+    if (other == null) {
         st.result = "e{\"type\":\"ZartProtocolError\",\"message\":\"batch arguments must be a JSON array\"}";
         return;
-    };
-    if (st.param > other.len) {
+    }
+    if (st.param > other.?.len) {
         st.result = "e{\"type\":\"TypeError\",\"message\":\"batch: too few arguments for the batched position\"}";
         return;
     }
-    var pre: std.ArrayList(u8) = .empty;
-    try pre.append(oa, '[');
-    for (other[0..st.param]) |x| {
-        try pre.appendSlice(oa, x);
-        try pre.append(oa, ',');
-    }
-    var suf: std.ArrayList(u8) = .empty;
-    for (other[st.param..]) |x| {
-        try suf.append(oa, ',');
-        try suf.appendSlice(oa, x);
-    }
-    try suf.append(oa, ']');
 
-    const n = st.items.len;
+    const n = st.items.len();
     const results = try oa.alloc([]const u8, n);
+    const tag: u8 = if (st.packed_results) D.packed_ret[st.fn_id] else 0;
+    const bits: ?[]u64 = if (tag != 0) try oa.alloc(u64, n) else null;
     var first_err: usize = no_error;
     var want: usize = if (threads == 0) (if (can_thread) std.Thread.getCpuCount() catch 1 else 1) else threads;
     if (!can_thread) want = 1;
-    // At least 16 items per thread: spawning costs more than tiny chunks.
-    const workers = @max(1, @min(want, n / 16));
-    const chunks = try oa.alloc(Chunk, workers);
-    for (chunks, 0..) |*c, k| c.* = .{
-        .lo = n * k / workers,
-        .hi = n * (k + 1) / workers,
-        .name = name,
-        .items = st.items,
-        .prefix = pre.items,
-        .suffix = suf.items,
-        .results = results,
-        .first_err = &first_err,
-        .arena = .init(allocator),
-    };
+    // Chunk 0 runs first, on this thread. With threads == 0 it is a probe:
+    // the rest goes to as many threads as its estimated time pays for.
+    // Thread starts cost more than whole runs of a cheap function.
+    const probe = if (threads == 0 and want > 1) @min(n, batch_probe) else 0;
+    var workers = @max(1, @min(want, (n - probe) / 16));
+    const chunks = try oa.alloc(Chunk, workers + 1);
+    for (chunks) |*c| {
+        const args = try oa.alloc(Value, other.?.len + 1);
+        @memcpy(args[0..st.param], other.?[0..st.param]);
+        @memcpy(args[st.param + 1 ..], other.?[st.param..]);
+        c.* = .{
+            .lo = 0,
+            .hi = probe,
+            .fn_id = st.fn_id,
+            .param = st.param,
+            .items = st.items,
+            .args = args,
+            .results = results,
+            .bits = bits,
+            .first_err = &first_err,
+            .arena = .init(allocator),
+        };
+    }
     defer for (chunks) |*c| c.arena.deinit();
+    if (probe > 0) {
+        const t0 = monoNs();
+        runChunk(D, &chunks[0]);
+        const spent = monoNs() -| t0;
+        if (t0 != 0 and n > probe) {
+            const rest_ns = spent / probe * (n - probe) + spent % probe * (n - probe) / probe;
+            workers = @max(1, @min(workers, rest_ns / ns_per_worker));
+        }
+    }
+    const rest = chunks[1 .. workers + 1];
+    for (rest, 0..) |*c, k| {
+        c.lo = probe + (n - probe) * k / workers;
+        c.hi = probe + (n - probe) * (k + 1) / workers;
+    }
     if (comptime can_thread) {
         const handles = try oa.alloc(?std.Thread, workers);
         @memset(handles, null);
-        for (chunks[1..], 1..) |*c, k| {
+        for (rest[1..], 1..) |*c, k| {
             handles[k] = std.Thread.spawn(.{}, workerMain, .{ D, c }) catch null;
         }
-        runChunk(D, &chunks[0]);
-        for (chunks[1..], 1..) |*c, k| {
+        runChunk(D, &rest[0]);
+        for (rest[1..], 1..) |*c, k| {
             if (handles[k]) |h| h.join() else runChunk(D, c);
         }
     } else {
-        for (chunks) |*c| runChunk(D, c);
+        for (rest) |*c| runChunk(D, c);
     }
 
     if (first_err != no_error) {
@@ -1057,6 +1146,13 @@ fn runBatch(comptime D: type, st: *BatchState, args_text: []const u8, threads: u
             st.result = try std.fmt.allocPrint(oa, "e{{\"index\":{d},{s}", .{ first_err, if (body.len > 1) body[1..] else "}" });
             return;
         };
+    }
+    if (bits) |b| {
+        const out = try oa.alloc(u8, 1 + 8 * n);
+        out[0] = tag;
+        for (b, 0..) |x, i| std.mem.writeInt(u64, out[1 + 8 * i ..][0..8], x, .little);
+        st.result = out;
+        return;
     }
     var total: usize = 3 + n;
     for (results) |r| total += r.len;
@@ -1070,6 +1166,37 @@ fn runBatch(comptime D: type, st: *BatchState, args_text: []const u8, threads: u
     st.result = out.items;
 }
 
+/// Parses the items of za_batch_new: a JSON array, or (for a number
+/// parameter, see scalar_masks) {"$i64"|"$f64":[0,n]} NUL + n packed values.
+/// Returns null for bad input.
+fn batchItems(comptime D: type, ma: Allocator, id: u32, param: u32, input: []const u8) Allocator.Error!?Items {
+    if (std.mem.indexOfScalar(u8, input, 0)) |nul| {
+        if (param >= 32 or D.scalar_masks[id] >> @intCast(param) & 1 == 0) return null;
+        const head = std.json.parseFromSliceLeaky(Value, ma, input[0..nul], .{}) catch return null;
+        const is_f = marker(head, "$f64") != null;
+        const r = marker(head, "$f64") orelse marker(head, "$i64") orelse return null;
+        if (r != .array or r.array.items.len != 2 or r.array.items[0] != .integer or r.array.items[1] != .integer) return null;
+        const tail = input[nul + 1 ..];
+        const count = std.math.cast(usize, r.array.items[1].integer) orelse return null;
+        if (r.array.items[0].integer != 0 or count > tail.len / 8) return null;
+        const raw = tail[0 .. count * 8];
+        if (is_f) {
+            const out = try ma.alloc(f64, count);
+            for (out, 0..) |*o, i| o.* = @bitCast(std.mem.readInt(u64, raw[i * 8 ..][0..8], .little));
+            return .{ .floats = out };
+        }
+        const out = try ma.alloc(i64, count);
+        for (out, 0..) |*o, i| o.* = std.mem.readInt(i64, raw[i * 8 ..][0..8], .little);
+        return .{ .ints = out };
+    }
+    const text = try ma.dupe(u8, input);
+    const v = std.json.parseFromSliceLeaky(Value, ma, text, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return if (v == .array) .{ .json = v.array.items } else null;
+}
+
 fn exportBatch(comptime D: type) void {
     const B = struct {
         /// za_batch_new(fn index, batched parameter position, JSON array of
@@ -1077,10 +1204,8 @@ fn exportBatch(comptime D: type) void {
         fn new(id: u32, param: u32, ip: [*]const u8, il: u32) callconv(.c) usize {
             if (id >= D.functions.len) return 0;
             const st = allocator.create(BatchState) catch return 0;
-            st.* = .{ .fn_id = id, .param = param, .mem = .init(allocator), .items = &.{}, .out = .init(allocator) };
-            const ma = st.mem.allocator();
-            const text = ma.dupe(u8, ip[0..il]) catch return fail(st);
-            st.items = (splitArray(ma, text) catch return fail(st)) orelse return fail(st);
+            st.* = .{ .fn_id = id, .param = param, .mem = .init(allocator), .items = .{ .json = &.{} }, .out = .init(allocator) };
+            st.items = (batchItems(D, st.mem.allocator(), id, param, ip[0..il]) catch return fail(st)) orelse return fail(st);
             return @intFromPtr(st);
         }
         fn fail(st: *BatchState) usize {
@@ -1089,10 +1214,20 @@ fn exportBatch(comptime D: type) void {
             allocator.destroy(st);
             return 0;
         }
+        /// Asks for packed results ('q' + i64s or 'd' + f64s, little-endian)
+        /// from later runs. Returns the tag, or 0 when the function's result
+        /// is not a number (results stay JSON).
+        fn packedResults(h: usize) callconv(.c) u32 {
+            if (h == 0) return 0;
+            const st: *BatchState = @ptrFromInt(h);
+            const tag = D.packed_ret[st.fn_id];
+            st.packed_results = tag != 0;
+            return tag;
+        }
         fn len(h: usize) callconv(.c) u32 {
             if (h == 0) return 0;
             const st: *BatchState = @ptrFromInt(h);
-            return @intCast(st.items.len);
+            return @intCast(st.items.len());
         }
         /// Same return convention as za_call_id; the result is 'o' + JSON
         /// array of results, or 'e' + the first failing item's error with
@@ -1121,6 +1256,7 @@ fn exportBatch(comptime D: type) void {
     };
     @export(&B.new, .{ .name = "za_batch_new" });
     @export(&B.len, .{ .name = "za_batch_len" });
+    @export(&B.packedResults, .{ .name = "za_batch_packed" });
     @export(&B.run, .{ .name = "za_batch_run" });
     @export(&B.fetch, .{ .name = "za_batch_fetch" });
     @export(&B.free, .{ .name = "za_batch_free" });
@@ -1265,27 +1401,10 @@ test "the counting allocator tracks live and peak bytes" {
     try std.testing.expectEqual(before, stats.live);
 }
 
-test "splitArray keeps element texts exactly" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const xs = (try splitArray(a, " [1.0, \"a,]\\\"b\", [2,[3]], {\"k\":[1,2]}, {\"$nan\":1} ] ")).?;
-    try std.testing.expectEqual(@as(usize, 5), xs.len);
-    try std.testing.expectEqualStrings("1.0", xs[0]);
-    try std.testing.expectEqualStrings("\"a,]\\\"b\"", xs[1]);
-    try std.testing.expectEqualStrings("[2,[3]]", xs[2]);
-    try std.testing.expectEqualStrings("{\"k\":[1,2]}", xs[3]);
-    try std.testing.expectEqual(@as(usize, 0), (try splitArray(a, "[]")).?.len);
-    try std.testing.expect((try splitArray(a, "[1,]")) == null);
-    try std.testing.expect((try splitArray(a, "[1,,2]")) == null);
-    try std.testing.expect((try splitArray(a, "[\"x]")) == null);
-    try std.testing.expect((try splitArray(a, "{}")) == null);
-}
-
 fn batchFor(id: u32, param: u32, items: []const u8) !*BatchState {
     const st = try allocator.create(BatchState);
-    st.* = .{ .fn_id = id, .param = param, .mem = .init(allocator), .items = &.{}, .out = .init(allocator) };
-    st.items = (try splitArray(st.mem.allocator(), try st.mem.allocator().dupe(u8, items))).?;
+    st.* = .{ .fn_id = id, .param = param, .mem = .init(allocator), .items = .{ .json = &.{} }, .out = .init(allocator) };
+    st.items = (try batchItems(TD, st.mem.allocator(), id, param, items)).?;
     return st;
 }
 
@@ -1344,6 +1463,78 @@ test "batch reports the first failing item, as a loop would" {
         try runBatch(TD, st, "[1]", threads);
         try std.testing.expectEqualStrings("e{\"index\":3,\"type\":\"ZeroDivisionError\",\"message\":\"float division by zero\"}", st.result);
     }
+}
+
+test "packed batch items and results match the JSON form" {
+    // add(item, 10) with items 0..99 sent packed, results JSON and packed.
+    var vals: [100]i64 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @intCast(i);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    try buf.appendSlice(std.testing.allocator, "{\"$i64\":[0,100]}\x00");
+    for (vals) |v| try buf.appendSlice(std.testing.allocator, &std.mem.toBytes(std.mem.nativeToLittle(i64, v)));
+    const st = try batchFor(0, 0, buf.items);
+    defer freeBatch(st);
+    try runBatch(TD, st, "[10]", 4);
+    try std.testing.expect(std.mem.startsWith(u8, st.result, "o[10,11,12,"));
+    st.packed_results = true;
+    for ([_]u32{ 1, 4 }) |threads| {
+        try runBatch(TD, st, "[10]", threads);
+        try std.testing.expectEqual(@as(usize, 1 + 800), st.result.len);
+        try std.testing.expectEqual(@as(u8, 'q'), st.result[0]);
+        for (0..100) |i| try std.testing.expectEqual(@as(i64, @intCast(i + 10)), std.mem.readInt(i64, st.result[1 + 8 * i ..][0..8], .little));
+    }
+    // Errors keep their index in packed mode: div(1, item) with zeros at 3 and 70.
+    var fl: [100]f64 = @splat(2);
+    fl[3] = 0;
+    fl[70] = 0;
+    var fbuf: std.ArrayList(u8) = .empty;
+    defer fbuf.deinit(std.testing.allocator);
+    try fbuf.appendSlice(std.testing.allocator, "{\"$f64\":[0,100]}\x00");
+    for (fl) |v| try fbuf.appendSlice(std.testing.allocator, &std.mem.toBytes(std.mem.nativeToLittle(u64, @bitCast(v))));
+    const st2 = try batchFor(2, 1, fbuf.items);
+    defer freeBatch(st2);
+    st2.packed_results = TD.packed_ret[2] != 0;
+    try std.testing.expectEqual(@as(u8, 'd'), TD.packed_ret[2]);
+    try runBatch(TD, st2, "[1]", 8);
+    try std.testing.expectEqualStrings("e{\"index\":3,\"type\":\"ZeroDivisionError\",\"message\":\"float division by zero\"}", st2.result);
+    // Float items into an int parameter fail per item, as JSON floats do.
+    const st3 = try batchFor(0, 0, "[1.5,2]");
+    defer freeBatch(st3);
+    try runBatch(TD, st3, "[1]", 1);
+    try std.testing.expectEqualStrings("e{\"index\":0,\"type\":\"TypeError\",\"message\":\"argument 1: expected i64\"}", st3.result);
+    // Packed items only for number parameters; upper's result stays JSON.
+    var ma: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer ma.deinit();
+    try std.testing.expect((try batchItems(TD, ma.allocator(), 3, 0, "{\"$i64\":[0,0]}\x00")) == null);
+    try std.testing.expect((try batchItems(TD, ma.allocator(), 0, 0, "{\"$i64\":[0,2]}\x00" ++ "12345678")) == null);
+    try std.testing.expect((try batchItems(TD, ma.allocator(), 0, 0, "{\"x\":1}")) == null);
+    try std.testing.expectEqual(@as(u8, 0), TD.packed_ret[3]);
+    try std.testing.expectEqual(@as(u32, 0b11), TD.scalar_masks[0]);
+    try std.testing.expectEqual(@as(u32, 0), TD.scalar_masks[3]);
+}
+
+test "batch probe: items after the probe and errors after it" {
+    // div(1, item) over 3000 items, zeros at 1500 and 2900; then add over 3000.
+    var items: std.ArrayList(u8) = .empty;
+    defer items.deinit(std.testing.allocator);
+    try items.append(std.testing.allocator, '[');
+    for (0..3000) |i| {
+        if (i > 0) try items.append(std.testing.allocator, ',');
+        try items.appendSlice(std.testing.allocator, if (i == 1500 or i == 2900) "0" else "4");
+    }
+    try items.append(std.testing.allocator, ']');
+    const st = try batchFor(2, 1, items.items);
+    defer freeBatch(st);
+    for ([_]u32{ 0, 1, 7 }) |threads| {
+        try runBatch(TD, st, "[1]", threads);
+        try std.testing.expectEqualStrings("e{\"index\":1500,\"type\":\"ZeroDivisionError\",\"message\":\"float division by zero\"}", st.result);
+    }
+    const st2 = try batchFor(0, 0, items.items);
+    defer freeBatch(st2);
+    st2.packed_results = true;
+    try runBatch(TD, st2, "[1]", 0);
+    for (0..3000) |i| try std.testing.expectEqual(@as(i64, if (i == 1500 or i == 2900) 1 else 5), std.mem.readInt(i64, st2.result[1 + 8 * i ..][0..8], .little));
 }
 
 test "pinned random matches CPython after random.seed(0)" {

@@ -13,6 +13,7 @@
 import array as _za_array
 import builtins as _za_builtins
 import ctypes as _za_ctypes
+import operator as _za_operator
 import importlib.util as _za_util
 import os as _za_os
 import sys as _za_sys
@@ -34,6 +35,9 @@ _fetch_tagged = None
 # Function index -> argument positions that take a packed $f64/$i64 list
 # (za_packed_params; empty for libraries built before it).
 _packed = {}
+# Function index -> number argument positions (za_packed_scalars): batch
+# items for them may go packed.
+_scalars = {}
 _original_mod = None
 _cfg = {}
 # _fast[0] is True when calls can go straight to the port: mode "new", no
@@ -93,6 +97,9 @@ def _load():
             lib.za_batch_fetch.restype = c.c_uint32
             lib.za_batch_free.argtypes = [c.c_void_p]
             lib.za_batch_free.restype = None
+            if hasattr(lib, "za_batch_packed"):
+                lib.za_batch_packed.argtypes = [c.c_void_p]
+                lib.za_batch_packed.restype = c.c_uint32
         if hasattr(lib, "za_call_id") and _same_order(lib):
             # No argtypes: every argument is a 32-bit int, bytes or a pointer
             # object, which ctypes passes without converter calls.
@@ -105,6 +112,13 @@ def _load():
                     m = lib.za_packed_params(i)
                     if m:
                         _packed[i] = tuple(j for j in range(32) if m >> j & 1)
+            if hasattr(lib, "za_packed_scalars"):
+                lib.za_packed_scalars.argtypes = [c.c_uint32]
+                lib.za_packed_scalars.restype = c.c_uint32
+                for i in range(len(FUNCTIONS)):
+                    m = lib.za_packed_scalars(i)
+                    if m:
+                        _scalars[i] = tuple(j for j in range(32) if m >> j & 1)
         _lib = lib
         _fast[0] = _cfg["mode"] == "new" and not _cfg["off"]
     return _lib
@@ -191,14 +205,18 @@ def _pack(a):
     """(key, bytes) for a list (or tuple) of at least _PACK_MIN items that are
     all floats ("$f64") or all ints within int64 ("$i64"), else None. The
     port gets the same values as through JSON, without per-item text."""
-    if (type(a) is not list and type(a) is not tuple) or len(a) < _PACK_MIN:
+    n = len(a)
+    if (type(a) is not list and type(a) is not tuple) or n < _PACK_MIN:
         return None
-    ts = set(map(type, a))
-    if ts == _FLOATS:
+    # Exact types: bool (an int subclass) and other subclasses go as JSON.
+    t = type(a[0])
+    if t is float:
         code, key = "d", "$f64"
-    elif ts == _INTS:
+    elif t is int:
         code, key = "q", "$i64"
     else:
+        return None
+    if _za_operator.countOf(map(type, a), t) != n:
         return None
     try:
         arr = _za_array.array(code, a)
@@ -449,11 +467,22 @@ class _ZaBatch:
                 raise
             _log(_cfg["fallback_log"], "%s.%s batch load: %s" % (UNIT, self._fn, e))
             return
-        payload = _za_dumps([_za_enc(x) for x in self.items]).encode()
-        h = lib.za_batch_new(FUNCTIONS.index(self._fn), self._param, payload, len(payload))
+        fid = FUNCTIONS.index(self._fn)
+        p = _pack(self.items) if self._param in _scalars.get(fid, ()) else None
+        if p is not None:
+            # Packed items: the head names them, the values follow the NUL.
+            key, raw = p
+            payload = b'{"%s":[0,%d]}\0' % (key.encode(), len(raw) // 8) + raw
+        elif _plain_list(self.items):
+            payload = _za_dumps(self.items).encode()
+        else:
+            payload = _za_dumps([_za_enc(x) for x in self.items]).encode()
+        h = lib.za_batch_new(fid, self._param, payload, len(payload))
         if not h:
             raise MemoryError("zig-anything: za_batch_new failed")
         self._h, self._lib = h, lib
+        if hasattr(lib, "za_batch_packed"):
+            lib.za_batch_packed(h)  # number results come back packed
 
     def __len__(self):
         return len(self.items)
@@ -474,13 +503,25 @@ class _ZaBatch:
         if r < 0:
             if r == _MIN_I32:
                 raise MemoryError("zig-anything: za_batch_run ran out of memory")
-            cap = -r
-            b = _new_buffer(cap)
-            r = lib.za_batch_fetch(self._h, b[2], cap)
+            cap = max(-r, b[1] * 2)
+            nb = _new_buffer(cap)
+            r = lib.za_batch_fetch(self._h, nb[2], cap)
+            if cap <= 1 << 24:
+                _tls.f = nb
+            b = nb
         ba = b[0]
-        v = _za_json.loads(ba[1:r])
-        if ba[0] == 111:  # 'o'
-            return _za_dec(v)
+        tag = ba[0]
+        if tag == 113 or tag == 100:  # 'q' / 'd': packed int64 / float64 results
+            code = "q" if tag == 113 else "d"
+            if _LITTLE:
+                return memoryview(ba)[1:r].cast(code).tolist()
+            arr = _za_array.array(code, bytes(ba[1:r]))
+            arr.byteswap()
+            return arr.tolist()
+        body = bytes(ba[1:r])
+        v = _za_json.loads(body)
+        if tag == 111:  # 'o'
+            return v if b'"$' not in body else _za_dec(v)
         raise _exc_type(v["type"])(v["message"])
 
     def run(self, *args):
