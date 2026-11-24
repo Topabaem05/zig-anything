@@ -52,6 +52,9 @@ pub const Function = struct {
     /// own name (`name` is unique in the unit: Class_Method on a clash).
     owner: ?[]const u8 = null,
     method: ?[]const u8 = null,
+    /// PowerShell: the function's param() block, as written (the wrapper
+    /// redeclares the function with it).
+    signature: ?[]const u8 = null,
     line: u32 = 0,
 };
 

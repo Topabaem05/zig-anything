@@ -129,6 +129,12 @@ pub fn build(b: *std.Build) void {
     e2e_step.dependOn(&e2e_cs.step);
     b.step("e2e-csharp", "Unit mode end-to-end test for C#").dependOn(&e2e_cs.step);
 
+    const e2e_ps = b.addSystemCommand(&.{ "env", b.fmt("ZIG={s}", .{b.graph.zig_exe}), "sh", "tests/e2e_unit_powershell.sh" });
+    e2e_ps.addArtifactArg(exe);
+    e2e_ps.has_side_effects = true;
+    e2e_step.dependOn(&e2e_ps.step);
+    b.step("e2e-powershell", "Unit mode end-to-end test for PowerShell").dependOn(&e2e_ps.step);
+
     const e2e_kt = b.addSystemCommand(&.{ "env", b.fmt("ZIG={s}", .{b.graph.zig_exe}), "sh", "tests/e2e_unit_kotlin.sh" });
     e2e_kt.addArtifactArg(exe);
     e2e_kt.has_side_effects = true;

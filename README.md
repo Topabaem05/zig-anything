@@ -58,6 +58,7 @@ safe way to switch it on, and a gate that says when the port is done.
 | Kotlin | top-level functions (nullable types, `List`, `Map`) | `kotlinc`, then the Java driver on `<File>Kt` | the same `zigport.ZigPort` (JNI), callable from Kotlin |
 | PHP | top-level functions, namespaces included | PHP driver (`token_get_all`) | `ext-ffi` wrapper that you `require` in place of the original; shadow mode runs both |
 | C# | `public static` methods of a file or folder | a .NET driver built with the sources (`dotnet build`), signatures by reflection | `<namespace>.Zig.<Class>` with the original methods, over `za_call_into` (NativeLibrary); port errors become .NET exceptions |
+| PowerShell | functions of a `.ps1` or `.psm1` with `param()` blocks | a `pwsh` driver; signatures from the PowerShell parser | a `.ps1` that redeclares each function with its original `param()` block; `enable` dot-sources it after the original |
 | Whole CLI | any program | two runs in a sandbox: stdout, stderr, exit code, written files | front door → wire → lift |
 | Whole HTTP server | any server | two server runs, each request sent | replay against the new server |
 

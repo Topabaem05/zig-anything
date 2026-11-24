@@ -3,7 +3,7 @@
 //   {"$nan":1} {"$inf":1|-1} {"$negzero":1} {"$int":"123..."} {"$bytes":"<base64>"}
 // Integers and floats are different values: floats always carry a "." or
 // an exponent.
-internal static class __CODEC__
+public static class __CODEC__
 {
     const double Safe = 9007199254740992.0; // 2^53
 
@@ -32,6 +32,10 @@ internal static class __CODEC__
             case ulong u:
                 if (u > 9007199254740992UL) sb.Append("{\"$int\":\"").Append(u.ToString(inv)).Append("\"}");
                 else sb.Append(u.ToString(inv));
+                return;
+            case System.Numerics.BigInteger bi:
+                if (System.Numerics.BigInteger.Abs(bi) > new System.Numerics.BigInteger(9007199254740992L)) sb.Append("{\"$int\":\"").Append(bi.ToString(inv)).Append("\"}");
+                else sb.Append(bi.ToString(inv));
                 return;
         }
         if (IsInt(v.GetType()))

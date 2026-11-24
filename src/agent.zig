@@ -393,6 +393,7 @@ pub fn cmdDoctor(ctx: Ctx, args: []const []const u8) !u8 {
         .{ .name = "php", .argv = &.{ "php", "--version" }, .langs = "PHP units (8.1+, ext-ffi)" },
         .{ .name = "kotlinc", .argv = &.{ "kotlinc", "-version" }, .langs = "Kotlin units" },
         .{ .name = "dotnet", .argv = &.{ "dotnet", "--version" }, .langs = "C# units (.NET SDK 8+)" },
+        .{ .name = "pwsh", .argv = &.{ "pwsh", "-NoProfile", "-c", "$PSVersionTable.PSVersion.ToString()" }, .langs = "PowerShell units (7.4+)" },
         .{ .name = "javac", .argv = &.{ "javac", "--version" }, .langs = "Java units" },
     };
     var zig_ok = false;

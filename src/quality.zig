@@ -87,11 +87,13 @@ pub fn scanPort(arena: Allocator, src_raw: []const u8) !Scan {
                 try findings.append(arena, .{ .line = line, .rule = "unsafe", .detail = "unreachable in port.zig (return an error instead, or add `// INFALLIBLE: reason`)" });
             },
             .identifier => {
+                // @"Get-Slug": the name inside the quotes.
+                const text_id = if (std.mem.startsWith(u8, text, "@\"") and text.len >= 3) text[2 .. text.len - 1] else text;
                 if (prev[0] == .keyword_fn and (prev[1] == .keyword_pub or (prev[1] == .keyword_export and prev[2] == .keyword_pub))) {
-                    try funcs.append(arena, text);
+                    try funcs.append(arena, text_id);
                 }
                 // `pub const Name = struct`: a ported class.
-                if (prev[0] == .keyword_const and prev[1] == .keyword_pub) try funcs.append(arena, text);
+                if (prev[0] == .keyword_const and prev[1] == .keyword_pub) try funcs.append(arena, text_id);
                 if (prev[0] == .period and std.mem.eql(u8, prev_text, "error")) {
                     if (std.mem.eql(u8, text, "NotImplementedError")) {
                         try findings.append(arena, .{ .line = line, .rule = "unimplemented", .detail = "error.NotImplementedError: function not ported yet" });

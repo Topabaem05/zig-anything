@@ -226,6 +226,14 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   the port with NativeLibrary (ZIG_ANYTHING_LIB_<UNIT>, the app folder, or the build folder), calls `za_call_into` by
   name with the shared codec, and throws the .NET exception type named by the port's error (else
   ZaPortException_<unit>).
+* **L10. PowerShell units (2026-11-25).** The driver is a `pwsh` script. It reads signatures with PowerShell's own
+  parser (`param()` types, defaults, `[OutputType]`); filters, begin/process blocks, pipeline input, `[ref]` and
+  `[scriptblock]` parameters stay in PowerShell as risks. A call splats the parameters by name; the outcome is the
+  function's output (none: $null, one value: that value, more: a list), and errors are recorded by exception type,
+  with non-terminating errors made terminating (`$ErrorActionPreference = 'Stop'`). The codec is the C# one, loaded
+  with Add-Type. The wrapper `ps/<unit>_zig.ps1` redeclares each function with its original `param()` block text, so
+  defaults and validation stay the same, and calls the port through a small C# bridge over `za_call_into`; `enable`
+  dot-sources it at the end of the original file. Function names such as `Get-Slug` are `@"Get-Slug"` in port.zig.
 ## Build settings and memory (2026-11-23)
 
 * **T1. Build settings live in unit.json (`optimize`, `cpu`, `allocator`).** Without values, behavior is the same as

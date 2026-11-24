@@ -17,6 +17,7 @@
 | Go unit | `gokit.go` | 849/849; a Go caller uses the generated wrapper |
 | Kotlin unit | `TextKit.kt` (kotlinc, JNI) | 1070/1070; a Kotlin caller uses the fast path; generics and extension functions are skipped as risks; mutation |
 | PHP unit | `phpkit.php` (ext-ffi, namespaces) | 898/898; wrapper caller; falls back to the original when the library is missing; strict refuses; batch; mutation |
+| PowerShell unit | `pskit.ps1` (pwsh 7.7, defaults, [OutputType], string arrays, exceptions) | 543/543; pipeline functions kept in PowerShell; gate passes; enable; mutation |
 | C# unit | `TextKit.cs` (.NET 11, namespace, List, arrays, void, exceptions) | 781/781; `ref` parameters kept in C#; gate passes; mutation |
 | Java unit | `TextOps.java` (JNI) | 842/842; a Java caller uses the generated wrapper |
 | gate / fuzz / bench / report | colorsys, shellwords, gokit, textops | gate passes; it fails on a stub and on an unrecorded error path |
