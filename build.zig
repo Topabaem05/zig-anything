@@ -111,6 +111,13 @@ pub fn build(b: *std.Build) void {
     e2e_java.has_side_effects = true;
     e2e_step.dependOn(&e2e_java.step);
     b.step("e2e-java", "Unit mode end-to-end test for Java").dependOn(&e2e_java.step);
+
+    const e2e_php = b.addSystemCommand(&.{ "sh", "tests/e2e_unit_php.sh" });
+    e2e_php.addArtifactArg(exe);
+    e2e_php.setEnvironmentVariable("ZIG", b.graph.zig_exe);
+    e2e_php.has_side_effects = true;
+    e2e_step.dependOn(&e2e_php.step);
+    b.step("e2e-php", "Unit mode end-to-end test for PHP").dependOn(&e2e_php.step);
 }
 
 fn addTcli(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, bug: bool) *std.Build.Step.Compile {

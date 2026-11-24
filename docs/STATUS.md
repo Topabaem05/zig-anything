@@ -14,6 +14,7 @@
 | TS/JS unit | `jskit.ts` (wasm32) | 881/881, enable, package(npm) |
 | Ruby unit | Ruby `shellwords` | 494/494, 별칭 포함 enable |
 | Go unit | `gokit.go` | 849/849, Go 호출자가 생성 래퍼 사용 |
+| PHP unit | `phpkit.php` (ext-ffi, 네임스페이스) | 898/898, 래퍼 호출자, 라이브러리 없을 때 원본으로, strict 거부, 배치, 돌연변이 |
 | Java unit | `TextOps.java` (JNI) | 842/842, Java 호출자가 생성 래퍼 사용 |
 | gate / fuzz / bench / report | colorsys, shellwords, gokit, textops | gate 통과, stub·미기록 오류 경로에서 실패 확인 |
 | bench 메모리 / tune | colorsys, gokit, textops | 7개 언어 모두 bench가 시간과 메모리를 잼, `tune --apply`가 고른 설정을 저장, 틀린 포트는 어떤 빌드도 고르지 않음 |

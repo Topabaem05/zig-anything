@@ -183,7 +183,7 @@ pub fn analyzeSource(ctx: Ctx, l: Lang, source: []const u8, interpreter: ?[]cons
 
 fn detectLang(ctx: Ctx, a: Args, source: []const u8) !Lang {
     if (a.get("lang")) |n| return Lang.fromName(n) orelse {
-        try ctx.err.print("error: unknown --lang {s} (python, c, js, go, ruby, java)\n", .{n});
+        try ctx.err.print("error: unknown --lang {s} (python, c, js, go, ruby, java, php)\n", .{n});
         return error.Usage;
     };
     return Lang.detect(source) orelse {
@@ -329,8 +329,8 @@ pub fn cmdBridge(ctx: Ctx, args: []const []const u8) !u8 {
 /// function or parameter is not in the unit, or the language has no batches.
 pub fn parseBatches(ctx: Ctx, u: Unit, specs: []const []const u8) !?[]const unit_mod.BatchSpec {
     const l = Lang.fromName(u.lang) orelse return null;
-    if (l != .python and l != .js and l != .ruby) {
-        try ctx.err.print("error: --batch is for Python, JS and Ruby units (Go and Java callers can run the original on threads; C has no batch class)\n", .{});
+    if (l != .python and l != .js and l != .ruby and l != .php) {
+        try ctx.err.print("error: --batch is for Python, JS, Ruby and PHP units (Go and Java callers can run the original on threads; C has no batch class)\n", .{});
         return null;
     }
     var out: std.ArrayList(unit_mod.BatchSpec) = .empty;

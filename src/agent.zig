@@ -386,6 +386,7 @@ pub fn cmdDoctor(ctx: Ctx, args: []const []const u8) !u8 {
         .{ .name = "go", .argv = &.{ "go", "version" }, .langs = "Go units" },
         .{ .name = "ruby", .argv = &.{ "ruby", "--version" }, .langs = "Ruby units" },
         .{ .name = "java", .argv = &.{ "java", "--version" }, .langs = "Java units (21+)" },
+        .{ .name = "php", .argv = &.{ "php", "--version" }, .langs = "PHP units (8.1+, ext-ffi)" },
         .{ .name = "javac", .argv = &.{ "javac", "--version" }, .langs = "Java units" },
     };
     var zig_ok = false;

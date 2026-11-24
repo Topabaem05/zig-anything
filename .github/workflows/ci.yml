@@ -37,6 +37,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: ffi, mbstring
+          ini-values: ffi.enable=1
       - name: Check formatting
         run: zig fmt --check .
       - name: Unit tests
