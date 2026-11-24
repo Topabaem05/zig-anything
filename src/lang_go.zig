@@ -65,8 +65,85 @@ pub fn strip(arena: Allocator, src: []const u8) ![]u8 {
     return out;
 }
 
+/// Struct types of the file: name -> record dialect (`{X: float, Y: int}`).
+pub const Structs = std.StringHashMapUnmanaged([]const u8);
+
+/// Top-level `type Name struct { ... }` declarations whose fields are all
+/// exported and of supported types, as record dialect types.
+fn collectStructs(arena: Allocator, s: []const u8) !Structs {
+    var out: Structs = .empty;
+    // Two passes, so a struct may use a struct declared after it.
+    for (0..2) |_| {
+        var i: usize = 0;
+        while (std.mem.indexOfPos(u8, s, i, "\ntype ")) |p| {
+            i = p + 1;
+            var k = p + "\ntype ".len;
+            const ns = k;
+            while (k < s.len and (std.ascii.isAlphanumeric(s[k]) or s[k] == '_')) k += 1;
+            const name = s[ns..k];
+            const rest = std.mem.trimStart(u8, s[k..], " \t");
+            if (name.len == 0 or !std.mem.startsWith(u8, rest, "struct")) continue;
+            const open = std.mem.indexOfScalarPos(u8, s, k, '{') orelse continue;
+            const close = std.mem.indexOfScalarPos(u8, s, open, '}') orelse continue;
+            var fields: std.ArrayList(u8) = .empty;
+            var ok = true;
+            var lines = std.mem.splitScalar(u8, s[open + 1 .. close], '\n');
+            while (lines.next()) |raw| {
+                var l = std.mem.trim(u8, raw, " \t\r;");
+                if (std.mem.indexOfScalar(u8, l, '`')) |bt| l = std.mem.trim(u8, l[0..bt], " \t");
+                if (l.len == 0) continue;
+                const sp = std.mem.lastIndexOfAny(u8, l, " \t") orelse {
+                    ok = false; // embedded field
+                    break;
+                };
+                const ftype = std.mem.trim(u8, l[sp + 1 ..], " \t");
+                const d = try dialectWith(arena, ftype, &out) orelse {
+                    ok = false;
+                    break;
+                };
+                var names = std.mem.tokenizeAny(u8, l[0..sp], ", \t");
+                while (names.next()) |fname| {
+                    if (!std.ascii.isUpper(fname[0])) {
+                        ok = false; // unexported: the codec cannot carry it
+                        break;
+                    }
+                    if (fields.items.len > 0) try fields.appendSlice(arena, ", ");
+                    try fields.print(arena, "{s}: {s}", .{ fname, d });
+                }
+                if (!ok) break;
+            }
+            if (ok) try out.put(arena, name, try std.fmt.allocPrint(arena, "{{{s}}}", .{fields.items}));
+        }
+    }
+    return out;
+}
+
+/// The text of the struct declarations a wrapper package must repeat.
+pub fn structDecls(arena: Allocator, src: []const u8) ![]const u8 {
+    const s = try strip(arena, src);
+    const structs = try collectStructs(arena, s);
+    var aw: Io.Writer.Allocating = .init(arena);
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, s, i, "\ntype ")) |p| {
+        i = p + 1;
+        var k = p + "\ntype ".len;
+        const ns = k;
+        while (k < s.len and (std.ascii.isAlphanumeric(s[k]) or s[k] == '_')) k += 1;
+        if (!structs.contains(s[ns..k])) continue;
+        const open = std.mem.indexOfScalarPos(u8, s, k, '{') orelse continue;
+        const close = std.mem.indexOfScalarPos(u8, s, open, '}') orelse continue;
+        // From the original text (strip blanked comments and strings).
+        try aw.writer.print("\n// {s} repeats the original's type.\n{s}\n", .{ s[ns..k], src[p + 1 .. close + 1] });
+    }
+    return aw.toOwnedSlice();
+}
+
 /// Go type -> generator dialect, or null when unsupported.
 pub fn dialect(arena: Allocator, t_raw: []const u8) !?[]const u8 {
+    return dialectWith(arena, t_raw, null);
+}
+
+fn dialectWith(arena: Allocator, t_raw: []const u8, structs: ?*const Structs) !?[]const u8 {
     const t = std.mem.trim(u8, t_raw, " \t\r\n");
     const simple = [_][2][]const u8{
         .{ "int", "i64" },   .{ "int64", "i64" },  .{ "int32", "i32" },     .{ "int16", "i16" },   .{ "int8", "i8" },
@@ -77,13 +154,14 @@ pub fn dialect(arena: Allocator, t_raw: []const u8) !?[]const u8 {
     for (simple) |s| if (std.mem.eql(u8, t, s[0])) return s[1];
     if (std.mem.eql(u8, t, "[]byte")) return "bytes";
     if (std.mem.startsWith(u8, t, "[]")) {
-        const inner = try dialect(arena, t[2..]) orelse return null;
+        const inner = try dialectWith(arena, t[2..], structs) orelse return null;
         return try std.fmt.allocPrint(arena, "list[{s}]", .{inner});
     }
     if (std.mem.startsWith(u8, t, "map[string]")) {
-        const inner = try dialect(arena, t["map[string]".len..]) orelse return null;
+        const inner = try dialectWith(arena, t["map[string]".len..], structs) orelse return null;
         return try std.fmt.allocPrint(arena, "dict[str, {s}]", .{inner});
     }
+    if (structs) |m| if (m.get(t)) |rec| return rec;
     return null;
 }
 
@@ -142,6 +220,7 @@ pub fn analyzeText(arena: Allocator, path: []const u8, src: []const u8) ![]const
     const Param = struct { name: []const u8, type: []const u8, ctype: []const u8 };
     const Func = struct { name: []const u8, params: []const Param, returns: []const u8, creturns: []const u8, line: u32 };
     const Risk = struct { line: u32, kind: []const u8, detail: []const u8 };
+    const structs = try collectStructs(arena, s);
     var funcs: std.ArrayList(Func) = .empty;
     var risks: std.ArrayList(Risk) = .empty;
     var depth: usize = 0;
@@ -173,7 +252,7 @@ pub fn analyzeText(arena: Allocator, path: []const u8, src: []const u8) ![]const
         var ok = true;
         var ps: std.ArrayList(Param) = .empty;
         for (params) |p| {
-            const d = if (std.mem.startsWith(u8, p.type, "...")) null else try dialect(arena, p.type);
+            const d = if (std.mem.startsWith(u8, p.type, "...")) null else try dialectWith(arena, p.type, &structs);
             if (d == null) {
                 try risks.append(arena, .{ .line = line, .kind = "type", .detail = try std.fmt.allocPrint(arena, "{s}: unsupported parameter type '{s}'; skipped", .{ name, p.type }) });
                 ok = false;
@@ -187,7 +266,7 @@ pub fn analyzeText(arena: Allocator, path: []const u8, src: []const u8) ![]const
         for (results, 0..) |r, ri| {
             try rtypes.append(arena, r.type);
             if (std.mem.eql(u8, r.type, "error") and ri == results.len - 1) continue;
-            const d = try dialect(arena, r.type) orelse {
+            const d = try dialectWith(arena, r.type, &structs) orelse {
                 try risks.append(arena, .{ .line = line, .kind = "type", .detail = try std.fmt.allocPrint(arena, "{s}: unsupported result type '{s}'; skipped", .{ name, r.type }) });
                 ok = false;
                 break;
@@ -274,11 +353,16 @@ fn wrapperFuncs(arena: Allocator, u: Unit) ![]const u8 {
     return aw.toOwnedSlice();
 }
 
-fn wrapperSource(arena: Allocator, u: Unit, lib_dir: []const u8) ![]const u8 {
-    var s = try std.mem.replaceOwned(u8, arena, lang_mod.go_wrapper, "__FUNCS__", try wrapperFuncs(arena, u));
+fn wrapperSource(arena: Allocator, u: Unit, lib_dir: []const u8, decls: []const u8) ![]const u8 {
+    var s = try std.mem.replaceOwned(u8, arena, lang_mod.go_wrapper, "__FUNCS__", try std.mem.concat(arena, u8, &.{ decls, try wrapperFuncs(arena, u) }));
     s = try std.mem.replaceOwned(u8, arena, s, "__LIBDIR__", lib_dir);
     s = try std.mem.replaceOwned(u8, arena, s, "__LIB_BASE__", u.lib_base);
     return std.mem.replaceOwned(u8, arena, s, "__UNIT__", u.name);
+}
+
+fn sourceDecls(ctx: Ctx, u: Unit) ![]const u8 {
+    const src = Io.Dir.cwd().readFileAlloc(ctx.io, u.source, ctx.arena, .limited(64 << 20)) catch return "";
+    return structDecls(ctx.arena, src);
 }
 
 fn codecSource(arena: Allocator, pkg: []const u8) ![]const u8 {
@@ -328,7 +412,7 @@ pub fn writeDriver(ctx: Ctx, u: Unit) !void {
     try write(ctx, try j(ctx.arena, d, "run.sh"), "#!/bin/sh\n# Runs the driver binary for a mode: run.sh <original|port|bench> <unit.json>\nd=$(dirname \"$0\")\nm=$1\nshift\nexec \"$d/bin/$m\" \"$@\"\n");
     // Caller-facing wrapper: library path relative to the package folder.
     const wdir = std.fs.path.dirname(u.wrapper).?;
-    try write(ctx, u.wrapper, try wrapperSource(ctx.arena, u, "${SRCDIR}/../../zig-out/lib"));
+    try write(ctx, u.wrapper, try wrapperSource(ctx.arena, u, "${SRCDIR}/../../zig-out/lib", try sourceDecls(ctx, u)));
     try write(ctx, try j(ctx.arena, wdir, "codec.go"), try codecSource(ctx.arena, "zigport"));
 }
 
@@ -365,7 +449,7 @@ pub fn afterBuild(ctx: Ctx, u: Unit) !void {
     const d = try driverDir(ctx.arena, u);
     const lib = try scaffold.libPath(ctx.arena, u, .native);
     const abs = try Io.Dir.cwd().realPathFileAlloc(ctx.io, std.fs.path.dirname(lib).?, ctx.arena);
-    try write(ctx, try std.fs.path.join(ctx.arena, &.{ d, "port", "zigport.go" }), try wrapperSource(ctx.arena, u, abs));
+    try write(ctx, try std.fs.path.join(ctx.arena, &.{ d, "port", "zigport.go" }), try wrapperSource(ctx.arena, u, abs, try sourceDecls(ctx, u)));
     try write(ctx, try std.fs.path.join(ctx.arena, &.{ d, "port", "codec.go" }), try codecSource(ctx.arena, "zigport"));
     try goBuild(ctx, d, "bin/port", "./cmd/port");
     // bench needs the original too; it is copied there by `record`.

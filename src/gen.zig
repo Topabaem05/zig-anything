@@ -24,6 +24,11 @@ pub const Type = union(enum) {
     dict: *const Type,
     tuple: []const Type,
     optional: *const Type,
+    /// A struct / record with fixed field names: `{x: float, y: float}`.
+    /// Encoded as a JSON object with exactly these keys.
+    record: []const Field,
+
+    pub const Field = struct { name: []const u8, type: Type };
 
     pub fn format(self: Type, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
@@ -38,6 +43,14 @@ pub const Type = union(enum) {
                     try w.print("{f}", .{x});
                 }
                 try w.writeAll("]");
+            },
+            .record => |fs| {
+                try w.writeAll("{");
+                for (fs, 0..) |f, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try w.print("{s}: {f}", .{ f.name, f.type });
+                }
+                try w.writeAll("}");
             },
             else => try w.writeAll(@tagName(self)),
         }
@@ -118,8 +131,27 @@ const TypeParser = struct {
         return list.toOwnedSlice(p.arena);
     }
 
+    /// `{name: type, ...}`
+    fn record(p: *TypeParser) Err!Type {
+        var fields: std.ArrayList(Type.Field) = .empty;
+        if (p.eat('}')) return .{ .record = &.{} };
+        while (true) {
+            p.skipSpace();
+            const s = p.pos;
+            while (p.pos < p.src.len and (std.ascii.isAlphanumeric(p.src[p.pos]) or p.src[p.pos] == '_')) p.pos += 1;
+            const name = p.src[s..p.pos];
+            if (name.len == 0 or !p.eat(':')) return error.Bad;
+            try fields.append(p.arena, .{ .name = name, .type = try p.union_() });
+            if (p.eat(',')) continue;
+            if (p.eat('}')) break;
+            return error.Bad;
+        }
+        return .{ .record = try fields.toOwnedSlice(p.arena) };
+    }
+
     fn atom(p: *TypeParser) Err!Type {
         p.skipSpace();
+        if (p.eat('{')) return p.record();
         const start = p.pos;
         while (p.pos < p.src.len and (std.ascii.isAlphanumeric(p.src[p.pos]) or p.src[p.pos] == '_' or p.src[p.pos] == '.')) p.pos += 1;
         var name = p.src[start..p.pos];
@@ -271,6 +303,11 @@ pub const Generator = struct {
                 try obj.put(g.arena, "$tuple", .{ .array = arr });
                 return .{ .object = obj };
             },
+            .record => |fs| {
+                var obj: std.json.ObjectMap = .empty;
+                for (fs, 0..) |f, n| try obj.put(g.arena, f.name, try g.value(f.type, i, j + n + 1));
+                return .{ .object = obj };
+            },
             .any => return switch (k % 5) {
                 0 => .{ .integer = g.int(32, true, k) },
                 1 => .{ .float = g.float(k) },
@@ -395,4 +432,20 @@ test "generation is deterministic and respects int width" {
     // `num` gives an integer every fourth case.
     try testing.expect(c1[3].items[3] == .integer);
     try testing.expect(c1[0].items[3] == .float);
+}
+
+test "record types" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try parseType(a, "{x: float, tags: list[str], id: int?}");
+    try std.testing.expect(t == .record);
+    try std.testing.expectEqual(@as(usize, 3), t.record.len);
+    try std.testing.expectEqualStrings("tags", t.record[1].name);
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try aw.writer.print("{f}", .{t});
+    try std.testing.expectEqualStrings("{x: float, tags: list[str], id: int?}", aw.written());
+    var g: Generator = .init(a, 1);
+    const v = try g.value(t, 0, 0);
+    try std.testing.expect(v == .object and v.object.count() == 3 and v.object.get("x").? == .float);
 }

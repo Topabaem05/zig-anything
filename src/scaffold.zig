@@ -38,6 +38,16 @@ pub fn zigType(arena: Allocator, ty: gen.Type, is_return: bool) Allocator.Error!
             try out.appendSlice(arena, " }");
             break :blk out.toOwnedSlice(arena);
         },
+        .record => |fs| blk: {
+            var out: std.ArrayList(u8) = .empty;
+            try out.appendSlice(arena, "struct { ");
+            for (fs, 0..) |f, i| {
+                if (i > 0) try out.appendSlice(arena, ", ");
+                try out.print(arena, "{s}: {s}", .{ f.name, try zigType(arena, f.type, is_return) });
+            }
+            try out.appendSlice(arena, " }");
+            break :blk out.toOwnedSlice(arena);
+        },
         .dict, .any => "zart.Value",
     };
 }

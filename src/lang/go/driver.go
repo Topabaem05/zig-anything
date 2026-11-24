@@ -232,6 +232,31 @@ func Dec(x any, t reflect.Type) (reflect.Value, error) {
 			mv.SetMapIndex(reflect.ValueOf(k).Convert(t.Key()), e)
 		}
 		out.Set(mv)
+	case reflect.Struct:
+		// Exported fields by name, all of them, nothing else.
+		if !isMap {
+			return out, errType
+		}
+		n := 0
+		for i := 0; i < t.NumField(); i++ {
+			f := t.Field(i)
+			if !f.IsExported() {
+				continue
+			}
+			n++
+			it, ok := m[f.Name]
+			if !ok {
+				return out, errType
+			}
+			e, err := Dec(it, f.Type)
+			if err != nil {
+				return out, err
+			}
+			out.Field(i).Set(e)
+		}
+		if n != len(m) {
+			return out, errType
+		}
 	default:
 		return out, errType
 	}

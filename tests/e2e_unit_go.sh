@@ -26,6 +26,39 @@ grep -q '"original_host_objects"' zig-anything/units/gokit/bench.json
 "$ZA" tune gokit --optimize ReleaseSafe --cpu baseline --allocator smp,c --min-ms 5 --repeat 1 >tune.txt
 grep -q "best for speed" tune.txt
 
+echo "-- structs: Go struct parameters and results are records"
+mkdir geo && cd geo
+cp "$ROOT/tests/fixtures/gogeo/geo.go" .
+"$ZA" bridge geo.go > bridge.txt
+grep -q "Area(b: {Name: str, Min: {X: float, Y: float}, Max: {X: float, Y: float}}) -> float" bridge.txt
+"$ZA" record geo
+grep -q '"type":"error","message":"inverted box ' zig-anything/units/geo/cases.jsonl
+expect_fail "$ZA" diff geo
+cp "$ROOT/tests/fixtures/gogeo/port.zig" zig/geo/src/port.zig
+"$ZA" diff geo
+"$ZA" gate geo
+grep -q "^type Point struct" zig/geo/go/zigport/zigport.go
+mkdir -p caller
+printf 'module caller\n\ngo 1.21\n\nrequire zigport v0.0.0\nreplace zigport => %s/zig/geo/go/zigport\n' "$PWD" > caller/go.mod
+printf 'module zigport\n\ngo 1.21\n' > zig/geo/go/zigport/go.mod
+cat > caller/main.go <<'GOEOF'
+package main
+
+import (
+	"fmt"
+
+	"zigport"
+)
+
+func main() {
+	m := zigport.Mid(zigport.Point{X: 0, Y: 0}, zigport.Point{X: 2, Y: 4})
+	_, err := zigport.Area(zigport.Box{Name: "b", Min: zigport.Point{X: 1, Y: 1}, Max: zigport.Point{X: 0, Y: 0}})
+	fmt.Println(m.X, m.Y, zigport.Dist(zigport.Point{}, zigport.Point{X: 3, Y: 4}), err)
+}
+GOEOF
+test "$(cd caller && GOWORK=off GOFLAGS=-mod=mod go run .)" = "1 2 5 inverted box b"
+cd ..
+
 echo "-- the generated Go wrapper works for a Go caller"
 mkdir -p caller
 cat > caller/go.mod <<'GOEOF'
