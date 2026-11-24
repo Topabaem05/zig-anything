@@ -76,6 +76,9 @@ pub const Unit = struct {
     optimize: ?[]const u8 = null,
     allocator: []const u8 = "smp",
     batches: []const BatchSpec = &.{},
+    /// Recorded with --pin-clock: drivers fix the clock and random numbers
+    /// of the original and call za_pin(1) on the port (see zart.time).
+    pin_clock: bool = false,
     count: u32 = 200,
     seed: u64 = 1,
     float_tolerance: f64 = 0,

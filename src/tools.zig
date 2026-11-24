@@ -44,6 +44,7 @@ pub const all = [_]Tool{
         .{ .name = "count", .kind = .integer, .desc = "Generated cases per function (default 200)." },
         .{ .name = "seed", .kind = .integer, .desc = "Generator seed (default 1)." },
         .{ .name = "inputs", .kind = .string, .desc = "Extra inputs: JSONL with {\"fn\": name, \"args\": [...]} per line." },
+        .{ .name = "pin_clock", .kind = .boolean, .desc = "Python and JS: fix the clock (2023-11-14T22:13:20Z) and random numbers (CPython seed(0), per call) for the original; the port reads the same values from zart.time(), zart.timeMs(), zart.random() and zart.randint(). Saved in unit.json." },
         .{ .name = "from_tests", .kind = .boolean, .desc = "Run the project's own test command (Python, Ruby, JS) with a tracer and add every distinct call of a ported function as an input." },
         .{ .name = "command", .kind = .strings, .command = true, .desc = "With from_tests: the test command, e.g. [\"python3\", \"-m\", \"pytest\"]." },
     } },

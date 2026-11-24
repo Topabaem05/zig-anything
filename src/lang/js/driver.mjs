@@ -87,7 +87,63 @@ function analyze(path) {
   process.stdout.write(JSON.stringify({ schema: "zig-anything/analyze@1", lang: "js", source: path, functions, risks }) + "\n");
 }
 
+// --pin-clock: Date and Math.random are fixed for the original; zart gives
+// the port the same values (zart.timeMs, zart.random: CPython's MT19937
+// after random.seed(0), restarted at every call).
+const PIN_MS = 1700000000000;
+let pinned = false;
+
+function mtSeed0() {
+  const mt = new Uint32Array(624);
+  const init = (s) => {
+    mt[0] = s;
+    for (let i = 1; i < 624; i++) mt[i] = (Math.imul(1812433253, mt[i - 1] ^ (mt[i - 1] >>> 30)) + i) >>> 0;
+  };
+  init(19650218);
+  let i = 1, j = 0;
+  for (let k = 624; k > 0; k--) {
+    mt[i] = ((mt[i] ^ Math.imul(mt[i - 1] ^ (mt[i - 1] >>> 30), 1664525)) + 0 + j) >>> 0;
+    i++; j++;
+    if (i >= 624) { mt[0] = mt[623]; i = 1; }
+    if (j >= 1) j = 0;
+  }
+  for (let k = 623; k > 0; k--) {
+    mt[i] = ((mt[i] ^ Math.imul(mt[i - 1] ^ (mt[i - 1] >>> 30), 1566083941)) - i) >>> 0;
+    i++;
+    if (i >= 624) { mt[0] = mt[623]; i = 1; }
+  }
+  mt[0] = 0x80000000;
+  let index = 624;
+  const next = () => {
+    if (index >= 624) {
+      for (let kk = 0; kk < 624; kk++) {
+        const y = (mt[kk] & 0x80000000) | (mt[(kk + 1) % 624] & 0x7fffffff);
+        mt[kk] = mt[(kk + 397) % 624] ^ (y >>> 1) ^ (y & 1 ? 0x9908b0df : 0);
+      }
+      index = 0;
+    }
+    let y = mt[index++];
+    y ^= y >>> 11;
+    y ^= (y << 7) & 0x9d2c5680;
+    y ^= (y << 15) & 0xefc60000;
+    y ^= y >>> 18;
+    return y >>> 0;
+  };
+  return () => ((next() >>> 5) * 67108864 + (next() >>> 6)) / 9007199254740992;
+}
+
+function pinOriginal() {
+  const RealDate = Date;
+  class PinnedDate extends RealDate {
+    constructor(...a) { if (a.length === 0) super(PIN_MS); else super(...a); }
+    static now() { return PIN_MS; }
+  }
+  globalThis.Date = PinnedDate;
+  pinned = true;
+}
+
 async function call(fn, args) {
+  if (pinned) Math.random = mtSeed0();
   try {
     return '{"ok":' + __zaDumps(fn(...args)) + "}";
   } catch (e) {
@@ -180,8 +236,14 @@ if (mode === "analyze") {
   const unit = JSON.parse(readFileSync(arg, "utf8"));
   // Output from console.log inside the unit must not reach the protocol stream.
   console.log = () => {};
-  if (mode === "original") await serve(await loadOriginal(unit));
-  else if (mode === "port") await serve(await loadPort(unit));
+  if (mode === "original") {
+    if (unit.pin_clock) pinOriginal();
+    await serve(await loadOriginal(unit));
+  } else if (mode === "port") {
+    const port = await loadPort(unit);
+    if (unit.pin_clock) port.__zaPin(true);
+    await serve(port);
+  }
   else if (mode === "bench") await bench(unit, arg2, Number(arg3));
   else { process.stderr.write("unknown mode " + mode + "\n"); process.exit(2); }
 }

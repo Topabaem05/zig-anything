@@ -40,6 +40,7 @@ const usage =
     \\                                                  regenerate bridge, runtime and wrapper; --batch adds batch classes
     \\  zig-anything record <unit> [--count N] [--seed S] [--inputs FILE]
     \\                    [--from-tests -- <test command>]   also record the calls the project's tests make
+    \\                    [--pin-clock]                     fix time and random numbers (Python, JS)
     \\  zig-anything build <unit> [--optimize MODE] [--cpu C]
     \\  zig-anything diff <unit> [--float-tolerance X] [--ignore-key-order] [--messages] [--json]
     \\  zig-anything enable <unit> [--force]            route callers to the port (Python, JS, Ruby)

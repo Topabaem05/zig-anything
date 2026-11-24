@@ -44,6 +44,13 @@ function load() {
   return inst;
 }
 
+/** Pins the port's clock and random numbers (zart), for `diff` of units
+ *  recorded with --pin-clock. */
+export function __zaPin(on) {
+  const x = load();
+  if (typeof x.za_pin === "function") x.za_pin(on ? 1 : 0);
+}
+
 let statsPtr = 0;
 /** Native memory counters of the port (za_stats): reset with `true`, read
  *  with no argument. Returns null for builds without za_stats. */

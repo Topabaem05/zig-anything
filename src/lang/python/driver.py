@@ -90,7 +90,59 @@ def _load_wrapper(unit):
     return mod
 
 
+_PIN_SECONDS = 1700000000.0  # zart.pinned_seconds
+_pinned = [False]
+
+
+def _pin_original(mod):
+    """--pin-clock: the original sees a fixed clock, and random starts from
+    seed(0) at every call (zart gives the port the same values)."""
+    import datetime as _dt
+    import random
+    import time
+
+    time.time = lambda: _PIN_SECONDS
+    time.time_ns = lambda: int(_PIN_SECONDS) * 1000000000
+    fixed = _dt.datetime.fromtimestamp(_PIN_SECONDS, _dt.timezone.utc)
+
+    class PinnedDateTime(_dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            v = fixed if tz is not None else fixed.replace(tzinfo=None)
+            return v.astimezone(tz) if tz is not None else v
+
+        @classmethod
+        def utcnow(cls):
+            return fixed.replace(tzinfo=None)
+
+        @classmethod
+        def today(cls):
+            return fixed.replace(tzinfo=None)
+
+    class PinnedDate(_dt.date):
+        @classmethod
+        def today(cls):
+            return fixed.date()
+
+    # `import datetime` and `from datetime import datetime, date` both work.
+    for name, v in list(vars(mod).items()):
+        if v is _dt:
+            proxy = type(_dt)("datetime")
+            proxy.__dict__.update(_dt.__dict__)
+            proxy.datetime, proxy.date = PinnedDateTime, PinnedDate
+            setattr(mod, name, proxy)
+        elif v is _dt.datetime:
+            setattr(mod, name, PinnedDateTime)
+        elif v is _dt.date:
+            setattr(mod, name, PinnedDate)
+    _pinned[0] = True
+
+
 def _call(fn, args):
+    if _pinned[0]:
+        import random
+
+        random.seed(0)
     try:
         out = fn(*args)
         return {"ok": _za_enc(out)}
@@ -202,9 +254,15 @@ def main(argv):
     out = sys.stdout
     sys.stdout = io.StringIO()
     if mode == "original":
-        _serve(_load_source(unit), out)
+        mod = _load_source(unit)
+        if unit.get("pin_clock"):
+            _pin_original(mod)
+        _serve(mod, out)
     elif mode == "port":
-        _serve(_load_wrapper(unit), out)
+        mod = _load_wrapper(unit)
+        if unit.get("pin_clock"):
+            mod._load().za_pin(1)
+        _serve(mod, out)
     elif mode == "bench":
         _bench(unit, argv[3], int(argv[4]), out)
     else:

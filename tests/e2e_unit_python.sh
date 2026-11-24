@@ -180,4 +180,19 @@ bad = sorted({m["func"] for m in r["mismatches"]})
 assert bad == ["mean"], bad
 print("mutation caught in", bad)
 PYEOF
+echo "== clockkit (--pin-clock: time, random, datetime)"
+cp "$ROOT/tests/fixtures/clockkit/clockkit.py" .
+"$ZA" bridge clockkit.py >/dev/null
+"$ZA" record clockkit --count 20 > rec.txt
+grep -q "[1-9][0-9]* flaky" rec.txt
+"$ZA" record clockkit --count 20 --pin-clock > rec.txt
+grep -q " 0 flaky" rec.txt
+grep -q '"pin_clock": true' zig-anything/units/clockkit/unit.json
+grep -q '"ok":"a-1700000000-' zig-anything/units/clockkit/cases.jsonl
+cp "$ROOT/tests/fixtures/clockkit/port.zig" zig/clockkit/src/port.zig
+"$ZA" diff clockkit
+echo "-- a port that ignores the pinned random numbers fails"
+sed 's/return x + zart.random();/return x + 0.5;/' "$ROOT/tests/fixtures/clockkit/port.zig" > zig/clockkit/src/port.zig
+expect_fail "$ZA" diff clockkit
+grep -q "MISMATCH jitter" "$WORK/out.txt"
 echo "e2e unit python OK"

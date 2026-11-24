@@ -31,6 +31,14 @@ grep -q "traced 2 distinct call(s) of jskit" ft.txt
 grep -q '{"fn":"words","args":\["  from   tests "\],"ok":\["from","tests"\]}' zig-anything/units/jskit/cases.jsonl
 grep -q '{"fn":"safeDiv","args":\[1.0,0.0\],"err":' zig-anything/units/jskit/cases.jsonl
 "$ZA" diff jskit | tail -1
+echo "-- --pin-clock: Date and Math.random are fixed for the original and the port"
+cp "$ROOT/tests/fixtures/clockkit/clockjs.ts" .
+"$ZA" bridge clockjs.ts >/dev/null
+"$ZA" record clockjs --count 15 --pin-clock > rec.txt
+grep -q " 0 flaky" rec.txt
+grep -q '{"fn":"isoDay","args":\[\],"ok":"2023-11-14"}' zig-anything/units/clockjs/cases.jsonl
+cp "$ROOT/tests/fixtures/clockkit/port_js.zig" zig/clockjs/src/port.zig
+"$ZA" diff clockjs
 echo "-- profile: Node CPU profile finds words in the hot loop"
 cat > app.mjs <<'JSEOF'
 import { words } from "./jskit.ts";

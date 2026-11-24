@@ -295,6 +295,7 @@ pub fn cmdBridge(ctx: Ctx, args: []const []const u8) !u8 {
         u.optimize = old.unit.optimize;
         u.allocator = old.unit.allocator;
         u.batches = old.unit.batches;
+        u.pin_clock = old.unit.pin_clock;
     } else |_| {}
     if (a.all("batch").len > 0) u.batches = try parseBatches(ctx, u, a.all("batch")) orelse return error.Reported;
 
@@ -421,9 +422,18 @@ pub fn buildRequests(ctx: Ctx, u: Unit, count: usize, seed: u64, inputs_path: ?[
 pub fn cmdRecord(ctx: Ctx, args: []const []const u8) !u8 {
     const fromtests = @import("fromtests.zig");
     const split = fromtests.splitDashDash(args);
-    const a = try parseArgs(ctx, split.opts, &.{ "count", "seed", "inputs" }, &.{"from-tests"});
+    const a = try parseArgs(ctx, split.opts, &.{ "count", "seed", "inputs" }, &.{ "from-tests", "pin-clock", "no-pin-clock" });
     const lu = try loadUnit(ctx, try needUnit(ctx, a));
     var u = lu.unit;
+    if (a.has("pin-clock") or a.has("no-pin-clock")) {
+        if (lu.lang != .python and lu.lang != .js) {
+            try ctx.err.print("error: --pin-clock is for Python and JS units\n", .{});
+            return error.Reported;
+        }
+        u.pin_clock = a.has("pin-clock");
+        // The drivers read it from unit.json.
+        try unit_mod.save(ctx.arena, ctx.io, u);
+    }
     u.count = try a.int(u32, "count", u.count);
     u.seed = try a.int(u64, "seed", u.seed);
 

@@ -483,6 +483,9 @@ pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
             const s = scratchState();
             _ = statAdd(&stats.calls, 1);
             _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
+            // A pinned run starts every call from the same random state, as
+            // the drivers do for the original (random.seed(0) per call).
+            if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
             const arena = s.arena.allocator();
             var out: Writer.Allocating = .init(arena);
             callInner(arena, name, input, &out.writer) catch return error.OutOfMemory;
@@ -609,7 +612,177 @@ pub fn exportAbi(comptime D: type) void {
     @export(&S.free, .{ .name = "za_free" });
     @export(&S.alloc, .{ .name = "za_alloc" });
     @export(&S.version, .{ .name = "za_abi_version" });
+    @export(&pinExport, .{ .name = "za_pin" });
     exportBatch(D);
+}
+
+// ------------------------------------------------------------ clock and random
+
+/// Pinned clock: 2023-11-14T22:13:20Z, the value the drivers give the
+/// original during `record --pin-clock` and `diff`.
+pub const pinned_seconds: f64 = 1_700_000_000.0;
+pub const pinned_ms: i64 = 1_700_000_000_000;
+
+var pinned_flag: std.atomic.Value(u32) = .init(0);
+
+fn isPinned() bool {
+    return pinned_flag.load(.monotonic) != 0;
+}
+
+/// za_pin(1) pins the clock and random numbers (drivers call it while
+/// they check a unit recorded with --pin-clock); za_pin(0) unpins.
+fn pinExport(on: u32) callconv(.c) void {
+    pinned_flag.store(on, .monotonic);
+}
+
+/// Wall clock in seconds since 1970 (Python time.time()). Pinned: a fixed
+/// value. On wasm there is no clock: pass the time in as an argument, or
+/// use it pinned.
+pub fn time() f64 {
+    if (isPinned()) return pinned_seconds;
+    return @as(f64, @floatFromInt(nowNs())) / 1e9;
+}
+
+/// Milliseconds since 1970 (JS Date.now()).
+pub fn timeMs() i64 {
+    if (isPinned()) return pinned_ms;
+    return @intCast(@divFloor(nowNs(), std.time.ns_per_ms));
+}
+
+/// Nanoseconds since 1970 (Python time.time_ns()).
+pub fn timeNs() i128 {
+    if (isPinned()) return @as(i128, pinned_ms) * std.time.ns_per_ms;
+    return nowNs();
+}
+
+fn nowNs() i128 {
+    if (comptime builtin.cpu.arch.isWasm() or !builtin.link_libc) return 0;
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
+    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+}
+
+/// MT19937 as CPython's `random` module uses it.
+pub const Mt19937 = struct {
+    mt: [624]u32,
+    index: usize,
+
+    fn initGenrand(s: u32) Mt19937 {
+        var g: Mt19937 = .{ .mt = undefined, .index = 624 };
+        g.mt[0] = s;
+        var i: usize = 1;
+        while (i < 624) : (i += 1) {
+            const prev = g.mt[i - 1];
+            g.mt[i] = 1812433253 *% (prev ^ (prev >> 30)) +% @as(u32, @intCast(i));
+        }
+        return g;
+    }
+
+    /// `random.seed(n)` for a non-negative integer n below 2^64.
+    pub fn pythonSeed(n: u64) Mt19937 {
+        var key: [2]u32 = .{ @truncate(n), @truncate(n >> 32) };
+        const key_len: usize = if (n >> 32 != 0) 2 else 1;
+        var g = initGenrand(19650218);
+        var i: usize = 1;
+        var j: usize = 0;
+        var k: usize = @max(624, key_len);
+        while (k > 0) : (k -= 1) {
+            const prev = g.mt[i - 1];
+            g.mt[i] = (g.mt[i] ^ ((prev ^ (prev >> 30)) *% 1664525)) +% key[j] +% @as(u32, @intCast(j));
+            i += 1;
+            j += 1;
+            if (i >= 624) {
+                g.mt[0] = g.mt[623];
+                i = 1;
+            }
+            if (j >= key_len) j = 0;
+        }
+        k = 623;
+        while (k > 0) : (k -= 1) {
+            const prev = g.mt[i - 1];
+            g.mt[i] = (g.mt[i] ^ ((prev ^ (prev >> 30)) *% 1566083941)) -% @as(u32, @intCast(i));
+            i += 1;
+            if (i >= 624) {
+                g.mt[0] = g.mt[623];
+                i = 1;
+            }
+        }
+        g.mt[0] = 0x80000000;
+        key = undefined;
+        return g;
+    }
+
+    pub fn pythonSeed0() Mt19937 {
+        return pythonSeed(0);
+    }
+
+    pub fn next(g: *Mt19937) u32 {
+        if (g.index >= 624) {
+            var kk: usize = 0;
+            while (kk < 624) : (kk += 1) {
+                const y = (g.mt[kk] & 0x80000000) | (g.mt[(kk + 1) % 624] & 0x7fffffff);
+                g.mt[kk] = g.mt[(kk + 397) % 624] ^ (y >> 1) ^ (if (y & 1 != 0) @as(u32, 0x9908b0df) else 0);
+            }
+            g.index = 0;
+        }
+        var y = g.mt[g.index];
+        g.index += 1;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9d2c5680;
+        y ^= (y << 15) & 0xefc60000;
+        y ^= y >> 18;
+        return y;
+    }
+
+    /// `random.random()`: 53 random bits in [0, 1).
+    pub fn float(g: *Mt19937) f64 {
+        const a: f64 = @floatFromInt(g.next() >> 5);
+        const b: f64 = @floatFromInt(g.next() >> 6);
+        return (a * 67108864.0 + b) * (1.0 / 9007199254740992.0);
+    }
+
+    /// `random.getrandbits(k)` for 0 < k <= 64.
+    pub fn bits(g: *Mt19937, k: u7) u64 {
+        if (k <= 32) return g.next() >> @intCast(32 - @as(u6, @intCast(k)));
+        const lo: u64 = g.next();
+        const hi: u64 = g.next() >> @intCast(64 - @as(u7, k));
+        return lo | (hi << 32);
+    }
+
+    /// `random._randbelow(n)` for 0 < n <= 2^63.
+    pub fn below(g: *Mt19937, n: u64) u64 {
+        const k: u7 = @intCast(64 - @clz(n));
+        while (true) {
+            const r = g.bits(k);
+            if (r < n) return r;
+        }
+    }
+};
+
+threadlocal var pinned_rng: Mt19937 = undefined;
+threadlocal var free_rng: ?std.Random.DefaultPrng = null;
+
+/// `random.random()` (Python) / `Math.random()` (JS). Pinned: the CPython
+/// sequence after `random.seed(0)`, restarted at every call.
+pub fn random() f64 {
+    if (isPinned()) return pinned_rng.float();
+    return freeRng().float(f64);
+}
+
+/// `random.randint(a, b)`: a <= result <= b.
+pub fn randint(a: i64, b: i64) i64 {
+    if (b < a) return a;
+    const width: u64 = @intCast(@as(i128, b) - a + 1);
+    if (isPinned()) return a +% @as(i64, @bitCast(pinned_rng.below(width)));
+    return a +% @as(i64, @bitCast(freeRng().uintLessThan(u64, width)));
+}
+
+fn freeRng() std.Random {
+    if (free_rng == null) {
+        var stack_byte: u8 = 0;
+        free_rng = .init(@as(u64, @truncate(@as(u128, @bitCast(nowNs())))) ^ @intFromPtr(&stack_byte));
+    }
+    return free_rng.?.random();
 }
 
 // ------------------------------------------------------------ batches
@@ -1050,4 +1223,22 @@ test "batch reports the first failing item, as a loop would" {
         try runBatch(TD, st, "[1]", threads);
         try std.testing.expectEqualStrings("e{\"index\":3,\"type\":\"ZeroDivisionError\",\"message\":\"float division by zero\"}", st.result);
     }
+}
+
+test "pinned random matches CPython after random.seed(0)" {
+    var g = Mt19937.pythonSeed0();
+    try std.testing.expectEqual(@as(f64, 0.8444218515250481), g.float());
+    try std.testing.expectEqual(@as(f64, 0.7579544029403025), g.float());
+    try std.testing.expectEqual(@as(f64, 0.420571580830845), g.float());
+    g = Mt19937.pythonSeed0();
+    for ([_]u64{ 6, 6, 0, 4, 8, 7, 6, 4 }) |want| try std.testing.expectEqual(want, g.below(10));
+    g = Mt19937.pythonSeed0();
+    try std.testing.expectEqual(@as(u64, 3626764237), g.bits(32));
+    try std.testing.expectEqual(@as(u64, 834878271422), g.bits(40));
+    try std.testing.expectEqual(@as(u64, 463385069186), g.below(1_000_000_000_000));
+    pinExport(1);
+    defer pinExport(0);
+    pinned_rng = Mt19937.pythonSeed0();
+    try std.testing.expectEqual(@as(i64, 6), randint(0, 9));
+    try std.testing.expectEqual(pinned_seconds, time());
 }
