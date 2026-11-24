@@ -51,8 +51,8 @@ function analyze(path) {
     const isDecl = m[3] !== undefined;
     const name = isDecl ? m[3] : m[8];
     const isAsync = isDecl ? !!m[1] : !!m[9];
-    if (isAsync || m[2]) {
-      risks.push({ line, kind: isAsync ? "async" : "generator", detail: name + " is " + (isAsync ? "async" : "a generator") + "; skipped" });
+    if (m[2]) {
+      risks.push({ line, kind: "generator", detail: name + " is a generator; skipped" });
       continue;
     }
     const plist = isDecl ? m[5] : (m[10] ?? m[11] ?? "");
@@ -72,8 +72,13 @@ function analyze(path) {
       params.push({ name: pname, type: ptype });
     }
     if (!ok) continue;
-    const returns = (isDecl ? m[6] : m[12])?.trim() || doc.returns || "any";
-    functions.push({ name, params, returns, line, kind: isDecl ? "function" : m[7] });
+    let returns = (isDecl ? m[6] : m[12])?.trim() || doc.returns || "any";
+    // async: the port returns what the Promise settles to.
+    const pm = isAsync && /^Promise\s*<([\s\S]*)>$/.exec(returns);
+    if (pm) returns = pm[1].trim();
+    // An async function's port computes the value; the wrapper returns it as
+    // a Promise (and a thrown error as a rejection), as the original does.
+    functions.push({ name, params, returns, line, kind: isDecl ? "function" : m[7], awaits: isAsync });
     if (!isDecl && m[7] === "const") {
       risks.push({ line, kind: "binding", detail: name + " is `export const`; `enable` cannot rebind it (use `export function`)" });
     }
@@ -145,7 +150,10 @@ function pinOriginal() {
 async function call(fn, args) {
   if (pinned) Math.random = mtSeed0();
   try {
-    return '{"ok":' + __zaDumps(fn(...args)) + "}";
+    let v = fn(...args);
+    // Async functions: the outcome is what the Promise settles to.
+    if (v && typeof v.then === "function") v = await v;
+    return '{"ok":' + __zaDumps(v) + "}";
   } catch (e) {
     return '{"err":{"type":' + JSON.stringify(__zaErrorType(e)) + ',"message":' + JSON.stringify(String(e && e.message !== undefined ? e.message : e)) + "}}";
   }

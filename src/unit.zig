@@ -44,6 +44,8 @@ pub const Function = struct {
     /// {"ok": value} or {"err": {"type": name}}, up to the first error.
     kind: ?[]const u8 = null,
     methods: []const Function = &.{},
+    /// JS: an async function (callers get a Promise; the port is synchronous).
+    awaits: bool = false,
     line: u32 = 0,
 };
 

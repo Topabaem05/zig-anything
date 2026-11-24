@@ -92,4 +92,26 @@ bad = sorted({m["func"] for m in r["mismatches"]})
 assert bad == ["utf16Length"], bad
 print("mutation caught in", bad)
 PYEOF
+echo "== asynckit: async functions return Promises; errors are rejections"
+mkdir -p "$WORK/async" && cd "$WORK/async"
+cp "$ROOT/tests/fixtures/asynckit/asynckit.ts" .
+"$ZA" bridge asynckit.ts >/dev/null
+cp "$ROOT/tests/fixtures/asynckit/port.zig" zig/asynckit/src/port.zig
+"$ZA" record asynckit | tail -1
+grep -q '"fn":"safeDiv","args":\[[^]]*,0.0\],"err":{"type":"RangeError"' zig-anything/units/asynckit/cases.jsonl
+"$ZA" diff asynckit | tail -1
+"$ZA" enable asynckit >/dev/null
+cat > t.mjs <<'JSEOF'
+import { double, safeDiv, plain } from "./asynckit.ts";
+const p = double(21);
+if (!(p instanceof Promise) || (await p) !== 42) throw new Error("double");
+let name = "";
+try { await safeDiv(1, 0); } catch (e) { name = e.name; }
+if (name !== "RangeError") throw new Error("rejection: " + name);
+if (plain(1) !== 2) throw new Error("plain");
+console.log("async wrappers return Promises and reject with the original's error");
+JSEOF
+node t.mjs
+"$ZA" disable asynckit >/dev/null
+cd "$WORK"
 echo "e2e unit js OK"

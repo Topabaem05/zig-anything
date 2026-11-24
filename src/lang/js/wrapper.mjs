@@ -16,6 +16,8 @@ import { appendFileSync, readFileSync } from "node:fs";
 
 export const UNIT = "__UNIT__";
 export const FUNCTIONS = __FUNCTIONS__;
+// Async functions: their wrappers return Promises, as the originals do.
+const ASYNC = new Set(__ASYNC__);
 const LIB_DIR = new URL(__LIB_DIR_REL__ + "/", import.meta.url);
 const env = (globalThis.process && process.env) || {};
 // The ZIG_ANYTHING_* settings, read when the module loads; call
@@ -196,6 +198,24 @@ function wrap(name, original) {
   };
 }
 
+// Shadow mode for an async original: compare what its Promise settles to.
+async function shadowAsync(name, original, args) {
+  if (!cfg.strict) {
+    try { load(); } catch (e) {
+      log(cfg.fallbackLog, UNIT + "." + name + " load: " + e.message);
+      return original(...args);
+    }
+  }
+  let want, got;
+  try { want = ["ok", __zaDumps(await original(...args))]; } catch (e) { want = ["err", __zaErrorType(e), e]; }
+  try { got = ["ok", __zaDumps(__zaCallPort(name, args))]; } catch (e) { got = ["err", __zaErrorType(e)]; }
+  if (want[0] !== got[0] || want[1] !== got[1]) {
+    log(cfg.shadowLog, JSON.stringify({ unit: UNIT, fn: name, original: want.slice(0, 2), port: got.slice(0, 2) }));
+  }
+  if (want[0] === "err") throw want[2];
+  return __zaDec(JSON.parse(want[1]));
+}
+
 // Batch classes: [class name, function, position of the batched parameter].
 const BATCHES = __BATCHES__;
 const batchRegistry = typeof FinalizationRegistry === "function" ? new FinalizationRegistry(([x, h]) => x.za_batch_free(h)) : null;
@@ -280,7 +300,12 @@ function batchClass(clsName, fn, param, original) {
  *  classes (falling back to the originals when the port cannot load). */
 export function install(originals) {
   const out = {};
-  for (const name of FUNCTIONS) if (typeof originals[name] === "function") out[name] = wrap(name, originals[name]);
+  for (const name of FUNCTIONS) {
+    if (typeof originals[name] !== "function") continue;
+    const w = wrap(name, originals[name]);
+    const o = originals[name];
+    out[name] = ASYNC.has(name) ? async (...a) => (cfg.mode === "shadow" && !cfg.off ? shadowAsync(name, o, a) : w(...a)) : w;
+  }
   for (const [cls, fn, p] of BATCHES) if (typeof originals[fn] === "function") out[cls] = batchClass(cls, fn, p, originals[fn]);
   return out;
 }

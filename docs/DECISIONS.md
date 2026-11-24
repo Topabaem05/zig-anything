@@ -179,6 +179,11 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   which calls `deinit` when the struct has one). The proxy's `__new__` gives an object of the original class in mode
   old or shadow, with the kill switch, or when the port does not load (not strict). Not yet: classes in other
   languages, shadow mode for objects, native (non-JSON) method calls.
+* **B9. JS async functions (2026-11-24).** An `async` export is a unit function with `"awaits": true` and the
+  `Promise<T>` return type unwrapped to T. The port computes T synchronously; the wrapper's export is
+  `async`, so callers get a Promise and a port error becomes a rejection. The driver awaits a returned Promise,
+  so the recorded outcome is what it settles to (a rejection is an `err`). `install` (enable) wraps those functions
+  in async functions, and shadow mode awaits the original before comparing. Generators stay a risk.
 ## Build settings and memory (2026-11-23)
 
 * **T1. Build settings live in unit.json (`optimize`, `cpu`, `allocator`).** Without values, behavior is the same as

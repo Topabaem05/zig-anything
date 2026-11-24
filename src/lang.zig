@@ -184,6 +184,20 @@ fn signatureList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
     return aw.toOwnedSlice();
 }
 
+/// ["f", ...]: async functions (JS).
+fn asyncList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
+    var aw: Io.Writer.Allocating = .init(arena);
+    try aw.writer.writeByte('[');
+    var n: usize = 0;
+    for (u.functions) |f| if (f.awaits) {
+        if (n > 0) try aw.writer.writeAll(", ");
+        n += 1;
+        try std.json.Stringify.encodeJsonString(f.name, .{}, &aw.writer);
+    };
+    try aw.writer.writeByte(']');
+    return aw.toOwnedSlice();
+}
+
 /// {"Stack": ["push", "pop"], ...}: ported classes and their methods.
 fn classList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
     var aw: Io.Writer.Allocating = .init(arena);
@@ -248,6 +262,7 @@ pub fn writeWrapperWith(arena: Allocator, io: Io, env: *const std.process.Enviro
         .{ "__FUNCTIONS__", try functionList(arena, u) },
         .{ "__SIGNATURES__", try signatureList(arena, u) },
         .{ "__CLASSES__", try classList(arena, u) },
+        .{ "__ASYNC__", try asyncList(arena, u) },
         .{ "__BATCHES__", try batchList(arena, u) },
         .{ "__SOURCE_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, u.source)) },
         .{ "__LIB_DIR_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, lib_dir)) },
@@ -336,7 +351,7 @@ fn phpWrapper(arena: Allocator, io: Io, env: *const std.process.Environ.Map, u: 
 fn jsExports(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
     var aw: Io.Writer.Allocating = .init(arena);
     for (u.functions) |f| {
-        try aw.writer.print("export function {s}(...args) {{ return __zaCallPort(", .{f.name});
+        try aw.writer.print("export {s}function {s}(...args) {{ return __zaCallPort(", .{ if (f.awaits) "async " else "", f.name });
         try std.json.Stringify.encodeJsonString(f.name, .{}, &aw.writer);
         try aw.writer.writeAll(", args); }\n");
     }
