@@ -379,6 +379,40 @@ pub fn buildRequests(ctx: Ctx, u: Unit, count: usize, seed: u64, inputs_path: ?[
         var types: std.ArrayList(gen.Type) = .empty;
         for (f.params) |p| try types.append(ctx.arena, try gen.parseType(ctx.arena, p.type));
         var g: gen.Generator = .init(ctx.arena, seed +% fi);
+        if (unit_mod.isClass(f)) {
+            // Scripts: constructor arguments, then 1 to 8 method calls with
+            // generated arguments.
+            const inits = try g.cases(types.items, count);
+            const pools = try ctx.arena.alloc([]std.json.Array, f.methods.len);
+            for (f.methods, pools) |m, *pool| {
+                var mt: std.ArrayList(gen.Type) = .empty;
+                for (m.params) |p| try mt.append(ctx.arena, try gen.parseType(ctx.arena, p.type));
+                pool.* = try g.cases(mt.items, @max(count, 1));
+            }
+            var prng = std.Random.DefaultPrng.init(seed +% fi +% 0x9e3779b97f4a7c15);
+            const r = prng.random();
+            for (inits) |ia| {
+                var calls: std.json.Array = .init(ctx.arena);
+                // Mostly short scripts; a quarter long enough to reach full
+                // or empty states.
+                const steps = if (r.uintLessThan(u8, 4) == 0) 1 + r.uintLessThan(usize, 32) else 1 + r.uintLessThan(usize, 8);
+                if (f.methods.len > 0) for (0..steps) |_| {
+                    const mi = r.uintLessThan(usize, f.methods.len);
+                    var step: std.json.Array = .init(ctx.arena);
+                    try step.append(.{ .string = f.methods[mi].name });
+                    try step.append(.{ .array = pools[mi][r.uintLessThan(usize, pools[mi].len)] });
+                    try calls.append(.{ .array = step });
+                };
+                var both: std.json.Array = .init(ctx.arena);
+                try both.append(.{ .array = ia });
+                try both.append(.{ .array = calls });
+                const args_json = try value.render(ctx.arena, .{ .array = both });
+                try unit_mod.writeRequest(&aw.writer, f.name, args_json);
+                try funcs.append(ctx.arena, f.name);
+                try argl.append(ctx.arena, args_json);
+            }
+            continue;
+        }
         const n = if (f.params.len == 0) @min(count, 3) else count;
         const cases = try g.cases(types.items, n);
         // Drop duplicate argument lists.

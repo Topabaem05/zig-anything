@@ -167,6 +167,18 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   may carry `"kwargs"`: the driver binds them and the case stores the full argument list. Functions with
   keyword-only parameters stay Python wrappers in the namespace (the binding is needed on every call). `*args` and
   `**kwargs` stay a risk.
+* **B8. Python classes (2026-11-24).** A public top-level class is a unit entry with `"kind": "class"`: its
+  constructor's parameters and its public methods (decorated methods and methods with keyword-only or variable
+  arguments stay in Python, as risks). A class case is a script: `args` = [constructor args, [[method, args], ...]],
+  and `ok` = the outcome of each call (`{"ok": v}` or `{"err": {"type": name}}`) up to the first error; a constructor
+  error is the case's `err`. Generated scripts have 1 to 8 calls, a quarter of them up to 32. The driver runs the
+  same script against the original class and against the wrapper's proxy, so diff, gate (error paths in steps
+  count), fuzz and bench need no class code. The port declares `pub const Name = struct` with `init` (an Allocator
+  first gets the object's own arena, freed with it) and methods taking `self: *Name`; method arguments live only
+  during the call. zart keeps objects behind handles (`za_obj_new`, `za_obj_call` by method name, `za_obj_free`,
+  which calls `deinit` when the struct has one). The proxy's `__new__` gives an object of the original class in mode
+  old or shadow, with the kill switch, or when the port does not load (not strict). Not yet: classes in other
+  languages, shadow mode for objects, native (non-JSON) method calls.
 ## Build settings and memory (2026-11-23)
 
 * **T1. Build settings live in unit.json (`optimize`, `cpu`, `allocator`).** Without values, behavior is the same as

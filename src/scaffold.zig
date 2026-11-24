@@ -198,6 +198,45 @@ fn portZigC(arena: Allocator, u: unit_mod.Unit) ![]u8 {
     return out.toOwnedSlice(arena);
 }
 
+/// A class: a struct with `init` (the constructor's parameters, after an
+/// Allocator that lives as long as the object) and one method per public
+/// method. Method arguments live only during the call: copy what you keep
+/// with the allocator `init` got.
+fn classStub(arena: Allocator, out: *std.ArrayList(u8), u: unit_mod.Unit, f: unit_mod.Function) !void {
+    try out.print(arena, "\n/// class {s}", .{f.name});
+    if (f.line > 0) try out.print(arena, "  ({s}:{d})", .{ u.source, f.line });
+    try out.print(arena, "\npub const {f} = struct {{\n    gpa: std.mem.Allocator,\n\n    /// __init__(", .{std.zig.fmtId(f.name)});
+    for (f.params, 0..) |p, i| {
+        if (i > 0) try out.appendSlice(arena, ", ");
+        try out.print(arena, "{s}: {s}", .{ p.name, p.type });
+    }
+    try out.print(arena, ")\n    pub fn init(gpa: std.mem.Allocator", .{});
+    for (f.params) |p| {
+        const ty = try gen.parseType(arena, p.type);
+        try out.print(arena, ", {f}: {s}", .{ std.zig.fmtId(p.name), try zigType(arena, ty, false) });
+    }
+    try out.print(arena, ") !{f} {{\n", .{std.zig.fmtId(f.name)});
+    for (f.params) |p| try out.print(arena, "        _ = {f};\n", .{std.zig.fmtId(p.name)});
+    try out.appendSlice(arena, "        return .{ .gpa = gpa };\n    }\n");
+    for (f.methods) |m| {
+        try out.print(arena, "\n    /// {s}(", .{m.name});
+        for (m.params, 0..) |p, i| {
+            if (i > 0) try out.appendSlice(arena, ", ");
+            try out.print(arena, "{s}: {s}", .{ p.name, p.type });
+        }
+        try out.print(arena, ") -> {s}\n    pub fn {f}(self: *{f}", .{ m.returns, std.zig.fmtId(m.name), std.zig.fmtId(f.name) });
+        for (m.params) |p| {
+            const ty = try gen.parseType(arena, p.type);
+            try out.print(arena, ", {f}: {s}", .{ std.zig.fmtId(p.name), try zigType(arena, ty, false) });
+        }
+        const rt = try gen.parseType(arena, m.returns);
+        try out.print(arena, ") !{s} {{\n        _ = self;\n", .{try zigType(arena, rt, true)});
+        for (m.params) |p| try out.print(arena, "        _ = {f};\n", .{std.zig.fmtId(p.name)});
+        try out.appendSlice(arena, "        zart.message(\"not ported yet\", .{});\n        return error.NotImplementedError;\n    }\n");
+    }
+    try out.appendSlice(arena, "};\n");
+}
+
 /// Stub port: every function returns error.NotImplementedError.
 pub fn portZig(arena: Allocator, u: unit_mod.Unit) ![]u8 {
     if (std.mem.eql(u8, u.lang, "c")) return portZigC(arena, u);
@@ -219,6 +258,10 @@ pub fn portZig(arena: Allocator, u: unit_mod.Unit) ![]u8 {
         \\
     , .{ u.source, u.name, u.name });
     for (u.functions) |f| {
+        if (unit_mod.isClass(f)) {
+            try classStub(arena, &out, u, f);
+            continue;
+        }
         try out.print(arena, "\n/// {s}(", .{f.name});
         for (f.params, 0..) |p, i| {
             if (i > 0) try out.appendSlice(arena, ", ");

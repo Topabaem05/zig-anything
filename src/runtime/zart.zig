@@ -486,6 +486,91 @@ fn writeErr(w: *Writer, typ: []const u8, msg: []const u8) Writer.Error!void {
     try w.writeAll("}}");
 }
 
+/// A live object of a ported class: its own arena (the Allocator its init
+/// got, freed with it) and the struct.
+const ObjBox = struct {
+    class_id: u32,
+    arena: std.heap.ArenaAllocator,
+    ptr: *anyopaque,
+    free: *const fn (*ObjBox) void,
+};
+
+fn freeAs(comptime T: type) fn (*ObjBox) void {
+    return struct {
+        fn f(box: *ObjBox) void {
+            const self: *T = @ptrCast(@alignCast(box.ptr));
+            if (comptime @hasDecl(T, "deinit")) self.deinit();
+            box.arena.deinit();
+            allocator.destroy(box);
+        }
+    }.f;
+}
+
+/// Decodes `args` into the parameters of `f` from index `start` on (an
+/// Allocator parameter there gets `alloc`). On a bad argument writes the
+/// TypeError to `w` and returns false.
+fn decodeInto(comptime f: anytype, comptime start: usize, call_args: *std.meta.ArgsTuple(@TypeOf(f)), alloc: Allocator, arena: Allocator, args: []const Value, w: *Writer) !bool {
+    const info = @typeInfo(@TypeOf(f)).@"fn";
+    const takes_alloc = info.param_types.len > start and info.param_types[start].? == Allocator;
+    const first = start + @intFromBool(takes_alloc);
+    const want = info.param_types.len - first;
+    if (args.len != want) {
+        var buf: [96]u8 = undefined;
+        try writeErr(w, "TypeError", std.fmt.bufPrint(&buf, "expected {d} arguments, got {d}", .{ want, args.len }) catch "wrong number of arguments");
+        return false;
+    }
+    if (takes_alloc) call_args[start] = alloc;
+    inline for (info.param_types[first..], first..) |p, i| {
+        call_args[i] = decode(p.?, arena, args[i - first]) catch |e| switch (e) {
+            error.TypeError => {
+                var buf: [160]u8 = undefined;
+                try writeErr(w, "TypeError", std.fmt.bufPrint(&buf, "argument {d}: expected {s}", .{ i - first + 1, @typeName(p.?) }) catch "bad argument");
+                return false;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+    return true;
+}
+
+/// Runs T.init into `ptr` (an Allocator parameter gets the object's own
+/// arena `oa`). Returns false after writing an error to `w`.
+fn invokeInit(comptime T: type, oa: Allocator, ptr: *T, arena: Allocator, args: []const Value, w: *Writer) !bool {
+    if (comptime !@hasDecl(T, "init")) {
+        try writeErr(w, "TypeError", "the port's struct has no init");
+        return false;
+    }
+    const f = T.init;
+    var call_args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
+    if (!try decodeInto(f, 0, &call_args, oa, arena, args, w)) return false;
+    msg_len = 0;
+    const R = @typeInfo(@TypeOf(f)).@"fn".return_type.?;
+    ptr.* = if (@typeInfo(R) == .error_union)
+        @call(.auto, f, call_args) catch |err| {
+            try writeErr(w, @errorName(err), msg_buf[0..msg_len]);
+            return false;
+        }
+    else
+        @call(.auto, f, call_args);
+    return true;
+}
+
+/// Calls method `f` of `self` (an Allocator after self gets the per-call arena).
+fn invokeMethod(comptime T: type, comptime f: anytype, self: *T, arena: Allocator, args: []const Value, w: *Writer) !void {
+    var call_args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
+    call_args[0] = self;
+    if (!try decodeInto(f, 1, &call_args, arena, arena, args, w)) return;
+    msg_len = 0;
+    const R = @typeInfo(@TypeOf(f)).@"fn".return_type.?;
+    const result = if (@typeInfo(R) == .error_union)
+        @call(.auto, f, call_args) catch |err| return writeErr(w, @errorName(err), msg_buf[0..msg_len])
+    else
+        @call(.auto, f, call_args);
+    try w.writeAll("{\"ok\":");
+    try encode(w, result);
+    try w.writeByte('}');
+}
+
 /// Number type a packed result of `f` takes (i64 or f64), or null when its
 /// result is written as JSON only. f32 widens exactly as writeFloat does.
 fn PackedRet(comptime f: anytype) ?type {
@@ -569,6 +654,19 @@ fn scratchState() *Scratch {
     return &scratch.?;
 }
 
+/// True when `Port.n` is a function (else a ported class: a struct type).
+fn isFnDecl(comptime Port: type, comptime n: []const u8) bool {
+    return @typeInfo(@TypeOf(@field(Port, n))) == .@"fn";
+}
+
+/// True when `f` is a method of T: its first parameter is *T or *const T.
+fn isMethod(comptime T: type, comptime f: anytype) bool {
+    const info = @typeInfo(@TypeOf(f));
+    if (info != .@"fn" or info.@"fn".param_types.len == 0) return false;
+    const P = info.@"fn".param_types[0] orelse return false;
+    return P == *T or P == *const T;
+}
+
 /// Dispatcher over the listed public functions of `Port`.
 pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
     return struct {
@@ -576,20 +674,20 @@ pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
         pub const PortType = Port;
         pub const packed_masks: [names.len]u32 = blk: {
             var m: [names.len]u32 = undefined;
-            for (names, 0..) |n, i| m[i] = argMask(@field(Port, n), takesPacked);
+            for (names, 0..) |n, i| m[i] = if (isFnDecl(Port, n)) argMask(@field(Port, n), takesPacked) else 0;
             break :blk m;
         };
         /// Bit i: argument i is a number (or an optional one), so batch items
         /// for it may arrive packed.
         pub const scalar_masks: [names.len]u32 = blk: {
             var m: [names.len]u32 = undefined;
-            for (names, 0..) |n, i| m[i] = argMask(@field(Port, n), isScalar);
+            for (names, 0..) |n, i| m[i] = if (isFnDecl(Port, n)) argMask(@field(Port, n), isScalar) else 0;
             break :blk m;
         };
         /// 'q' (i64) or 'd' (f64) when function i can return packed results, else 0.
         pub const packed_ret: [names.len]u8 = blk: {
             var m: [names.len]u8 = undefined;
-            for (names, 0..) |n, i| m[i] = if (PackedRet(@field(Port, n))) |N| (if (N == i64) 'q' else 'd') else 0;
+            for (names, 0..) |n, i| m[i] = if (!isFnDecl(Port, n)) 0 else if (PackedRet(@field(Port, n))) |N| (if (N == i64) 'q' else 'd') else 0;
             break :blk m;
         };
 
@@ -607,6 +705,7 @@ pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
             var out: Writer.Allocating = .init(arena);
             inline for (names, 0..) |n, k| {
                 if (k == id) {
+                    if (comptime !isFnDecl(Port, n)) return "{\"err\":{\"type\":\"TypeError\",\"message\":\"a class is not a function\"}}";
                     const stored = invoke(@field(Port, n), arena, args, &out.writer, bits) catch return error.OutOfMemory;
                     if (stored) return null;
                     s.last = out.written();
@@ -637,6 +736,83 @@ pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
             return s.last;
         }
 
+        /// Constructs class `id` (Port.<name>.init) from a JSON argument array.
+        /// Success: {"ok": <handle>}; the object lives until freeObject.
+        pub fn newObject(id: u32, input: []const u8) Allocator.Error![]const u8 {
+            const s = scratchState();
+            _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
+            if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
+            const arena = s.arena.allocator();
+            var out: Writer.Allocating = .init(arena);
+            newInner(id, arena, input, &out.writer) catch return error.OutOfMemory;
+            s.last = out.written();
+            return s.last;
+        }
+
+        fn newInner(id: u32, arena: Allocator, input: []const u8, w: *Writer) !void {
+            const args = std.json.parseFromSliceLeaky(Value, arena, input, .{}) catch
+                return writeErr(w, "ZartProtocolError", "arguments are not valid JSON");
+            if (args != .array) return writeErr(w, "ZartProtocolError", "arguments must be a JSON array");
+            inline for (names, 0..) |n, k| {
+                if (comptime !isFnDecl(Port, n)) if (k == id) {
+                    const T = @field(Port, n);
+                    const box = try allocator.create(ObjBox);
+                    box.* = .{ .class_id = id, .arena = .init(allocator), .ptr = undefined, .free = &freeAs(T) };
+                    const oa = box.arena.allocator();
+                    const ptr = try oa.create(T);
+                    var bits: u64 = 0;
+                    _ = &bits;
+                    const ok = try invokeInit(T, oa, ptr, arena, args.array.items, w);
+                    if (!ok) {
+                        box.arena.deinit();
+                        allocator.destroy(box);
+                        return;
+                    }
+                    box.ptr = ptr;
+                    _ = statAdd(&stats.calls, 1);
+                    try w.writeAll("{\"ok\":");
+                    try writeInt(w, @intFromPtr(box));
+                    try w.writeByte('}');
+                    return;
+                };
+            }
+            return writeErr(w, "ZartUnknownFunction", "not a class");
+        }
+
+        /// Calls method `method` of object `h` with a JSON argument array.
+        pub fn callObject(h: usize, method: []const u8, input: []const u8) Allocator.Error![]const u8 {
+            const s = scratchState();
+            _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
+            if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
+            const arena = s.arena.allocator();
+            var out: Writer.Allocating = .init(arena);
+            callObjInner(h, method, arena, input, &out.writer) catch return error.OutOfMemory;
+            s.last = out.written();
+            return s.last;
+        }
+
+        fn callObjInner(h: usize, method: []const u8, arena: Allocator, input: []const u8, w: *Writer) !void {
+            const box: *ObjBox = @ptrFromInt(h);
+            const args = std.json.parseFromSliceLeaky(Value, arena, input, .{}) catch
+                return writeErr(w, "ZartProtocolError", "arguments are not valid JSON");
+            if (args != .array) return writeErr(w, "ZartProtocolError", "arguments must be a JSON array");
+            inline for (names, 0..) |n, k| {
+                if (comptime !isFnDecl(Port, n)) if (k == box.class_id) {
+                    const T = @field(Port, n);
+                    const self: *T = @ptrCast(@alignCast(box.ptr));
+                    inline for (@typeInfo(T).@"struct".decl_names) |dn| {
+                        const m = @field(T, dn);
+                        if (comptime isMethod(T, m)) if (std.mem.eql(u8, dn, method)) {
+                            _ = statAdd(&stats.calls, 1);
+                            return invokeMethod(T, m, self, arena, args.array.items, w);
+                        };
+                    }
+                    return writeErr(w, "AttributeError", method);
+                };
+            }
+            return writeErr(w, "ZartProtocolError", "bad object");
+        }
+
         fn callInner(arena: Allocator, name: []const u8, input: []const u8, w: *Writer) !void {
             // JSON text never holds a raw NUL: one starts the packed tail.
             const nul = std.mem.indexOfScalar(u8, input, 0);
@@ -648,6 +824,7 @@ pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
             if (args != .array) return writeErr(w, "ZartProtocolError", "arguments must be a JSON array");
             inline for (names) |n| {
                 if (std.mem.eql(u8, n, name)) {
+                    if (comptime !isFnDecl(Port, n)) return writeErr(w, "TypeError", "a class is not a function");
                     _ = try invoke(@field(Port, n), arena, args.array.items, w, null);
                     return;
                 }
@@ -732,6 +909,31 @@ pub fn exportAbi(comptime D: type) void {
         fn packedScalars(id: u32) callconv(.c) u32 {
             return if (id < D.scalar_masks.len) D.scalar_masks[id] else 0;
         }
+        /// Constructs class `id`; result as za_call_id ('o' + handle number).
+        fn objNew(id: u32, ip: [*]const u8, il: u32, out: [*]u8, cap: u32) callconv(.c) i32 {
+            const res = D.newObject(id, ip[0..il]) catch return std.math.minInt(i32);
+            return copyTagged(res, out, cap);
+        }
+        /// Calls a method of object `h` by name; result as za_call_id.
+        fn objCall(h: usize, np: [*]const u8, nl: u32, ip: [*]const u8, il: u32, out: [*]u8, cap: u32) callconv(.c) i32 {
+            if (h == 0) return std.math.minInt(i32);
+            const res = D.callObject(h, np[0..nl], ip[0..il]) catch return std.math.minInt(i32);
+            return copyTagged(res, out, cap);
+        }
+        fn objFree(h: usize) callconv(.c) void {
+            if (h == 0) return;
+            const box: *ObjBox = @ptrFromInt(h);
+            box.free(box);
+        }
+        fn copyTagged(res: []const u8, out: [*]u8, cap: u32) i32 {
+            const t = tagged(res);
+            const need = t.body.len + 1;
+            if (need > std.math.maxInt(i32)) return std.math.minInt(i32);
+            if (need > cap) return -@as(i32, @intCast(need));
+            out[0] = t.tag;
+            @memcpy(out[1..need], t.body);
+            return @intCast(need);
+        }
         fn fnCount() callconv(.c) u32 {
             return D.functions.len;
         }
@@ -770,6 +972,9 @@ pub fn exportAbi(comptime D: type) void {
     @export(&S.resetStats, .{ .name = "za_stats_reset" });
     @export(&S.fnName, .{ .name = "za_fn_name" });
     @export(&S.packedParams, .{ .name = "za_packed_params" });
+    @export(&S.objNew, .{ .name = "za_obj_new" });
+    @export(&S.objCall, .{ .name = "za_obj_call" });
+    @export(&S.objFree, .{ .name = "za_obj_free" });
     @export(&S.packedScalars, .{ .name = "za_packed_scalars" });
     @export(&S.fetch, .{ .name = "za_fetch" });
     @export(&S.free, .{ .name = "za_free" });
@@ -1302,6 +1507,7 @@ fn exportPython(comptime D: type) void {
             if (!py_ready) return null;
             inline for (D.functions, 0..) |n, k| {
                 if (k == id) {
+                    if (comptime !isFnDecl(D.PortType, n)) return pyNone();
                     if (comptime !pyNative(@field(D.PortType, n))) return pyNone();
                     return py.cmethod_new(&PyEntry(D, k).def, self, null, null);
                 }
@@ -1316,7 +1522,7 @@ fn exportPython(comptime D: type) void {
         fn new(id: u32, param: u32, list: *PyObject) callconv(.c) usize {
             if (!py_ready) return 0;
             inline for (D.functions, 0..) |n, k| {
-                if (k == id) {
+                if (comptime isFnDecl(D.PortType, n)) if (k == id) {
                     const f = @field(D.PortType, n);
                     const np = @typeInfo(@TypeOf(f)).@"fn".param_types.len;
                     inline for (0..np) |pi| {
@@ -1331,7 +1537,7 @@ fn exportPython(comptime D: type) void {
                             return @intFromPtr(st);
                         };
                     }
-                }
+                };
             }
             return 0;
         }
@@ -1345,8 +1551,8 @@ fn exportPython(comptime D: type) void {
         /// The run function of function `id`'s native batches, or None.
         fn function(id: u32, self: *PyObject) callconv(.c) ?*PyObject {
             if (!py_ready) return null;
-            inline for (D.functions, 0..) |_, k| {
-                if (k == id) return py.cmethod_new(&PyBatchEntry(D, k).def, self, null, null);
+            inline for (D.functions, 0..) |n, k| {
+                if (comptime isFnDecl(D.PortType, n)) if (k == id) return py.cmethod_new(&PyBatchEntry(D, k).def, self, null, null);
             }
             return pyNone();
         }

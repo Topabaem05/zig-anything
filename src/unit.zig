@@ -38,9 +38,18 @@ pub const Function = struct {
     /// C units: declared C return type.
     creturns: ?[]const u8 = null,
     /// JS units: "function" (rebindable by enable), "const", "let".
+    /// "class": a class (Python); `params` are the constructor's, `methods`
+    /// its public methods. A class case's args are [constructor args,
+    /// [[method, args], ...]] and its ok value the outcome of each call:
+    /// {"ok": value} or {"err": {"type": name}}, up to the first error.
     kind: ?[]const u8 = null,
+    methods: []const Function = &.{},
     line: u32 = 0,
 };
+
+pub fn isClass(f: Function) bool {
+    return if (f.kind) |k| std.mem.eql(u8, k, "class") else false;
+}
 
 /// A batch class: the items of `param` cross the bridge once and stay in
 /// Zig; each run calls `fn` over all of them (on all cores) with the other

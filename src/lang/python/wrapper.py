@@ -24,6 +24,8 @@ UNIT = "__UNIT__"
 FUNCTIONS = __FUNCTIONS__
 # name -> [parameter names in port order, how many trailing ones are keyword-only].
 SIGNATURES = __SIGNATURES__
+# Ported classes -> their methods (za_obj_new / za_obj_call / za_obj_free).
+CLASSES = __CLASSES__
 # Batch classes: [class name, function, position of the batched parameter].
 BATCHES = __BATCHES__
 _HERE = _za_os.path.dirname(_za_os.path.abspath(__file__))
@@ -122,6 +124,11 @@ def _load():
             if hasattr(lib, "za_batch_packed"):
                 lib.za_batch_packed.argtypes = [c.c_void_p]
                 lib.za_batch_packed.restype = c.c_uint32
+        if hasattr(lib, "za_obj_new"):
+            lib.za_obj_new.restype = c.c_int32
+            lib.za_obj_call.restype = c.c_int32
+            lib.za_obj_free.argtypes = [c.c_size_t]
+            lib.za_obj_free.restype = None
         if hasattr(lib, "za_call_id") and _same_order(lib):
             # No argtypes: every argument is a 32-bit int, bytes or a pointer
             # object, which ctypes passes without converter calls.
@@ -209,6 +216,8 @@ def _load_native():
     make.argtypes = [c.c_uint32, c.py_object]
     make.restype = c.py_object
     for i in range(len(FUNCTIONS)):
+        if FUNCTIONS[i] in CLASSES:
+            continue
         nf = make(i, (_json_path(i), _raise_error, _wrappers[i]))
         if nf is not None:
             _native[i] = nf
@@ -538,7 +547,79 @@ def _log(path, text):
             f.write(text + "\n")
 
 
+def _tagged(run):
+    """Runs a za_obj_* call that writes a tagged result (as za_call_id) and
+    returns its value, or raises its error."""
+    b = getattr(_tls, "f", None)
+    if b is None:
+        b = _tls.f = _new_buffer(1 << 16)
+    r = run(b)
+    if r < 0:
+        if r == _MIN_I32:
+            raise MemoryError("zig-anything: the port ran out of memory")
+        cap = max(-r, b[1] * 2)
+        nb = _new_buffer(cap)
+        r = _fetch_tagged(nb[2], cap)
+        b = nb
+    ba = b[0]
+    if ba[0] == 111:  # 'o'
+        return _result(bytes(ba[1:r]))
+    err = _za_json.loads(ba[1:r])
+    raise _exc_type(err["type"])(err["message"])
+
+
+def _class_proxy(name, original):
+    """A class with the original's methods whose objects live in the Zig
+    port. In mode old or shadow, with the kill switch, or when the port
+    cannot load (and not strict), constructing it gives an object of the
+    original class instead."""
+    cid = FUNCTIONS.index(name)
+    n = len(SIGNATURES[name][0])
+    kwonly = SIGNATURES[name][1]
+    bind = _binder(name, original)
+
+    def new(cls, *args, **kwargs):
+        orig = original or _original(name)
+        if _cfg["mode"] != "new" or _cfg["off"]:
+            return orig(*args, **kwargs)
+        try:
+            lib = _lib or _load()
+            if not hasattr(lib, "za_obj_new") or _call_id is None:
+                raise ImportError("zig-anything: the library has no object entry points (rebuild it)")
+        except Exception as e:  # noqa: BLE001
+            if _cfg["strict"]:
+                raise
+            _log(_cfg["fallback_log"], "%s.%s load: %s" % (UNIT, name, e))
+            return orig(*args, **kwargs)
+        if kwargs or kwonly or len(args) != n:
+            args = bind(args, kwargs)
+        payload = _encode_args(args)
+        obj = object.__new__(cls)
+        obj._h = int(_tagged(lambda b: lib.za_obj_new(cid, payload, len(payload), b[2], b[1])))
+        return obj
+
+    def free(self):
+        h = getattr(self, "_h", 0)
+        if h and _lib is not None:
+            self._h = 0
+            _lib.za_obj_free(h)
+
+    ns = {"__new__": new, "__del__": free, "__slots__": ("_h",), "__module__": __name__}
+    for m in CLASSES[name]:
+        mb = m.encode()
+
+        def method(self, *args, _m=mb):
+            payload = _encode_args(args)
+            return _tagged(lambda b: _lib.za_obj_call(_za_ctypes.c_size_t(self._h), _m, len(_m), payload, len(payload), b[2], b[1]))
+
+        method.__name__ = method.__qualname__ = m
+        ns[m] = method
+    return type(name, (), ns)
+
+
 def _make(name, original):
+    if name in CLASSES:
+        return _class_proxy(name, original)
     nb = name.encode()
     fid = FUNCTIONS.index(name)
     n = len(SIGNATURES[name][0])

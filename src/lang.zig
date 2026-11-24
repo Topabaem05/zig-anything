@@ -184,6 +184,28 @@ fn signatureList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
     return aw.toOwnedSlice();
 }
 
+/// {"Stack": ["push", "pop"], ...}: ported classes and their methods.
+fn classList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
+    var aw: Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    try w.writeByte('{');
+    var n: usize = 0;
+    for (u.functions) |f| {
+        if (!unit_mod.isClass(f)) continue;
+        if (n > 0) try w.writeAll(", ");
+        n += 1;
+        try std.json.Stringify.encodeJsonString(f.name, .{}, w);
+        try w.writeAll(": [");
+        for (f.methods, 0..) |m, i| {
+            if (i > 0) try w.writeAll(", ");
+            try std.json.Stringify.encodeJsonString(m.name, .{}, w);
+        }
+        try w.writeByte(']');
+    }
+    try w.writeByte('}');
+    return aw.toOwnedSlice();
+}
+
 /// [["RgbToHsvBatch", "rgb_to_hsv", 0], ...]: class, function, position.
 fn batchList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
     var aw: Io.Writer.Allocating = .init(arena);
@@ -225,6 +247,7 @@ pub fn writeWrapperWith(arena: Allocator, io: Io, env: *const std.process.Enviro
         .{ "__UNIT__", u.name },
         .{ "__FUNCTIONS__", try functionList(arena, u) },
         .{ "__SIGNATURES__", try signatureList(arena, u) },
+        .{ "__CLASSES__", try classList(arena, u) },
         .{ "__BATCHES__", try batchList(arena, u) },
         .{ "__SOURCE_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, u.source)) },
         .{ "__LIB_DIR_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, lib_dir)) },

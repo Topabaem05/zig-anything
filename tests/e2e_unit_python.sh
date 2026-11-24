@@ -237,5 +237,38 @@ for name, a, k in calls:
     assert want == got, (name, a, k, want, got)
 print("keyword calls match the original, errors included")
 PYEOF
+echo "== stacks: a class (scripts of method calls), objects live in Zig"
+mkdir -p "$WORK/cls" && cd "$WORK/cls"
+cp "$ROOT/tests/fixtures/stacks/stacks.py" .
+"$ZA" bridge stacks.py >/dev/null
+grep -q "pub const Stack = struct" zig/stacks/src/port.zig
+cp "$ROOT/tests/fixtures/stacks/port.zig" zig/stacks/src/port.zig
+"$ZA" record stacks | tail -1
+grep -q '"fn":"Stack","args":\[\[' zig-anything/units/stacks/cases.jsonl
+"$ZA" diff stacks | tail -1
+"$ZA" gate stacks | tail -1
+$PY - <<'PYEOF'
+import sys, gc, ctypes, os
+sys.path.insert(0, "."); sys.path.insert(0, "zig/stacks/python")
+import stacks_zig as w
+s = w.Stack(2)
+assert (s.push("a"), s.push("b"), s.peek(), s.size()) == (1, 2, "b", 2)
+try:
+    s.push("c"); raise SystemExit("no OverflowError")
+except OverflowError as e:
+    assert str(e) == "stack is full"
+assert (s.pop(), s.pop(), s.pop()) == ("b", "a", None)
+assert w.Stack(capacity=3).push("x") == 1
+class St(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_uint64) for n in ("calls", "allocs", "bytes", "live", "peak")]
+st = St(); w._lib.za_stats(ctypes.byref(st)); live0 = st.live
+for i in range(500):
+    o = w.Stack(4); o.push("x" * 100)
+del o; gc.collect()
+w._lib.za_stats(ctypes.byref(st)); assert st.live == live0, (st.live, live0)
+os.environ["ZIG_ANYTHING_MODE"] = "old"; w.refresh_config()
+assert type(w.Stack(2)).__module__ != w.__name__
+print("Stack objects behave like the original and free their memory")
+PYEOF
 cd "$WORK"
 echo "e2e unit python OK"

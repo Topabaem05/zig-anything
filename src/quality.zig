@@ -52,6 +52,20 @@ fn allowed(src: []const u8, line: u32) bool {
 }
 
 /// Scans port.zig with the Zig tokenizer (comments and strings never match).
+/// A class case's ok value is the list of its steps: true when one of them
+/// is {"err": {"type": want}}.
+fn scriptRaises(v: std.json.Value, want: []const u8) bool {
+    if (v != .array) return false;
+    for (v.array.items) |step| {
+        if (step != .object or step.object.count() != 1) continue;
+        const e = step.object.get("err") orelse continue;
+        if (e != .object) continue;
+        const t = e.object.get("type") orelse continue;
+        if (t == .string and std.mem.eql(u8, t.string, want)) return true;
+    }
+    return false;
+}
+
 pub fn scanPort(arena: Allocator, src_raw: []const u8) !Scan {
     const src = try arena.dupeSentinel(u8, src_raw, 0);
     var tz: std.zig.Tokenizer = .init(src);
@@ -76,6 +90,8 @@ pub fn scanPort(arena: Allocator, src_raw: []const u8) !Scan {
                 if (prev[0] == .keyword_fn and (prev[1] == .keyword_pub or (prev[1] == .keyword_export and prev[2] == .keyword_pub))) {
                     try funcs.append(arena, text);
                 }
+                // `pub const Name = struct`: a ported class.
+                if (prev[0] == .keyword_const and prev[1] == .keyword_pub) try funcs.append(arena, text);
                 if (prev[0] == .period and std.mem.eql(u8, prev_text, "error")) {
                     if (std.mem.eql(u8, text, "NotImplementedError")) {
                         try findings.append(arena, .{ .line = line, .rule = "unimplemented", .detail = "error.NotImplementedError: function not ported yet" });
@@ -191,9 +207,10 @@ pub fn cmdGate(ctx: Ctx, args: []const []const u8) !u8 {
             else
                 e;
             var seen = false;
-            for (cases) |c| if (c.outcome == .err and std.mem.eql(u8, c.outcome.err.type, want)) {
-                seen = true;
-            };
+            for (cases) |c| {
+                if (c.outcome == .err and std.mem.eql(u8, c.outcome.err.type, want)) seen = true;
+                if (c.outcome == .ok and scriptRaises(c.outcome.ok, want)) seen = true;
+            }
             if (!seen) {
                 if (untested.items.len > 0) try untested.appendSlice(ctx.arena, ", ");
                 try untested.appendSlice(ctx.arena, e);

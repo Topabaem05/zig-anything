@@ -30,7 +30,49 @@ def _analyze(path):
             for t in (node.targets if isinstance(node, ast.Assign) else [node.target]):
                 if isinstance(t, ast.Name):
                     module_globals.add(t.id)
+    def signature(fn, skip_self):
+        a = fn.args
+        params = []
+        positional = a.posonlyargs + a.args
+        defaults = [None] * (len(positional) - len(a.defaults)) + list(a.defaults)
+        if skip_self:
+            positional, defaults = positional[1:], defaults[1:]
+        kinds = [None] * len(positional) + ["kw"] * len(a.kwonlyargs)
+        for arg, default, kind in zip(positional + a.kwonlyargs, defaults + list(a.kw_defaults), kinds):
+            if arg.annotation is not None:
+                t = ast.unparse(arg.annotation)
+            elif isinstance(default, ast.Constant) and default.value is not None:
+                t = {bool: "bool", int: "int", float: "float", str: "str", bytes: "bytes"}.get(type(default.value), "num")
+            else:
+                t = "num"
+            p = {"name": arg.arg, "type": t}
+            if kind:
+                p["kind"] = kind
+            if default is not None:
+                p["optional"] = True
+            params.append(p)
+        return params
+
     for node in tree.body:
+        if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+            init = next((b for b in node.body if isinstance(b, ast.FunctionDef) and b.name == "__init__"), None)
+            methods = []
+            for b in node.body:
+                if not isinstance(b, ast.FunctionDef) or b.name.startswith("_"):
+                    continue
+                if b.decorator_list:
+                    risk(b, "class", "%s.%s has a decorator (property, staticmethod, ...): kept in Python" % (node.name, b.name))
+                    continue
+                if any(p.get("kind") == "kw" for p in signature(b, True)) or b.args.vararg or b.args.kwarg:
+                    risk(b, "class", "%s.%s takes keyword-only or variable arguments: kept in Python" % (node.name, b.name))
+                    continue
+                methods.append({"name": b.name, "params": signature(b, True),
+                                "returns": ast.unparse(b.returns) if b.returns is not None else "any", "line": b.lineno})
+            if node.bases or node.keywords:
+                risk(node, "class", "class %s has base classes: only its own methods are ported" % node.name)
+            functions.append({"name": node.name, "kind": "class", "params": signature(init, True) if init else [],
+                              "methods": methods, "returns": node.name, "line": node.lineno})
+            continue
         if isinstance(node, ast.AsyncFunctionDef):
             risk(node, "async", "async def %s cannot be ported as a plain function" % node.name)
             continue
@@ -172,8 +214,31 @@ def _bind_request(original, params, args, kwargs):
     return [ba.arguments[p["name"]] for p in params]
 
 
+def _script(cls, init, calls, kw_names):
+    """A class case: construct, then call each method in turn; the outcome is
+    the list of each call's outcome, up to the first error."""
+    if _pinned[0]:
+        import random
+
+        random.seed(0)
+    try:
+        n = len(init) - len(kw_names)
+        obj = cls(*init[:n], **dict(zip(kw_names, init[n:])))
+    except Exception as e:  # noqa: BLE001
+        return {"err": {"type": type(e).__name__, "message": str(e)}}
+    steps = []
+    for name, args in calls:
+        try:
+            steps.append({"ok": _za_enc(getattr(obj, name)(*[_za_dec(a) for a in args]))})
+        except Exception as e:  # noqa: BLE001
+            steps.append({"err": {"type": type(e).__name__}})
+            break
+    return {"ok": steps}
+
+
 def _serve(mod, out, unit, original=None):
     params = {f["name"]: f.get("params", []) for f in unit.get("functions", [])}
+    classes = {f["name"] for f in unit.get("functions", []) if f.get("kind") == "class"}
     kw = {name: tuple(p["name"] for p in ps if p.get("kind") == "kw") for name, ps in params.items()}
     for line in sys.stdin:
         line = line.strip()
@@ -183,6 +248,9 @@ def _serve(mod, out, unit, original=None):
         fn = getattr(mod, req["fn"], None)
         if fn is None:
             res = {"err": {"type": "ZartUnknownFunction", "message": req["fn"]}}
+        elif req["fn"] in classes:
+            init, calls = req["args"]
+            res = _script(fn, [_za_dec(a) for a in init], calls, kw.get(req["fn"], ()))
         elif "kwargs" in req:
             args = [_za_dec(a) for a in req["args"]]
             kwargs = {k: _za_dec(v) for k, v in req["kwargs"].items()}
