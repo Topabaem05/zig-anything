@@ -114,4 +114,15 @@ JSEOF
 node t.mjs
 "$ZA" disable asynckit >/dev/null
 cd "$WORK"
+echo "== record --module and --resolve-from: built output, packages from another node_modules"
+mkdir -p "$WORK/jsmod/app/src" "$WORK/jsmod/app/dist" "$WORK/jsmod/shared/node_modules/padkit" && cd "$WORK/jsmod/app"
+printf '{"name":"padkit","type":"module","main":"index.js"}\n' > ../shared/node_modules/padkit/package.json
+printf 'export const pad = (s, n) => s.padStart(n, "*");\n' > ../shared/node_modules/padkit/index.js
+printf 'import { pad } from "padkit";\n\nexport function label(n: number): string {\n  return pad(String(n), 6);\n}\n' > src/fmt.ts
+printf 'import { pad } from "padkit";\nexport function label(n) {\n  return pad(String(n), 6);\n}\n' > dist/fmt.js
+"$ZA" bridge src/fmt.ts >/dev/null
+expect_fail "$ZA" record fmt
+"$ZA" record fmt --module dist/fmt.js --resolve-from ../shared --node-args "--no-warnings" | tail -1
+grep -q '"fn":"label","args":\[0.0\],"ok":"\*\*\*\*\*0"' zig-anything/units/fmt/cases.jsonl
+cd "$WORK"
 echo "e2e unit js OK"

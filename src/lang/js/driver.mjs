@@ -181,10 +181,22 @@ async function serve(mod) {
   process.stdout.write(out.join("\n") + (out.length ? "\n" : ""));
 }
 
+// --resolve-from: bare package names the original cannot resolve from its
+// own folder resolve from this folder's node_modules.
+async function resolveFrom(dir) {
+  const { register } = await import("node:module");
+  const parent = pathToFileURL(resolve(dir) + "/").href + "package.json";
+  const hook = "export async function resolve(spec, ctx, next) { try { return await next(spec, ctx); } catch (e) {" +
+    " if (/^(\\.|\\/|file:|node:|data:)/.test(spec)) throw e; return next(spec, { ...ctx, parentURL: " + JSON.stringify(parent) + " }); } }";
+  register("data:text/javascript," + encodeURIComponent(hook));
+}
+
 async function loadOriginal(unit) {
   process.env.ZIG_ANYTHING_IMPORTING = "1";
   try {
-    return await import(pathToFileURL(resolve(unit.source)).href);
+    if (unit.resolve_from) await resolveFrom(unit.resolve_from);
+    // --module: the built JS output instead of the source.
+    return await import(pathToFileURL(resolve(unit.js_module || unit.source)).href);
   } finally {
     delete process.env.ZIG_ANYTHING_IMPORTING;
   }

@@ -53,6 +53,9 @@ pub const all = [_]Tool{
         .{ .name = "pin_clock", .kind = .boolean, .desc = "Python and JS: fix the clock (2023-11-14T22:13:20Z) and random numbers (CPython seed(0), per call) for the original; the port reads the same values from zart.time(), zart.timeMs(), zart.random() and zart.randint(). Saved in unit.json." },
         .{ .name = "from_tests", .kind = .boolean, .desc = "Run the project's own test command (Python, Ruby, JS) with a tracer and add every distinct call of a ported function as an input." },
         .{ .name = "command", .kind = .strings, .command = true, .desc = "With from_tests: the test command, e.g. [\"python3\", \"-m\", \"pytest\"]." },
+        .{ .name = "module", .kind = .string, .desc = "JS: import the original from this module (built output, e.g. dist/x.js) instead of the source; \"\" clears it. Saved in unit.json." },
+        .{ .name = "resolve_from", .kind = .string, .desc = "JS: resolve npm packages from this folder's node_modules when the original's own lookup fails. Saved in unit.json." },
+        .{ .name = "node_args", .kind = .string, .desc = "JS: extra node arguments for every driver run, space-separated. Saved in unit.json." },
     } },
     .{ .name = "build", .cli = &.{"build"}, .desc = "Build the Zig port (shared library, or wasm for JS units).", .params = &.{
         unit_p,

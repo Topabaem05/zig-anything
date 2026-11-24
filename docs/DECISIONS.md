@@ -213,6 +213,11 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   shadow log. PHP's wrapper has shadow mode through ZIG_ANYTHING_MODE; Go, Java, Kotlin and C have no shadow module
   yet. Commands without a JSON form of their own take `--json` too: the dispatcher captures their text output and
   prints `{"schema", "command", "exit", "lines"}`; `fuzz --json` lists the mismatches.
+* **B11. JS `record --module`, `--resolve-from`, `--node-args` (2026-11-25).** Saved in unit.json, so diff, bench and
+  fuzz run the same way. `--module` imports the original from built output instead of the source (analysis still
+  reads the source's types). `--resolve-from DIR` registers a `node:module` resolve hook: a bare package name the
+  original cannot resolve from its own folder resolves from DIR's node_modules. `--node-args` go between node and
+  the driver script.
 ## Build settings and memory (2026-11-23)
 
 * **T1. Build settings live in unit.json (`optimize`, `cpu`, `allocator`).** Without values, behavior is the same as

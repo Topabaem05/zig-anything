@@ -122,7 +122,12 @@ pub fn driverCommand(ctx: Ctx, l: Lang, u: ?Unit) ![]const []const u8 {
 
 /// Runs the driver in `mode` with request lines; returns one outcome line per request.
 pub fn runDriver(ctx: Ctx, l: Lang, u: Unit, unit_json: []const u8, mode: []const u8, requests: []const u8, expect_lines: usize, extra_env: []const [2][]const u8) ![]const []const u8 {
-    const prefix = try driverCommand(ctx, l, u);
+    const prefix0 = try driverCommand(ctx, l, u);
+    // JS: --node-args go between node and the driver script.
+    const prefix = if (l == .js and u.node_args.len > 0 and prefix0.len >= 2)
+        try std.mem.concat(ctx.arena, []const u8, &.{ prefix0[0..1], u.node_args, prefix0[1..] })
+    else
+        prefix0;
     const argv = try std.mem.concat(ctx.arena, []const u8, &.{ prefix, &.{ mode, unit_json } });
     const env = try std.mem.concat(ctx.arena, [2][]const u8, &.{ extra_env, &.{
         .{ "ZIG_ANYTHING_ZIG", zigExe(ctx.env) },
@@ -623,9 +628,25 @@ fn boundArgs(arena: Allocator, outcome_json: []const u8) !struct { args: ?[]cons
 pub fn cmdRecord(ctx: Ctx, args: []const []const u8) !u8 {
     const fromtests = @import("fromtests.zig");
     const split = fromtests.splitDashDash(args);
-    const a = try parseArgs(ctx, split.opts, &.{ "count", "seed", "inputs" }, &.{ "from-tests", "pin-clock", "no-pin-clock" });
+    const a = try parseArgs(ctx, split.opts, &.{ "count", "seed", "inputs", "module", "resolve-from", "node-args" }, &.{ "from-tests", "pin-clock", "no-pin-clock" });
     const lu = try loadUnit(ctx, try needUnit(ctx, a));
     var u = lu.unit;
+    if (a.get("module") != null or a.get("resolve-from") != null or a.get("node-args") != null) {
+        if (lu.lang != .js) {
+            try ctx.err.writeAll("error: --module, --resolve-from and --node-args are for JS units\n");
+            return error.Reported;
+        }
+        if (a.get("module")) |m| u.js_module = if (m.len == 0) null else m;
+        if (a.get("resolve-from")) |r| u.resolve_from = if (r.len == 0) null else r;
+        if (a.get("node-args")) |na| {
+            var parts: std.ArrayList([]const u8) = .empty;
+            var it = std.mem.tokenizeScalar(u8, na, ' ');
+            while (it.next()) |p| try parts.append(ctx.arena, p);
+            u.node_args = parts.items;
+        }
+        // Saved: diff, bench and fuzz run the same way.
+        try unit_mod.save(ctx.arena, ctx.io, u);
+    }
     if (a.has("pin-clock") or a.has("no-pin-clock")) {
         if (lu.lang != .python and lu.lang != .js) {
             try ctx.err.print("error: --pin-clock is for Python and JS units\n", .{});

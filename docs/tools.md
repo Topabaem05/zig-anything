@@ -47,7 +47,7 @@ Regenerate bridge.zig, zart.zig and the wrapper from unit.json (port.zig untouch
 
 ## `record`
 
-CLI: `zig-anything record <unit> [--count …] [--seed …] [--inputs …] [--pin-clock] [--from-tests] -- <command…>`
+CLI: `zig-anything record <unit> [--count …] [--seed …] [--inputs …] [--pin-clock] [--from-tests] [--module …] [--resolve-from …] [--node-args …] -- <command…>`
 
 Run the original on generated edge cases (and optional inputs) twice and save the outcomes to cases.jsonl. Cases that differ between the runs are marked flaky.
 
@@ -60,6 +60,9 @@ Run the original on generated edge cases (and optional inputs) twice and save th
 | `pin_clock` | boolean |  | Python and JS: fix the clock (2023-11-14T22:13:20Z) and random numbers (CPython seed(0), per call) for the original; the port reads the same values from zart.time(), zart.timeMs(), zart.random() and zart.randint(). Saved in unit.json. |
 | `from_tests` | boolean |  | Run the project's own test command (Python, Ruby, JS) with a tracer and add every distinct call of a ported function as an input. |
 | `command` | string[] |  | With from_tests: the test command, e.g. ["python3", "-m", "pytest"]. |
+| `module` | string |  | JS: import the original from this module (built output, e.g. dist/x.js) instead of the source; "" clears it. Saved in unit.json. |
+| `resolve_from` | string |  | JS: resolve npm packages from this folder's node_modules when the original's own lookup fails. Saved in unit.json. |
+| `node_args` | string |  | JS: extra node arguments for every driver run, space-separated. Saved in unit.json. |
 
 ## `build`
 

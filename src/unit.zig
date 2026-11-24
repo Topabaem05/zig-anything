@@ -102,6 +102,13 @@ pub const Unit = struct {
     batches: []const BatchSpec = &.{},
     /// Functions `bridge` left in the original language (--keep, generics).
     kept: []const Kept = &.{},
+    /// JS: import the original from this module (built output) instead of
+    /// `source` (record --module); packages resolve from this folder's
+    /// node_modules when the original's own lookup fails (--resolve-from);
+    /// extra node arguments for every driver run (--node-args).
+    js_module: ?[]const u8 = null,
+    resolve_from: ?[]const u8 = null,
+    node_args: []const []const u8 = &.{},
     /// Recorded with --pin-clock: drivers fix the clock and random numbers
     /// of the original and call za_pin(1) on the port (see zart.time).
     pin_clock: bool = false,
