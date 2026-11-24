@@ -57,6 +57,10 @@ In every language, the suite checks that a mutation (one bug added on purpose) s
 * The recording is the limit of the proof. Inputs that the generator and `--inputs` do not reach are not checked.
 * JSON bridge cost per call (in this container: Python about 2–4 µs, JS about 1.5 µs, Ruby about 3–5 µs,
   Go about 3 µs). A function that takes a few hundred ns does not get faster when ported. `bench` gives this verdict.
+  Python numeric lists go packed (DECISIONS B5). On Apple M5 Pro, with rust-anything's `words.py` (`mean`, `chunk`),
+  `mean` of 100,000 floats takes 1.5 ms (28 ms before; rust-anything's PyO3 port: 0.57 ms) and `chunk` of 100,000 ints
+  6.3 ms (23 ms before; PyO3: 2.7 ms). Nested list results still go through `json.loads`, and a scalar call still costs
+  about 1.1 µs (PyO3: about 30 ns).
 * C: pointer+length buffers, output arguments and structs are not supported (reported as risks).
 * JS: wasm32 only, no N-API path. `export const` functions cannot be enabled.
 * Go float code: on arm64 (also ppc64, riscv64, s390x) Go fuses `x*y+z` into one FMA, and pure-Go

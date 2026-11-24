@@ -135,6 +135,14 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
 * **B4. Plain scalar arguments skip the codec.** Python: finite floats and ints within 2^53 go through
   `repr`, and other scalars go through a JSONEncoder built once. Ruby: a `JSON::State` built once.
   NaN, inf, big integers and containers still go through the codec as before.
+* **B5. Python sends long numeric lists packed, after the JSON (2026-11-24).** A list or tuple of 8 or more items that
+  are all `float` or all `int` (within int64) goes as `{"$f64"|"$i64":[offset,count]}`; the raw little-endian values
+  follow the JSON after a NUL byte (JSON text never contains a raw NUL). The wrapper packs only the arguments that
+  `za_packed_params(fn_index)` lists: zart computes it at compile time from the port's types (numeric slices, also
+  optional). Other lists of plain scalars skip `_za_enc`, and results without a `"$` skip `_za_dec`. Reason: per-item
+  JSON text cost about 250 ns per float in Python, and std.json needed 2 ms to parse a 1 MB base64 string, so base64 was
+  dropped. The port gets the same values and errors as through JSON. The ABI stays version 1 (additions only); a
+  library without `za_packed_params` gets plain JSON.
 
 ## Build settings and memory (2026-11-23)
 

@@ -10,6 +10,7 @@
 #   ZIG_ANYTHING_LIB___UNITENV__=path  use another build of the library
 #   ZIG_ANYTHING_SHADOW_LOG=file       shadow mode writes mismatches here
 #   ZIG_ANYTHING_FALLBACK_LOG=file     every fallback to the original is logged here
+import array as _za_array
 import builtins as _za_builtins
 import ctypes as _za_ctypes
 import importlib.util as _za_util
@@ -30,6 +31,9 @@ _lib = None
 _call_into = None
 _call_id = None
 _fetch_tagged = None
+# Function index -> argument positions that take a packed $f64/$i64 list
+# (za_packed_params; empty for libraries built before it).
+_packed = {}
 _original_mod = None
 _cfg = {}
 # _fast[0] is True when calls can go straight to the port: mode "new", no
@@ -94,6 +98,13 @@ def _load():
             # object, which ctypes passes without converter calls.
             _call_id = lib.za_call_id
             _fetch_tagged = lib.za_fetch_tagged
+            if hasattr(lib, "za_packed_params"):
+                lib.za_packed_params.argtypes = [c.c_uint32]
+                lib.za_packed_params.restype = c.c_uint32
+                for i in range(len(FUNCTIONS)):
+                    m = lib.za_packed_params(i)
+                    if m:
+                        _packed[i] = tuple(j for j in range(32) if m >> j & 1)
         _lib = lib
         _fast[0] = _cfg["mode"] == "new" and not _cfg["off"]
     return _lib
@@ -146,11 +157,83 @@ def _encode_args(args):
         elif t is int:
             if a > _SAFE or a < -_SAFE:
                 break
-        elif not (t is str or t is bool or a is None):
+        elif not (t is str or t is bool or a is None or (t is list and _plain_list(a))):
             break
     else:
         return _za_dumps(args).encode()
     return _za_dumps([_za_enc(a) for a in args]).encode()
+
+
+_PLAIN_ATOMS = {str, bool, type(None)}
+_INTS = {int}
+_FLOATS = {float}
+
+
+def _plain_list(a):
+    """True when plain JSON writes list `a` exactly as the codec does: only
+    str, bool and None items, only ints within 2^53, or only nonzero finite
+    floats (the codec marks -0.0). Checked at C speed, without _za_enc."""
+    ts = set(map(type, a))
+    if ts <= _PLAIN_ATOMS:
+        return True
+    if ts == _INTS:
+        return -_SAFE <= min(a) and max(a) <= _SAFE
+    if ts == _FLOATS:
+        return 0.0 not in a and all(map(_za_math.isfinite, a))
+    return False
+
+
+_PACK_MIN = 8
+_LITTLE = _za_sys.byteorder == "little"
+
+
+def _pack(a):
+    """(key, bytes) for a list (or tuple) of at least _PACK_MIN items that are
+    all floats ("$f64") or all ints within int64 ("$i64"), else None. The
+    port gets the same values as through JSON, without per-item text."""
+    if (type(a) is not list and type(a) is not tuple) or len(a) < _PACK_MIN:
+        return None
+    ts = set(map(type, a))
+    if ts == _FLOATS:
+        code, key = "d", "$f64"
+    elif ts == _INTS:
+        code, key = "q", "$i64"
+    else:
+        return None
+    try:
+        arr = _za_array.array(code, a)
+    except OverflowError:
+        return None
+    if not _LITTLE:
+        arr.byteswap()
+    return key, arr.tobytes()
+
+
+def _encode_packed(args, pos):
+    """Like _encode_args, with packed lists in the positions `pos`: the JSON
+    holds {"$f64"|"$i64": [offset, count]} and the raw values follow it after
+    a NUL byte (JSON text never contains one)."""
+    parts = None
+    n = len(args)
+    for i in pos:
+        if i < n:
+            p = _pack(args[i])
+            if p is not None:
+                if parts is None:
+                    parts = [None] * n
+                parts[i] = p
+    if parts is None:
+        return _encode_args(args)
+    head, tail, off = [], [], 0
+    for p, a in zip(parts, args):
+        if p is None:
+            head.append(_encode_args((a,))[1:-1])
+        else:
+            key, raw = p
+            head.append(b'{"%s":[%d,%d]}' % (key.encode(), off, len(raw) // 8))
+            tail.append(raw)
+            off += len(raw)
+    return b"[" + b",".join(head) + b"]\0" + b"".join(tail)
 
 
 _tls = _za_threading.local()
@@ -206,11 +289,14 @@ def _result(b):
         return False
     if b == b"null":
         return None
+    if b'"$' not in b:  # no marker anywhere: _za_dec would change nothing
+        return _za_json.loads(b)
     return _za_dec(_za_json.loads(b))
 
 
 def _call_fast(fid, args):
-    payload = _encode_args(args)
+    pos = _packed.get(fid)
+    payload = _encode_packed(args, pos) if pos else _encode_args(args)
     b = getattr(_tls, "f", None)
     if b is None:
         b = _tls.f = _new_buffer(1 << 16)

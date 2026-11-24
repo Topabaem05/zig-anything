@@ -9,6 +9,7 @@
 //!   za_fetch(out, out_cap) -> len
 //!   za_call_id(fn_index, args_json, args_len, out, out_cap) -> i32 (tagged result)
 //!   za_fetch_tagged(out, out_cap)   za_fn_count()   za_fn_name(i, out, cap)
+//!   za_packed_params(fn_index) -> u32   arguments that take $f64/$i64
 //!   za_stats(*Stats)   za_stats_reset()      memory counters (bench, tune)
 //! za_call_into and za_call_id write into a buffer the caller keeps and
 //! reuses (no allocation and no za_free per call). za_call_id also skips the
@@ -26,6 +27,11 @@
 //!   {"$tuple":[...]}                    fixed tuples (Python tuple)
 //!   {"$undef":1}                        JavaScript undefined
 //!   {"$map":[[k,v],...]}  {"$set":[...]}  {"$str16":[...]}  passed through
+//!   {"$f64":[off,n]}  {"$i64":[off,n]}   packed list arguments: n
+//!       little-endian 8-byte values at byte `off` of the binary tail that
+//!       follows the JSON after a NUL byte (args_json = JSON \0 tail). Only
+//!       numeric slice parameters accept them: za_packed_params(fn_index)
+//!       lists those (bit i: argument i)
 //!
 //! Zig types a port function may take or return:
 //!   bool, any integer, f32/f64, []const u8 (text), zart.Bytes, ?T,
@@ -361,6 +367,10 @@ pub fn decode(comptime T: type, arena: Allocator, v: Value) DecodeError!T {
         .pointer => |p| {
             if (p.size != .slice) @compileError("zart: cannot decode pointer type " ++ @typeName(T));
             if (p.child == u8) return if (v == .string) v.string else error.TypeError;
+            if (comptime isNumber(p.child)) {
+                if (marker(v, "$f64")) |b| return decodePacked(p.child, f64, arena, b);
+                if (marker(v, "$i64")) |b| return decodePacked(p.child, i64, arena, b);
+            }
             const items = listItems(v) orelse return error.TypeError;
             const out = try arena.alloc(p.child, items.len);
             for (items, 0..) |item, i| out[i] = try decode(p.child, arena, item);
@@ -386,6 +396,67 @@ pub fn decode(comptime T: type, arena: Allocator, v: Value) DecodeError!T {
         },
         else => @compileError("zart: cannot decode type " ++ @typeName(T)),
     }
+}
+
+fn isNumber(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int, .float => true,
+        else => false,
+    };
+}
+
+/// True when an argument of type T accepts a packed $f64/$i64 list.
+fn takesPacked(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .optional => |o| takesPacked(o.child),
+        .pointer => |p| p.size == .slice and p.child != u8 and isNumber(p.child) and !hasHook(T, "zartDecode"),
+        else => false,
+    };
+}
+
+/// Bit i is set when argument i of `f` (after an Allocator) takes a packed list.
+fn packedMask(comptime f: anytype) u32 {
+    const info = @typeInfo(@TypeOf(f)).@"fn";
+    const first = if (info.param_types.len > 0 and info.param_types[0].? == Allocator) 1 else 0;
+    var mask: u32 = 0;
+    for (info.param_types[first..], 0..) |p, i| {
+        if (i < 32 and takesPacked(p.?)) mask |= @as(u32, 1) << @intCast(i);
+    }
+    return mask;
+}
+
+/// Binary tail of the current call's arguments (after the NUL byte).
+threadlocal var packed_tail: []const u8 = &.{};
+
+/// Decodes a packed list ([off, n] into the binary tail, little-endian Elem
+/// values) into []Child with the same conversions as the JSON path: floats
+/// into int slices and out-of-range integers are TypeErrors, ints into
+/// floats round to nearest.
+fn decodePacked(comptime Child: type, comptime Elem: type, arena: Allocator, r: Value) DecodeError![]Child {
+    if (r != .array or r.array.items.len != 2) return error.TypeError;
+    const off_v = r.array.items[0];
+    const n_v = r.array.items[1];
+    if (off_v != .integer or n_v != .integer) return error.TypeError;
+    const off = std.math.cast(usize, off_v.integer) orelse return error.TypeError;
+    const count = std.math.cast(usize, n_v.integer) orelse return error.TypeError;
+    const len = std.math.mul(usize, count, 8) catch return error.TypeError;
+    if (off > packed_tail.len or len > packed_tail.len - off) return error.TypeError;
+    const raw = packed_tail[off..][0..len];
+    const out = try arena.alloc(Child, count);
+    if (Child == Elem and builtin.cpu.arch.endian() == .little) {
+        @memcpy(std.mem.sliceAsBytes(out), raw);
+        return out;
+    }
+    if (@typeInfo(Child) == .int and Elem == f64) return error.TypeError;
+    for (out, 0..) |*o, i| {
+        const x: Elem = @bitCast(std.mem.readInt(u64, raw[i * 8 ..][0..8], .little));
+        o.* = switch (@typeInfo(Child)) {
+            .float => if (Elem == f64) @floatCast(x) else @floatFromInt(x),
+            .int => std.math.cast(Child, x) orelse return error.TypeError,
+            else => comptime unreachable,
+        };
+    }
+    return out;
 }
 
 /// Items of a JSON array or of a {"$tuple":[...]} marker.
@@ -471,6 +542,11 @@ fn scratchState() *Scratch {
 pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
     return struct {
         pub const functions = names;
+        pub const packed_masks: [names.len]u32 = blk: {
+            var m: [names.len]u32 = undefined;
+            for (names, 0..) |n, i| m[i] = packedMask(@field(Port, n));
+            break :blk m;
+        };
 
         /// Runs one call. The result is owned by `gpa`.
         pub fn call(gpa: Allocator, name: []const u8, input: []const u8) Allocator.Error![]u8 {
@@ -494,7 +570,12 @@ pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
         }
 
         fn callInner(arena: Allocator, name: []const u8, input: []const u8, w: *Writer) !void {
-            const args = std.json.parseFromSliceLeaky(Value, arena, input, .{}) catch
+            // JSON text never holds a raw NUL: one starts the packed tail.
+            const nul = std.mem.indexOfScalar(u8, input, 0);
+            packed_tail = if (nul) |i| input[i + 1 ..] else &.{};
+            defer packed_tail = &.{};
+            const json = if (nul) |i| input[0..i] else input;
+            const args = std.json.parseFromSliceLeaky(Value, arena, json, .{}) catch
                 return writeErr(w, "ZartProtocolError", "arguments are not valid JSON");
             if (args != .array) return writeErr(w, "ZartProtocolError", "arguments must be a JSON array");
             inline for (names) |n| {
@@ -571,6 +652,10 @@ pub fn exportAbi(comptime D: type) void {
             statStore(&stats.bytes, 0);
             statStore(&stats.peak, statLoad(&stats.live));
         }
+        /// Arguments of function `id` that accept a packed $f64/$i64 list.
+        fn packedParams(id: u32) callconv(.c) u32 {
+            return if (id < D.packed_masks.len) D.packed_masks[id] else 0;
+        }
         fn fnCount() callconv(.c) u32 {
             return D.functions.len;
         }
@@ -608,6 +693,7 @@ pub fn exportAbi(comptime D: type) void {
     @export(&S.readStats, .{ .name = "za_stats" });
     @export(&S.resetStats, .{ .name = "za_stats_reset" });
     @export(&S.fnName, .{ .name = "za_fn_name" });
+    @export(&S.packedParams, .{ .name = "za_packed_params" });
     @export(&S.fetch, .{ .name = "za_fetch" });
     @export(&S.free, .{ .name = "za_free" });
     @export(&S.alloc, .{ .name = "za_alloc" });
@@ -1070,9 +1156,16 @@ const TestPort = struct {
     pub fn big() i128 {
         return 1 << 60;
     }
+    pub fn isum(gpa: Allocator, label: []const u8, xs: ?[]const i32) !i64 {
+        _ = gpa;
+        _ = label;
+        var t: i64 = 0;
+        for (xs orelse &.{}) |x| t += x;
+        return t;
+    }
 };
 
-const TD = Dispatch(TestPort, &.{ "add", "hsv", "div", "upper", "maybe", "sum", "big" });
+const TD = Dispatch(TestPort, &.{ "add", "hsv", "div", "upper", "maybe", "sum", "big", "isum" });
 
 fn expectCall(name: []const u8, args: []const u8, want: []const u8) !void {
     const got = try TD.call(std.testing.allocator, name, args);
@@ -1094,6 +1187,34 @@ test "dispatch and codec" {
     try expectCall("add", "[1,\"x\"]", "{\"err\":{\"type\":\"TypeError\",\"message\":\"argument 2: expected i64\"}}");
     try expectCall("nope", "[]", "{\"err\":{\"type\":\"ZartUnknownFunction\",\"message\":\"nope\"}}");
     try expectCall("add", "{", "{\"err\":{\"type\":\"ZartProtocolError\",\"message\":\"arguments are not valid JSON\"}}");
+}
+
+test "packed list arguments" {
+    // Tail: 1.0, 2.5 (f64) then 1, -2, 40 (i64).
+    const f = [_]f64{ 1.0, 2.5 };
+    const i = [_]i64{ 1, -2, 40 };
+    const tail = comptime std.mem.toBytes(f) ++ std.mem.toBytes(i);
+    try expectCall("sum", "[{\"$f64\":[0,2]}]\x00" ++ tail, "{\"ok\":3.5}");
+    try expectCall("sum", "[{\"$i64\":[16,3]}]\x00" ++ tail, "{\"ok\":39.0}");
+    try expectCall("isum", "[\"x\",{\"$i64\":[16,3]}]\x00" ++ tail, "{\"ok\":39}");
+    try expectCall("isum", "[\"x\",{\"$i64\":[16,0]}]\x00" ++ tail, "{\"ok\":0}");
+    // As in JSON: floats into an int slice and out-of-range ints are TypeErrors.
+    const e2 = "{\"err\":{\"type\":\"TypeError\",\"message\":\"argument 2: expected ?[]const i32\"}}";
+    try expectCall("isum", "[\"x\",{\"$f64\":[0,1]}]\x00" ++ tail, e2);
+    const big = comptime std.mem.toBytes([_]i64{1 << 40});
+    try expectCall("isum", "[\"x\",{\"$i64\":[0,1]}]\x00" ++ big, e2);
+    // Ranges outside the tail, and a call without a tail.
+    const e1 = "{\"err\":{\"type\":\"TypeError\",\"message\":\"argument 1: expected []const f64\"}}";
+    try expectCall("sum", "[{\"$f64\":[8,5]}]\x00" ++ tail, e1);
+    try expectCall("sum", "[{\"$f64\":[-1,1]}]\x00" ++ tail, e1);
+    try expectCall("sum", "[{\"$f64\":[0,1]}]", e1);
+    // The tail belongs to one call only.
+    try expectCall("sum", "[[1,2]]", "{\"ok\":3.0}");
+    // Only numeric slices take packed lists; the mask skips the Allocator.
+    try std.testing.expectEqual(@as(u32, 0), TD.packed_masks[0]);
+    try std.testing.expectEqual(@as(u32, 1), TD.packed_masks[5]);
+    try std.testing.expectEqual(@as(u32, 0b10), TD.packed_masks[7]);
+    try std.testing.expectEqual(@as(u32, 0), TD.packed_masks[3]);
 }
 
 test "float formatting round-trips as float" {
