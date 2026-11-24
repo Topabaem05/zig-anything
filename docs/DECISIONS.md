@@ -244,6 +244,12 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   argument sets matched the wasm path. A call costs about 29 ns against 443 ns through wasm (Apple M5 Pro).
   `ZIG_ANYTHING_NAPI=0` or `ZIG_ANYTHING_LIB_<UNIT>` keeps the wasm module; browsers and `package` use the wasm module
   only. Batches stay on wasm.
+* **A5. HTTP front door (2026-11-25).** When the recording is of a server, `app front-door` writes a Zig server for
+  PORT. It starts the original on a free port of its own, behind a `sh` watchdog that stops it when the front door
+  ends (replay kills the front door with SIGKILL). A request whose "METHOD /path" is wired (`app wire --routes`) is
+  answered by the handler of that name in handlers.zig; any other is forwarded with `Connection: close`, and its route
+  goes to ZIG_ANYTHING_FALLBACK_LOG. Stubs come from the recorded routes. `app lift` works as for CLIs: with 0%
+  fallback, the lifted server answers 404 for unknown routes and does not start the original.
 ## Build settings and memory (2026-11-23)
 
 * **T1. Build settings live in unit.json (`optimize`, `cpu`, `allocator`).** Without values, behavior is the same as

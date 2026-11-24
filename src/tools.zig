@@ -162,6 +162,7 @@ pub const all = [_]Tool{
     .{ .name = "app_wire", .cli = &.{ "app", "wire" }, .desc = "Whole-app mode: mark subcommands as answered by Zig handlers in the front door.", .params = &.{
         .{ .name = "commands", .kind = .strings, .desc = "First arguments (subcommands) that the Zig front door now answers." },
         .{ .name = "out", .kind = .string, .desc = "Recording folder (default zig-anything)." },
+        .{ .name = "routes", .kind = .strings, .desc = "HTTP front door: routes the Zig handlers now answer, \"METHOD /path\" (path without the query)." },
         .{ .name = "unit", .kind = .strings, .desc = "Units whose port.zig the handlers may @import (\"<unit>\"); each must pass gate first." },
         .{ .name = "skip_gate", .kind = .boolean, .desc = "Wire the units without running their gate." },
         .{ .name = "no_check", .kind = .boolean, .desc = "Skip the build and the replay through the front door." },

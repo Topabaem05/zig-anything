@@ -29,4 +29,18 @@ bad = sorted(c["name"] for c in r["cases"] if not c["pass"])
 assert bad == ["div-neg"], bad
 print("buggy server fails exactly:", bad)
 PYEOF
+echo "-- HTTP front door: wired routes in Zig, the rest forwarded; lift"
+mkdir -p "$WORK/fd" && cd "$WORK/fd"
+cp "$ROOT/tests/fixtures/httpfd/srv.py" "$ROOT/tests/fixtures/httpfd/inputs.jsonl" .
+"$ZA" app record --http 18534 --inputs inputs.jsonl -- python3 srv.py | tail -1
+"$ZA" app front-door -- python3 srv.py | tail -1 | grep -q "4/4 match, 4 fallbacks (100%)"
+grep -q 'pub fn @"GET /square"' zig/app/src/handlers.zig
+cp "$ROOT/tests/fixtures/httpfd/handlers.zig" zig/app/src/handlers.zig
+"$ZA" app wire --routes "GET /health" --routes "GET /square" | tail -1 | grep -q "4/4 match, 2 fallbacks (50%)"
+"$ZA" app wire --routes "GET /nope" --routes "POST /echo" | tail -1 | grep -q "4/4 match, 0 fallbacks (0%)"
+"$ZA" app lift | tail -1
+"$ZA" app replay -- ./zig/app-lifted/zig-out/bin/app | tail -1
+sleep 1
+! pgrep -f "python3 srv.py" >/dev/null
+cd "$WORK"
 echo "e2e http OK"

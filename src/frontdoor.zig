@@ -32,6 +32,10 @@ pub const FrontDoor = struct {
     /// Units whose port.zig the handlers import (`app wire --unit`):
     /// `@import("<unit>")` in handlers.zig.
     units: []const []const u8 = &.{},
+    /// HTTP front door (the recording is of a server): `wired` holds routes,
+    /// "METHOD /path".
+    http: bool = false,
+    server_args: []const []const u8 = &.{},
 };
 
 fn configPath(arena: Allocator, out_dir: []const u8) ![]const u8 {
@@ -267,6 +271,34 @@ fn zonZig(arena: Allocator, io: Io, name: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, ".{{\n    .name = .{s},\n    .version = \"0.0.0\",\n    .fingerprint = 0x{x:0>16},\n    .minimum_zig_version = \"{s}\",\n    .dependencies = .{{}},\n    .paths = .{{ \"build.zig\", \"build.zig.zon\", \"src\" }},\n}}\n", .{ pkg, fp, builtin.zig_version_string });
 }
 
+/// "METHOD /path" of every recorded request (path without the query).
+fn recordedRoutes(ctx: Ctx, out_dir: []const u8) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    const cases_path = try std.fs.path.join(ctx.arena, &.{ out_dir, case.cases_dir });
+    var dir = Io.Dir.cwd().openDir(ctx.io, cases_path, .{ .iterate = true }) catch return list.items;
+    defer dir.close(ctx.io);
+    var it = dir.iterate();
+    while (try it.next(ctx.io)) |e| {
+        if (e.kind != .directory) continue;
+        const text = dir.readFileAlloc(ctx.io, try std.fs.path.join(ctx.arena, &.{ e.name, "case.json" }), ctx.arena, .limited(1 << 20)) catch continue;
+        const c = std.json.parseFromSliceLeaky(case.Case, ctx.arena, text, .{ .ignore_unknown_fields = true }) catch continue;
+        const target = c.http_path orelse continue;
+        const path = if (std.mem.indexOfScalar(u8, target, '?')) |i| target[0..i] else target;
+        const route = try std.fmt.allocPrint(ctx.arena, "{s} {s}", .{ c.http_method orelse "GET", path });
+        var seen = false;
+        for (list.items) |x| if (std.mem.eql(u8, x, route)) {
+            seen = true;
+        };
+        if (!seen) try list.append(ctx.arena, route);
+    }
+    std.mem.sort([]const u8, list.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    return list.items;
+}
+
 /// First arguments seen in the recording.
 fn recordedCommands(ctx: Ctx, out_dir: []const u8) ![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
@@ -303,6 +335,17 @@ fn writeProject(ctx: Ctx, fd: FrontDoor, dir: []const u8, lifted: bool, handlers
             return std.fs.path.join(a, &.{ x, y });
         }
     }.p;
+    if (fd.http) {
+        const H = @import("frontdoor_http.zig");
+        try cwd.writeFile(ctx.io, .{ .sub_path = try j(ctx.arena, dir, "build.zig"), .data = try H.buildZig(ctx.arena, fd.name, try unitImports(ctx.arena, fd.units)) });
+        const zon_h = try j(ctx.arena, dir, "build.zig.zon");
+        if (cwd.statFile(ctx.io, zon_h, .{})) |_| {} else |_| try cwd.writeFile(ctx.io, .{ .sub_path = zon_h, .data = try zonZig(ctx.arena, ctx.io, fd.name) });
+        try cwd.writeFile(ctx.io, .{ .sub_path = try j(ctx.arena, src, "app.zig"), .data = H.app_runtime });
+        try cwd.writeFile(ctx.io, .{ .sub_path = try j(ctx.arena, src, "main.zig"), .data = try H.mainZig(ctx.arena, fd.name, fd.original, fd.server_args, lifted) });
+        try cwd.writeFile(ctx.io, .{ .sub_path = try j(ctx.arena, src, "wired.zig"), .data = try H.wiredZig(ctx.arena, fd.wired) });
+        if (handlers_src) |h| try cwd.writeFile(ctx.io, .{ .sub_path = try j(ctx.arena, src, "handlers.zig"), .data = h });
+        return;
+    }
     try cwd.writeFile(ctx.io, .{ .sub_path = try j(ctx.arena, dir, "build.zig"), .data = try buildZig(ctx.arena, fd.name, fd.units) });
     const zon = try j(ctx.arena, dir, "build.zig.zon");
     if (cwd.statFile(ctx.io, zon, .{})) |_| {} else |_| try cwd.writeFile(ctx.io, .{ .sub_path = zon, .data = try zonZig(ctx.arena, ctx.io, fd.name) });
@@ -329,7 +372,16 @@ pub fn cmdFrontDoor(ctx: Ctx, args: []const []const u8) !u8 {
     const dir = try std.fmt.allocPrint(ctx.arena, "zig/{s}", .{name});
     const handlers_path = try std.fs.path.join(ctx.arena, &.{ dir, "src", "handlers.zig" });
     const resolved = try record.resolveCommand(ctx.arena, ctx.io, split.command);
-    const fd: FrontDoor = .{ .name = name, .dir = dir, .original = resolved.argv };
+    var fd: FrontDoor = .{ .name = name, .dir = dir, .original = resolved.argv };
+    // A recording of a server: the HTTP front door.
+    if (Io.Dir.cwd().readFileAlloc(ctx.io, try std.fs.path.join(ctx.arena, &.{ out_dir, "app.json" }), ctx.arena, .limited(16 << 20))) |text| {
+        if (std.json.parseFromSliceLeaky(case.AppConfig, ctx.arena, text, .{ .ignore_unknown_fields = true })) |cfg| {
+            if (cfg.http_port != null) {
+                fd.http = true;
+                fd.server_args = cfg.server_args;
+            }
+        } else |_| {}
+    } else |_| {}
     const cwd = Io.Dir.cwd();
     const keep = if (cwd.statFile(ctx.io, handlers_path, .{})) |_| true else |_| false;
     if (keep and !a.has("force")) {
@@ -338,8 +390,9 @@ pub fn cmdFrontDoor(ctx: Ctx, args: []const []const u8) !u8 {
     }
     try cwd.createDirPath(ctx.io, out_dir);
     try saveConfig(ctx, out_dir, fd);
-    const cmds = try recordedCommands(ctx, out_dir);
-    try writeProject(ctx, fd, dir, false, if (keep) null else try handlersZig(ctx.arena, cmds));
+    const cmds = if (fd.http) try recordedRoutes(ctx, out_dir) else try recordedCommands(ctx, out_dir);
+    const stubs = if (fd.http) try @import("frontdoor_http.zig").handlersZig(ctx.arena, cmds) else try handlersZig(ctx.arena, cmds);
+    try writeProject(ctx, fd, dir, false, if (keep) null else stubs);
     try ctx.out.print(
         \\front door {s}: zig/{s}/ forwards every command to the original (100% fallback)
         \\  handlers: {s} ({d} subcommand stubs from the recording)
@@ -433,7 +486,7 @@ fn libraryFrontDoor(ctx: Ctx, name: []const u8, no_check: bool) !u8 {
 }
 
 pub fn cmdWire(ctx: Ctx, args: []const []const u8) !u8 {
-    const a = try unitcmd.parseArgs(ctx, args, &.{ "out", "commands", "unit" }, &.{ "unwire", "skip-gate", "no-check" });
+    const a = try unitcmd.parseArgs(ctx, args, &.{ "out", "commands", "unit", "routes" }, &.{ "unwire", "skip-gate", "no-check" });
     const out_dir = a.get("out") orelse "zig-anything";
     var fd = try loadConfig(ctx, out_dir);
     // --unit: the handlers import that unit's port, after its gate passes.
@@ -460,9 +513,11 @@ pub fn cmdWire(ctx: Ctx, args: []const []const u8) !u8 {
     try list.appendSlice(ctx.arena, fd.wired);
     var names: std.ArrayList([]const u8) = .empty;
     try names.appendSlice(ctx.arena, a.all("commands"));
+    // HTTP front door: routes, "METHOD /path".
+    try names.appendSlice(ctx.arena, a.all("routes"));
     try names.appendSlice(ctx.arena, a.positional);
     if (names.items.len == 0 and a.all("unit").len == 0) {
-        try ctx.err.writeAll("error: give the subcommands to wire (--commands NAME...) or a unit (--unit NAME)\n");
+        try ctx.err.writeAll("error: give the subcommands (--commands NAME...), routes (--routes \"GET /path\"...) or a unit (--unit NAME) to wire\n");
         return error.Usage;
     }
     for (names.items) |n| {

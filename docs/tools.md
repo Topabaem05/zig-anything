@@ -311,7 +311,7 @@ Whole-app mode: create a Zig program that forwards every command to the original
 
 ## `app_wire`
 
-CLI: `zig-anything app wire [--commands …] [--out …] [--unit …] [--skip-gate] [--no-check]`
+CLI: `zig-anything app wire [--commands …] [--out …] [--routes …] [--unit …] [--skip-gate] [--no-check]`
 
 Whole-app mode: mark subcommands as answered by Zig handlers in the front door.
 
@@ -319,6 +319,7 @@ Whole-app mode: mark subcommands as answered by Zig handlers in the front door.
 |---|---|---|---|
 | `commands` | string[] |  | First arguments (subcommands) that the Zig front door now answers. |
 | `out` | string |  | Recording folder (default zig-anything). |
+| `routes` | string[] |  | HTTP front door: routes the Zig handlers now answer, "METHOD /path" (path without the query). |
 | `unit` | string[] |  | Units whose port.zig the handlers may @import ("<unit>"); each must pass gate first. |
 | `skip_gate` | boolean |  | Wire the units without running their gate. |
 | `no_check` | boolean |  | Skip the build and the replay through the front door. |

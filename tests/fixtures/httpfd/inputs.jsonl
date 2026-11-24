@@ -1,0 +1,4 @@
+{"name":"health","method":"GET","path":"/health"}
+{"name":"sq","method":"GET","path":"/square?n=7"}
+{"name":"echo","method":"POST","path":"/echo","body":"hi"}
+{"name":"nope","method":"GET","path":"/nope"}
