@@ -124,6 +124,7 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
 
 * **B1. Memory that each call used to allocate is reused per thread.** The zart arena resets at the start of
   each call and keeps up to 1 MiB. Reason: allocation and freeing were a large share of a small call.
+  Since 2026-11-25 the limit follows the recent peak (M1 below).
 * **B2. `za_call_id` is added (the ABI version stays 1; additions only).** It takes a function number, 32-bit integers only,
   an output buffer that the caller reuses, and returns a one-byte tag (`o`/`e`) + the JSON result. Reason: name comparison,
   output allocation and the `za_free` call go away, and ctypes and Fiddle can call it without argument converters.
@@ -343,3 +344,25 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   lists mostly test NullPointerExceptions, not the function.
 * **F6. PHP shadow loads a namespace copy of the original.** The copy's namespace ends in `__za_original` (in the
   temporary folder), and `__DIR__`/`__FILE__` keep pointing at the original. Reason: PHP cannot declare a function twice.
+
+## Batch scheduling and arena retain (2026-11-25)
+
+* **M1. An arena keeps a decaying high-water mark of what calls used.** At each reset the mark becomes the larger
+  of the bytes used since the last reset and the old mark minus 1/32; the arena keeps the mark plus 1/8, at least 1 MiB
+  and at most 64 MiB. Used bytes come from the arena's nodes (`end_index`), because capacity includes the kept buffer
+  and the mark could then never come down. Reason: Zig 0.17's `smp_allocator` maps every block over 32 KiB with
+  `mmap` and does not cache it, so a fixed 1 MiB limit unmapped and refaulted the rest on every larger call.
+  `mean` of 300,000 floats (2.4 MiB): 1.00 ms → 0.90 ms.
+* **T1. Batch threads claim guided chunks from one counter.** A chunk is a quarter of each thread's share of what is
+  left, at least 16 items; the caller is thread 0. Reason: equal static slices made a run wait for the slowest slice.
+  With the last 10% of items 10 times more expensive (20,000 lists of floats), 15 threads took 9.2 ms static and
+  2.3 ms guided; with even costs both took 1.3–1.4 ms. K2 holds: ranges are claimed in order, so every item below the
+  first error runs and the lowest failing index is the error.
+* **T3. Batch threads get 1 MiB stacks (`ZIG_ANYTHING_STACK_KB` changes it, at least 64).** Reason: Zig's 16 MiB default
+  costs more to map per thread; a 2,000-item batch on 2 threads went from 37 µs to 28 µs. A port that recurses deeply
+  in a batch can set a larger stack.
+* **T5. The claim counter and the first-error index have their own cache lines.** Reason: the counter changes on every
+  claim and the error index is read before every item.
+* **T8. Native Python batches reset the scratch arena only for functions that take an allocator,** and the item loop
+  keeps its state in locals. Reason: the other functions never touch the arena; one thread over 2,000 items went from
+  17.3 µs to 13.9 µs.

@@ -639,13 +639,51 @@ fn tagged(res: []const u8) struct { tag: u8, body: []const u8 } {
 }
 
 /// Per-thread memory for calls: one arena (reset at the start of each
-/// call, keeping up to `scratch_retain` bytes) and the last result.
+/// call, see Retain) and the last result.
 const Scratch = struct {
     arena: std.heap.ArenaAllocator,
     last: []const u8 = &.{},
+    retain: Retain = .{},
+
+    fn reset(s: *Scratch) void {
+        s.retain.reset(&s.arena);
+    }
 };
 
-const scratch_retain = 1 << 20;
+/// How much an arena keeps over a reset: a decaying high-water mark of what
+/// it held, so a function that needs 2 MiB per call keeps its 2 MiB (a fixed
+/// limit below that unmaps and refaults the rest on every call), and one
+/// large call stops being kept after some smaller ones.
+const Retain = struct {
+    hwm: usize = 0,
+
+    /// Always kept: what a small call needs.
+    const floor = 1 << 20;
+    /// Never kept: larger calls map their memory each time.
+    const cap = 64 << 20;
+
+    fn reset(r: *Retain, arena: *std.heap.ArenaAllocator) void {
+        r.hwm = @max(used(arena), r.hwm - r.hwm / 32);
+        _ = arena.reset(.{ .retain_with_limit = std.math.clamp(r.hwm + r.hwm / 8, floor, cap) });
+    }
+
+    /// Bytes handed out since the last reset. Capacity would count the
+    /// buffer kept last time, so the mark could never come down. Reads the
+    /// arena's nodes (Zig 0.17); other layouts fall back to capacity.
+    fn used(arena: *std.heap.ArenaAllocator) usize {
+        const first = arena.state.used_list orelse return 0;
+        const N = @TypeOf(first.*);
+        if (comptime !(@hasField(N, "end_index") and @hasField(N, "size") and @hasField(N, "next") and @bitSizeOf(@FieldType(N, "size")) == @bitSizeOf(usize)))
+            return arena.queryCapacity();
+        var total: usize = 0;
+        var it: ?*N = first;
+        while (it) |node| : (it = node.next) {
+            const size = @as(usize, @bitCast(node.size)) & ~@as(usize, 1);
+            total += @min(node.end_index, size -| @sizeOf(N));
+        }
+        return total;
+    }
+};
 
 threadlocal var scratch: ?Scratch = null;
 
@@ -699,7 +737,7 @@ pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
         /// shared atomic per call stops threads from scaling).
         pub fn callValues(id: u32, args: []const Value, bits: ?*u64) Allocator.Error!?[]const u8 {
             const s = scratchState();
-            _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
+            s.reset();
             if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
             const arena = s.arena.allocator();
             var out: Writer.Allocating = .init(arena);
@@ -725,7 +763,7 @@ pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
         pub fn callScratch(name: []const u8, input: []const u8) Allocator.Error![]const u8 {
             const s = scratchState();
             _ = statAdd(&stats.calls, 1);
-            _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
+            s.reset();
             // A pinned run starts every call from the same random state, as
             // the drivers do for the original (random.seed(0) per call).
             if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
@@ -740,7 +778,7 @@ pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
         /// Success: {"ok": <handle>}; the object lives until freeObject.
         pub fn newObject(id: u32, input: []const u8) Allocator.Error![]const u8 {
             const s = scratchState();
-            _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
+            s.reset();
             if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
             const arena = s.arena.allocator();
             var out: Writer.Allocating = .init(arena);
@@ -782,7 +820,7 @@ pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
         /// Calls method `method` of object `h` with a JSON argument array.
         pub fn callObject(h: usize, method: []const u8, input: []const u8) Allocator.Error![]const u8 {
             const s = scratchState();
-            _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
+            s.reset();
             if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
             const arena = s.arena.allocator();
             var out: Writer.Allocating = .init(arena);
@@ -1188,7 +1226,7 @@ fn NapiEntry(comptime D: type, comptime k: usize) type {
             const given = argv[0..@min(argc, argv.len)];
             if (argc != want) return jsFallback(env, D.functions[k], given);
             const s = scratchState();
-            _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
+            s.reset();
             const arena = s.arena.allocator();
             var call_args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
             inline for (finfo.param_types, 0..) |p, i| {
@@ -1536,7 +1574,7 @@ fn PyEntry(comptime D: type, comptime k: usize) type {
             const first = if (takes_alloc) 1 else 0;
             if (kwnames != null or nargs != info.param_types.len - first) return pyBind(me, args, nargs, kwnames);
             const s = scratchState();
-            _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
+            s.reset();
             const arena = s.arena.allocator();
             var call_args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
             inline for (info.param_types, 0..) |p, i| {
@@ -1569,6 +1607,7 @@ const NativeBatch = struct {
     param: u32,
     mem: std.heap.ArenaAllocator,
     run_mem: std.heap.ArenaAllocator,
+    run_retain: Retain = .{},
     items: *const anyopaque,
     len: usize,
 };
@@ -1631,47 +1670,56 @@ fn PyBatch(comptime D: type, comptime k: usize, comptime pi: usize) type {
         }
 
         const Chunk2 = struct {
-            lo: usize,
-            hi: usize,
+            q: *Queue,
             template: *const Args,
             items: []const Item,
             results: []R,
-            first_err: *usize,
+            calls: u64 = 0,
             err_index: usize = no_error,
             err_name: []const u8 = &.{},
             err_msg: [1024]u8 = undefined,
             err_len: usize = 0,
         };
 
-        fn runRange(c: *Chunk2) void {
+        fn runRange(c: *Chunk2, lo: usize, hi: usize) void {
             var call_args = c.template.*;
-            var i = c.lo;
-            var calls: u64 = 0;
-            defer _ = statAdd(&stats.calls, calls);
-            while (i < c.hi) : (i += 1) {
-                if (i > @atomicLoad(usize, c.first_err, .monotonic)) break;
-                const s = scratchState();
-                _ = s.arena.reset(.{ .retain_with_limit = scratch_retain });
-                if (takes_alloc) call_args[0] = s.arena.allocator();
-                call_args[first + pi] = c.items[i];
+            // Locals, not c's fields: the loop stays in registers.
+            const q = c.q;
+            const items = c.items;
+            const results = c.results;
+            var i = lo;
+            defer c.calls += i - lo;
+            while (i < hi) : (i += 1) {
+                if (i > q.stopAt()) return;
+                // Only a function that takes the allocator uses the arena.
+                if (takes_alloc) {
+                    const s = scratchState();
+                    s.reset();
+                    call_args[0] = s.arena.allocator();
+                }
+                call_args[first + pi] = items[i];
                 if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
                 msg_len = 0;
-                calls += 1;
                 if (@typeInfo(info.return_type.?) == .error_union) {
-                    c.results[i] = @call(.auto, f, call_args) catch |err| {
+                    results[i] = @call(.auto, f, call_args) catch |err| {
                         c.err_index = i;
                         c.err_name = @errorName(err);
                         c.err_len = msg_len;
                         @memcpy(c.err_msg[0..msg_len], msg_buf[0..msg_len]);
-                        _ = @atomicRmw(usize, c.first_err, .Min, i, .monotonic);
+                        q.fail(i);
+                        i += 1; // counted
                         return;
                     };
-                } else c.results[i] = @call(.auto, f, call_args);
+                } else results[i] = @call(.auto, f, call_args);
             }
         }
 
+        fn runAll(c: *Chunk2) void {
+            while (c.q.claim()) |r| runRange(c, r[0], r[1]);
+        }
+
         fn worker(c: *Chunk2) void {
-            runRange(c);
+            runAll(c);
             if (scratch) |*sc| {
                 sc.arena.deinit();
                 scratch = null;
@@ -1683,7 +1731,7 @@ fn PyBatch(comptime D: type, comptime k: usize, comptime pi: usize) type {
             const nparams = info.param_types.len - first;
             // args[0] is the batch object, for the JSON fallback.
             if (nargs - 1 != nparams - 1) return pyFallback(self, args, nargs);
-            _ = st.run_mem.reset(.{ .retain_with_limit = scratch_retain });
+            st.run_retain.reset(&st.run_mem);
             const ra = st.run_mem.allocator();
             var template: Args = undefined;
             inline for (info.param_types, 0..) |p, j| {
@@ -1698,36 +1746,34 @@ fn PyBatch(comptime D: type, comptime k: usize, comptime pi: usize) type {
             const items = @as([*]const Item, @ptrCast(@alignCast(st.items)))[0..st.len];
             const n = items.len;
             const results = ra.alloc(R, n) catch return py.err_no_memory();
-            var first_err: usize = no_error;
             var want: usize = if (threads == 0) (if (can_thread) std.Thread.getCpuCount() catch 1 else 1) else threads;
             if (!can_thread) want = 1;
             const probe = if (threads == 0 and want > 1) @min(n, batch_probe) else 0;
-            var workers = @max(1, @min(want, (n - probe) / 16));
-            const chunks = ra.alloc(Chunk2, workers + 1) catch return py.err_no_memory();
-            for (chunks) |*c| c.* = .{ .lo = 0, .hi = probe, .template = &template, .items = items, .results = results, .first_err = &first_err };
+            var workers = @max(1, @min(want, (n - probe) / Queue.min_chunk));
+            var q: Queue = .init(probe, n);
+            const chunks = ra.alloc(Chunk2, workers) catch return py.err_no_memory();
+            for (chunks) |*c| c.* = .{ .q = &q, .template = &template, .items = items, .results = results };
             if (probe > 0) {
                 const t0 = monoNs();
-                runRange(&chunks[0]);
+                runRange(&chunks[0], 0, probe);
                 const spent = monoNs() -| t0;
                 if (t0 != 0 and n > probe) {
                     const rest_ns = spent / probe * (n - probe) + spent % probe * (n - probe) / probe;
                     workers = @max(1, @min(workers, rest_ns / ns_per_worker));
                 }
             }
-            const rest = chunks[1 .. workers + 1];
-            for (rest, 0..) |*c, w| {
-                c.lo = probe + (n - probe) * w / workers;
-                c.hi = probe + (n - probe) * (w + 1) / workers;
-            }
+            q.workers = workers;
             if (comptime can_thread) {
                 const handles = ra.alloc(?std.Thread, workers) catch return py.err_no_memory();
                 @memset(handles, null);
-                for (rest[1..], 1..) |*c, w| handles[w] = std.Thread.spawn(.{}, worker, .{c}) catch null;
-                runRange(&rest[0]);
-                for (rest[1..], 1..) |*c, w| {
-                    if (handles[w]) |h| h.join() else runRange(c);
-                }
-            } else for (rest) |*c| runRange(c);
+                for (chunks[1..workers], 1..) |*c, w| handles[w] = spawnWorker(worker, .{c});
+                runAll(&chunks[0]);
+                for (handles[1..]) |h| if (h) |t| t.join();
+            } else runAll(&chunks[0]);
+            var calls: u64 = 0;
+            for (chunks) |*c| calls += c.calls;
+            _ = statAdd(&stats.calls, calls);
+            const first_err = q.stopAt();
             if (first_err != no_error) {
                 for (chunks) |*c| if (c.err_index == first_err) return pyRaise(self, c.err_name, c.err_msg[0..c.err_len]);
             }
@@ -2025,6 +2071,7 @@ const BatchState = struct {
     mem: std.heap.ArenaAllocator,
     items: Items,
     out: std.heap.ArenaAllocator,
+    out_retain: Retain = .{},
     /// Results as raw numbers ('q'/'d' + 8 bytes each) when the caller asked
     /// for them (za_batch_packed) and the function returns a number.
     packed_results: bool = false,
@@ -2056,9 +2103,71 @@ const Items = union(enum) {
 
 const no_error = std.math.maxInt(usize);
 
+/// The items of one batch run, claimed by its threads in guided chunks: a
+/// quarter of each thread's share of what is left, at least `min_chunk`.
+/// Static equal slices made the run wait for the slowest one (costs are
+/// rarely even, and the 15 cores of an M5 Pro are two speeds); chunks that
+/// shrink toward the end let fast threads take the rest. Each hot word has
+/// its own cache line: `next` changes on every claim, and `first_err` is
+/// read before every item.
+const Queue = struct {
+    next: std.atomic.Value(usize) align(std.atomic.cache_line),
+    /// The lowest failed index (the run's error), or no_error.
+    first_err: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(no_error),
+    end: usize,
+    workers: usize = 1,
+
+    const min_chunk = 16;
+
+    fn init(lo: usize, end: usize) Queue {
+        return .{ .next = .init(lo), .end = end };
+    }
+
+    /// The next range of items, or null when none is left or an earlier
+    /// item failed. Items below the first error all run (ranges are claimed
+    /// in order), so the error reported is the one a loop would raise.
+    fn claim(q: *Queue) ?[2]usize {
+        var lo = q.next.load(.monotonic);
+        while (true) {
+            if (lo >= q.end or lo > q.stopAt()) return null;
+            const size = @max(min_chunk, (q.end - lo) / (4 * q.workers));
+            const hi = @min(q.end, lo + size);
+            lo = q.next.cmpxchgWeak(lo, hi, .monotonic, .monotonic) orelse return .{ lo, hi };
+        }
+    }
+
+    fn stopAt(q: *Queue) usize {
+        return q.first_err.load(.monotonic);
+    }
+
+    fn fail(q: *Queue, i: usize) void {
+        _ = q.first_err.fetchMin(i, .monotonic);
+    }
+};
+
+/// Batch worker stacks: 1 MiB unless ZIG_ANYTHING_STACK_KB says otherwise.
+/// Zig's default (16 MiB) costs about 34 us more per thread to map.
+fn workerStack() usize {
+    const S = struct {
+        var bytes: usize = 0;
+    };
+    const known = @atomicLoad(usize, &S.bytes, .monotonic);
+    if (known != 0) return known;
+    var b: usize = 1 << 20;
+    if (comptime builtin.link_libc) if (std.c.getenv("ZIG_ANYTHING_STACK_KB")) |v| {
+        if (std.fmt.parseInt(usize, std.mem.span(v), 10)) |kb| b = @max(64, kb) * 1024 else |_| {}
+    };
+    @atomicStore(usize, &S.bytes, b, .monotonic);
+    return b;
+}
+
+fn spawnWorker(comptime f: anytype, args: anytype) ?std.Thread {
+    return std.Thread.spawn(.{ .stack_size = workerStack() }, f, args) catch null;
+}
+
+/// One thread's part of a batch run (thread 0 is the caller).
 const Chunk = struct {
-    lo: usize,
-    hi: usize,
+    q: *Queue,
     fn_id: u32,
     param: u32,
     items: Items,
@@ -2067,40 +2176,43 @@ const Chunk = struct {
     results: [][]const u8,
     /// Packed results (bits per item), or null for JSON results.
     bits: ?[]u64,
-    first_err: *usize,
     arena: std.heap.ArenaAllocator,
+    /// Calls made, added to stats.calls once per run.
+    calls: u64 = 0,
     err_index: usize = no_error,
     err_text: []const u8 = &.{},
     oom: bool = false,
 };
 
-fn runChunk(comptime D: type, c: *Chunk) void {
+fn runItems(comptime D: type, c: *Chunk, lo: usize, hi: usize) void {
     const a = c.arena.allocator();
-    var i = c.lo;
-    var calls: u64 = 0;
-    defer _ = statAdd(&stats.calls, calls);
-    while (i < c.hi) : (i += 1) {
+    var i = lo;
+    while (i < hi) : (i += 1) {
         // An earlier item already failed: the result is that error.
-        if (i > @atomicLoad(usize, c.first_err, .monotonic)) break;
+        if (i > c.q.stopAt()) return;
         c.args[c.param] = c.items.get(i);
         const slot = if (c.bits) |b| &b[i] else null;
         const out = D.callValues(c.fn_id, c.args, slot) catch return markOom(c);
-        calls += 1;
+        c.calls += 1;
         const res = out orelse continue;
         const t = tagged(res);
         if (t.tag == 'e') {
             c.err_index = i;
             c.err_text = a.dupe(u8, t.body) catch return markOom(c);
-            _ = @atomicRmw(usize, c.first_err, .Min, i, .monotonic);
+            c.q.fail(i);
             return;
         }
         c.results[i] = a.dupe(u8, t.body) catch return markOom(c);
     }
 }
 
+fn runChunk(comptime D: type, c: *Chunk) void {
+    while (c.q.claim()) |r| runItems(D, c, r[0], r[1]);
+}
+
 fn markOom(c: *Chunk) void {
     c.oom = true;
-    _ = @atomicRmw(usize, c.first_err, .Min, 0, .monotonic);
+    c.q.fail(0);
 }
 
 fn workerMain(comptime D: type, c: *Chunk) void {
@@ -2131,7 +2243,7 @@ const ns_per_worker = 250 * std.time.ns_per_us;
 /// `args_text` (a JSON array without the batched one), on up to `threads`
 /// threads (0: one per CPU). Writes the tagged result to `st.result`.
 fn runBatch(comptime D: type, st: *BatchState, args_text: []const u8, threads: u32) Allocator.Error!void {
-    _ = st.out.reset(.{ .retain_with_limit = scratch_retain });
+    st.out_retain.reset(&st.out);
     const oa = st.out.allocator();
     const parsed = std.json.parseFromSliceLeaky(Value, oa, args_text, .{}) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -2151,61 +2263,53 @@ fn runBatch(comptime D: type, st: *BatchState, args_text: []const u8, threads: u
     const results = try oa.alloc([]const u8, n);
     const tag: u8 = if (st.packed_results) D.packed_ret[st.fn_id] else 0;
     const bits: ?[]u64 = if (tag != 0) try oa.alloc(u64, n) else null;
-    var first_err: usize = no_error;
     var want: usize = if (threads == 0) (if (can_thread) std.Thread.getCpuCount() catch 1 else 1) else threads;
     if (!can_thread) want = 1;
-    // Chunk 0 runs first, on this thread. With threads == 0 it is a probe:
-    // the rest goes to as many threads as its estimated time pays for.
-    // Thread starts cost more than whole runs of a cheap function.
+    // With threads == 0 the first items run on this thread as a probe: the
+    // rest goes to as many threads as its estimated time pays for. Thread
+    // starts cost more than whole runs of a cheap function.
     const probe = if (threads == 0 and want > 1) @min(n, batch_probe) else 0;
-    var workers = @max(1, @min(want, (n - probe) / 16));
-    const chunks = try oa.alloc(Chunk, workers + 1);
+    var workers = @max(1, @min(want, (n - probe) / Queue.min_chunk));
+    var q: Queue = .init(probe, n);
+    const chunks = try oa.alloc(Chunk, workers);
     for (chunks) |*c| {
         const args = try oa.alloc(Value, other.?.len + 1);
         @memcpy(args[0..st.param], other.?[0..st.param]);
         @memcpy(args[st.param + 1 ..], other.?[st.param..]);
         c.* = .{
-            .lo = 0,
-            .hi = probe,
+            .q = &q,
             .fn_id = st.fn_id,
             .param = st.param,
             .items = st.items,
             .args = args,
             .results = results,
             .bits = bits,
-            .first_err = &first_err,
             .arena = .init(allocator),
         };
     }
     defer for (chunks) |*c| c.arena.deinit();
     if (probe > 0) {
         const t0 = monoNs();
-        runChunk(D, &chunks[0]);
+        runItems(D, &chunks[0], 0, probe);
         const spent = monoNs() -| t0;
         if (t0 != 0 and n > probe) {
             const rest_ns = spent / probe * (n - probe) + spent % probe * (n - probe) / probe;
             workers = @max(1, @min(workers, rest_ns / ns_per_worker));
         }
     }
-    const rest = chunks[1 .. workers + 1];
-    for (rest, 0..) |*c, k| {
-        c.lo = probe + (n - probe) * k / workers;
-        c.hi = probe + (n - probe) * (k + 1) / workers;
-    }
+    q.workers = workers;
     if (comptime can_thread) {
         const handles = try oa.alloc(?std.Thread, workers);
         @memset(handles, null);
-        for (rest[1..], 1..) |*c, k| {
-            handles[k] = std.Thread.spawn(.{}, workerMain, .{ D, c }) catch null;
-        }
-        runChunk(D, &rest[0]);
-        for (rest[1..], 1..) |*c, k| {
-            if (handles[k]) |h| h.join() else runChunk(D, c);
-        }
-    } else {
-        for (rest) |*c| runChunk(D, c);
-    }
+        for (chunks[1..workers], 1..) |*c, k| handles[k] = spawnWorker(workerMain, .{ D, c });
+        runChunk(D, &chunks[0]);
+        for (handles[1..]) |h| if (h) |t| t.join();
+    } else runChunk(D, &chunks[0]);
+    var calls: u64 = 0;
+    for (chunks) |*c| calls += c.calls;
+    _ = statAdd(&stats.calls, calls);
 
+    const first_err = q.stopAt();
     if (first_err != no_error) {
         for (chunks) |c| if (c.oom) return error.OutOfMemory;
         for (chunks) |c| if (c.err_index == first_err) {
@@ -2531,6 +2635,53 @@ test "batch reports the first failing item, as a loop would" {
         try runBatch(TD, st, "[1]", threads);
         try std.testing.expectEqualStrings("e{\"index\":3,\"type\":\"ZeroDivisionError\",\"message\":\"float division by zero\"}", st.result);
     }
+}
+
+test "guided chunks: the lowest failing index wins on many threads" {
+    // 5000 items, zeros at 4100, 2900 and 4999: threads claim ranges out
+    // of step, and every run must still report 2900.
+    var items: std.ArrayList(u8) = .empty;
+    defer items.deinit(std.testing.allocator);
+    try items.append(std.testing.allocator, '[');
+    for (0..5000) |i| {
+        if (i > 0) try items.append(std.testing.allocator, ',');
+        try items.appendSlice(std.testing.allocator, if (i == 4100 or i == 2900 or i == 4999) "0" else "2");
+    }
+    try items.append(std.testing.allocator, ']');
+    const st = try batchFor(2, 1, items.items);
+    defer freeBatch(st);
+    for (0..20) |_| for ([_]u32{ 3, 8, 16 }) |threads| {
+        try runBatch(TD, st, "[1]", threads);
+        try std.testing.expectEqualStrings("e{\"index\":2900,\"type\":\"ZeroDivisionError\",\"message\":\"float division by zero\"}", st.result);
+    };
+    // Every item runs once when nothing fails.
+    var q: Queue = .init(0, 100_003);
+    q.workers = 7;
+    var seen: usize = 0;
+    var last: usize = 0;
+    while (q.claim()) |r| {
+        try std.testing.expectEqual(last, r[0]);
+        try std.testing.expect(r[1] > r[0]);
+        seen += r[1] - r[0];
+        last = r[1];
+    }
+    try std.testing.expectEqual(@as(usize, 100_003), seen);
+}
+
+test "retain follows the recent peak and decays" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var r: Retain = .{};
+    _ = try arena.allocator().alloc(u8, 3 << 20);
+    r.reset(&arena);
+    // The 3 MiB stays for the next call.
+    try std.testing.expect(arena.queryCapacity() >= 3 << 20);
+    // Small calls bring it down to the floor.
+    for (0..200) |_| {
+        _ = try arena.allocator().alloc(u8, 100);
+        r.reset(&arena);
+    }
+    try std.testing.expect(arena.queryCapacity() <= Retain.floor);
 }
 
 test "packed batch items and results match the JSON form" {
