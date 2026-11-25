@@ -1608,6 +1608,7 @@ const NativeBatch = struct {
     mem: std.heap.ArenaAllocator,
     run_mem: std.heap.ArenaAllocator,
     run_retain: Retain = .{},
+    est: Estimate = .{},
     items: *const anyopaque,
     len: usize,
 };
@@ -1748,28 +1749,23 @@ fn PyBatch(comptime D: type, comptime k: usize, comptime pi: usize) type {
             const results = ra.alloc(R, n) catch return py.err_no_memory();
             var want: usize = if (threads == 0) (if (can_thread) std.Thread.getCpuCount() catch 1 else 1) else threads;
             if (!can_thread) want = 1;
-            const probe = if (threads == 0 and want > 1) @min(n, batch_probe) else 0;
+            want = @min(want, pool.max_threads + 1);
+            const probe = if (threads == 0 and want > 1 and st.est.ns == 0) @min(n, batch_probe) else 0;
             var workers = @max(1, @min(want, (n - probe) / Queue.min_chunk));
+            if (threads == 0 and st.est.ns != 0) workers = @min(workers, st.est.workers(n, want));
             var q: Queue = .init(probe, n);
             const chunks = ra.alloc(Chunk2, workers) catch return py.err_no_memory();
             for (chunks) |*c| c.* = .{ .q = &q, .template = &template, .items = items, .results = results };
             if (probe > 0) {
                 const t0 = monoNs();
                 runRange(&chunks[0], 0, probe);
-                const spent = monoNs() -| t0;
-                if (t0 != 0 and n > probe) {
-                    const rest_ns = spent / probe * (n - probe) + spent % probe * (n - probe) / probe;
-                    workers = @max(1, @min(workers, rest_ns / ns_per_worker));
-                }
+                st.est.add(monoNs() -| t0, chunks[0].calls);
+                if (st.est.ns != 0) workers = @min(workers, st.est.workers(n - probe, want));
             }
             q.workers = workers;
-            if (comptime can_thread) {
-                const handles = ra.alloc(?std.Thread, workers) catch return py.err_no_memory();
-                @memset(handles, null);
-                for (chunks[1..workers], 1..) |*c, w| handles[w] = spawnWorker(worker, .{c});
-                runAll(&chunks[0]);
-                for (handles[1..]) |h| if (h) |t| t.join();
-            } else runAll(&chunks[0]);
+            const before = chunks[0].calls;
+            const ns = runParallel(Chunk2, runAll, worker, chunks, workers);
+            if (threads == 0) st.est.add(ns, chunks[0].calls - before);
             var calls: u64 = 0;
             for (chunks) |*c| calls += c.calls;
             _ = statAdd(&stats.calls, calls);
@@ -1933,6 +1929,11 @@ pub fn timeNs() i128 {
 
 fn nowNs() i128 {
     if (comptime builtin.cpu.arch.isWasm() or !builtin.link_libc) return 0;
+    if (comptime builtin.os.tag == .windows) {
+        // 100 ns units since 1601.
+        const t: i128 = std.os.windows.ntdll.RtlGetSystemTimePrecise();
+        return (t - 116444736000000000) * 100;
+    }
     var ts: std.c.timespec = undefined;
     if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
     return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
@@ -2072,6 +2073,9 @@ const BatchState = struct {
     items: Items,
     out: std.heap.ArenaAllocator,
     out_retain: Retain = .{},
+    /// Each thread's result memory, kept between runs.
+    slot_mem: []SlotMem = &.{},
+    est: Estimate = .{},
     /// Results as raw numbers ('q'/'d' + 8 bytes each) when the caller asked
     /// for them (za_batch_packed) and the function returns a number.
     packed_results: bool = false,
@@ -2165,6 +2169,211 @@ fn spawnWorker(comptime f: anytype, args: anytype) ?std.Thread {
     return std.Thread.spawn(.{ .stack_size = workerStack() }, f, args) catch null;
 }
 
+const is_darwin = builtin.os.tag.isDarwin();
+
+/// Sleeps while `p.*` is `expect` (or until a wake; callers loop).
+fn futexWait(p: *const u32, expect: u32) void {
+    switch (builtin.os.tag) {
+        .linux => _ = std.os.linux.futex_4arg(p, .{ .cmd = .WAIT, .private = true }, expect, null),
+        .windows => {
+            var e = expect;
+            _ = std.os.windows.ntdll.RtlWaitOnAddress(p, &e, 4, null);
+        },
+        else => if (comptime is_darwin) {
+            _ = std.c.__ulock_wait(.{ .op = .COMPARE_AND_WAIT, .NO_ERRNO = true }, p, expect, 0);
+        } else unreachable,
+    }
+}
+
+/// Wakes one thread sleeping on `p`.
+fn futexWake(p: *const u32) void {
+    switch (builtin.os.tag) {
+        .linux => _ = std.os.linux.futex_3arg(p, .{ .cmd = .WAKE, .private = true }, 1),
+        .windows => std.os.windows.ntdll.RtlWakeAddressSingle(p),
+        else => if (comptime is_darwin) {
+            _ = std.c.__ulock_wake(.{ .op = .COMPARE_AND_WAIT, .NO_ERRNO = true }, p, 0);
+        } else unreachable,
+    }
+}
+
+/// Batch threads that stay parked between runs. Starting 15 threads cost
+/// 88-138 us per run; waking parked ones costs a fraction of that, and the
+/// threads keep their scratch arenas, so memory is not mapped and faulted
+/// again on every run. Each thread has its own wake word on its own cache
+/// line: a run wakes only the threads it uses. One run uses the pool at a
+/// time; another run at the same moment (or one inside a pool thread)
+/// starts its own threads as before. The threads live until the process
+/// ends (a forked child starts new ones).
+const pool = struct {
+    const max_threads = 63;
+    const supported = can_thread and builtin.link_libc and
+        (builtin.os.tag == .linux or builtin.os.tag == .windows or is_darwin);
+    const posix = builtin.os.tag != .windows;
+
+    const Job = struct {
+        run: *const fn (*anyopaque, usize) void,
+        ctx: *anyopaque,
+        /// Pool threads still running this job.
+        pending: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    };
+
+    const Slot = struct {
+        /// The caller adds 1 to hand this thread `job`.
+        epoch: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+        job: ?*Job = null,
+        index: usize = 0,
+    };
+
+    var slots: [max_threads]Slot = @splat(.{});
+    var started: usize = 0;
+    var busy: std.atomic.Value(u32) = .init(0);
+    var owner: if (posix) std.c.pid_t else void = if (posix) 0 else {};
+    /// macOS: the QoS class of the thread that started the pool; its
+    /// threads take the same one (no affinity: macOS has none to set).
+    var qos: c_uint = 0;
+    var qos_rel: c_int = 0;
+
+    fn acquire() bool {
+        if (comptime !supported) return false;
+        if (busy.cmpxchgStrong(0, 1, .acquire, .monotonic) != null) return false;
+        if (comptime posix) {
+            const pid = std.c.getpid();
+            if (pid != owner) {
+                // A forked child has none of the parent's threads.
+                started = 0;
+                slots = @splat(.{});
+                owner = pid;
+            }
+        }
+        return true;
+    }
+
+    fn release() void {
+        busy.store(0, .release);
+    }
+
+    /// Makes up to `want` threads ready; returns how many are.
+    fn ensure(want: usize) usize {
+        const n = @min(want, max_threads);
+        if (started < n and comptime is_darwin) {
+            var c: std.c.qos_class_t = undefined;
+            if (std.c.pthread_get_qos_class_np(std.c.pthread_self(), &c, &qos_rel) == 0) qos = @backingInt(c);
+        }
+        while (started < n) {
+            const s = &slots[started];
+            s.* = .{ .index = started + 1 };
+            const t = std.Thread.spawn(.{ .stack_size = workerStack() }, loop, .{s}) catch break;
+            t.detach();
+            started += 1;
+        }
+        return @min(started, n);
+    }
+
+    fn loop(s: *Slot) void {
+        if (comptime is_darwin) if (qos != 0) {
+            _ = std.c.pthread_set_qos_class_self_np(@fromBackingInt(@intCast(qos)), qos_rel);
+        };
+        var seen: u32 = 0;
+        while (true) {
+            var e = s.epoch.load(.acquire);
+            while (e == seen) {
+                futexWait(&s.epoch.raw, seen);
+                e = s.epoch.load(.acquire);
+            }
+            seen = e;
+            const job = s.job.?;
+            job.run(job.ctx, s.index);
+            if (job.pending.fetchSub(1, .acq_rel) == 1) futexWake(&job.pending.raw);
+        }
+    }
+
+    /// Runs `job` on the caller (index 0) and pool threads 1..extra.
+    fn run(job: *Job, extra: usize) void {
+        job.pending.store(@intCast(extra), .monotonic);
+        for (slots[0..extra]) |*s| {
+            s.job = job;
+            _ = s.epoch.fetchAdd(1, .release);
+            futexWake(&s.epoch.raw);
+        }
+        job.run(job.ctx, 0);
+        // The others finish at about the same time (guided chunks): spin a
+        // little before sleeping.
+        var spins: u32 = 0;
+        while (true) {
+            const p = job.pending.load(.acquire);
+            if (p == 0) break;
+            if (spins < 1 << 12) {
+                spins += 1;
+                std.atomic.spinLoopHint();
+            } else futexWait(&job.pending.raw, p);
+        }
+    }
+};
+
+/// Work one more thread must get to pay for waking it (about 0.8 us on an
+/// M5 Pro; 20 us keeps that under 5%) or starting it (no pool).
+const ns_per_worker: u64 = if (pool.supported) 20 * std.time.ns_per_us else 250 * std.time.ns_per_us;
+
+/// Runs `all(&chunks[w])` for every w below `workers`, chunk 0 on this
+/// thread: on the pool when it is free, else on new threads (`spawned`
+/// also frees the thread's scratch). Returns this thread's time in ns.
+fn runParallel(comptime C: type, comptime all: fn (*C) void, comptime spawned: fn (*C) void, chunks: []C, workers: usize) u64 {
+    if (comptime !can_thread) return timed(C, all, &chunks[0]);
+    if (workers <= 1) return timed(C, all, &chunks[0]);
+    if (pool.acquire()) {
+        defer pool.release();
+        const extra = pool.ensure(workers - 1);
+        const Ctx = struct {
+            fn go(p: *anyopaque, w: usize) void {
+                const cs: [*]C = @ptrCast(@alignCast(p));
+                if (w == 0) caller_ns = timed(C, all, &cs[0]) else all(&cs[w]);
+            }
+        };
+        var job: pool.Job = .{ .run = Ctx.go, .ctx = chunks.ptr };
+        pool.run(&job, extra);
+        return caller_ns;
+    }
+    var handles: [pool.max_threads + 1]?std.Thread = @splat(null);
+    const w = @min(workers, handles.len);
+    for (chunks[1..w], 1..) |*c, k| handles[k] = spawnWorker(spawned, .{c});
+    const ns = timed(C, all, &chunks[0]);
+    for (handles[1..w]) |h| if (h) |t| t.join();
+    return ns;
+}
+
+/// The caller's time in the last pool run (set on the caller's thread).
+threadlocal var caller_ns: u64 = 0;
+
+fn timed(comptime C: type, comptime all: fn (*C) void, c: *C) u64 {
+    const t0 = monoNs();
+    all(c);
+    return monoNs() -| t0;
+}
+
+/// Per-item cost of a batch, from the caller's own items: a moving
+/// average over runs, 0 while unknown. Later runs size their threads from
+/// it instead of running a timed probe first.
+const Estimate = struct {
+    ns: u64 = 0,
+
+    fn add(e: *Estimate, ns: u64, items: u64) void {
+        if (items == 0 or ns == 0) return;
+        const x = @max(1, ns / items);
+        e.ns = if (e.ns == 0) x else (3 * e.ns + x) / 4;
+    }
+
+    /// Threads worth using for `n` items, at most `want`.
+    fn workers(e: Estimate, n: usize, want: usize) usize {
+        return @max(1, @min(want, n * e.ns / ns_per_worker));
+    }
+};
+
+/// One batch thread's memory for result texts, kept between runs.
+const SlotMem = struct {
+    arena: std.heap.ArenaAllocator,
+    retain: Retain = .{},
+};
+
 /// One thread's part of a batch run (thread 0 is the caller).
 const Chunk = struct {
     q: *Queue,
@@ -2176,7 +2385,7 @@ const Chunk = struct {
     results: [][]const u8,
     /// Packed results (bits per item), or null for JSON results.
     bits: ?[]u64,
-    arena: std.heap.ArenaAllocator,
+    mem: *SlotMem,
     /// Calls made, added to stats.calls once per run.
     calls: u64 = 0,
     err_index: usize = no_error,
@@ -2185,7 +2394,7 @@ const Chunk = struct {
 };
 
 fn runItems(comptime D: type, c: *Chunk, lo: usize, hi: usize) void {
-    const a = c.arena.allocator();
+    const a = c.mem.arena.allocator();
     var i = lo;
     while (i < hi) : (i += 1) {
         // An earlier item already failed: the result is that error.
@@ -2229,15 +2438,21 @@ const can_thread = !builtin.single_threaded and !builtin.cpu.arch.isWasm();
 /// Monotonic nanoseconds, or 0 without a clock (then batches use the CPU count).
 fn monoNs() u64 {
     if (comptime builtin.cpu.arch.isWasm() or !builtin.link_libc) return 0;
+    if (comptime builtin.os.tag == .windows) {
+        const w = std.os.windows;
+        var c: w.LARGE_INTEGER = 0;
+        var f: w.LARGE_INTEGER = 0;
+        if (!w.ntdll.RtlQueryPerformanceCounter(&c).toBool() or !w.ntdll.RtlQueryPerformanceFrequency(&f).toBool() or f <= 0) return 0;
+        return @intCast(@divTrunc(@as(i128, c) * std.time.ns_per_s, f));
+    }
     var ts: std.c.timespec = undefined;
     if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
-/// Items a batch first runs on the calling thread to time the function.
+/// Items a batch first runs on the calling thread to time the function,
+/// on its first run (later runs use its Estimate).
 const batch_probe = 512;
-/// Work each extra thread must get to pay for starting it.
-const ns_per_worker = 250 * std.time.ns_per_us;
 
 /// Runs the function over every item with the other arguments in
 /// `args_text` (a JSON array without the batched one), on up to `threads`
@@ -2265,14 +2480,18 @@ fn runBatch(comptime D: type, st: *BatchState, args_text: []const u8, threads: u
     const bits: ?[]u64 = if (tag != 0) try oa.alloc(u64, n) else null;
     var want: usize = if (threads == 0) (if (can_thread) std.Thread.getCpuCount() catch 1 else 1) else threads;
     if (!can_thread) want = 1;
-    // With threads == 0 the first items run on this thread as a probe: the
-    // rest goes to as many threads as its estimated time pays for. Thread
-    // starts cost more than whole runs of a cheap function.
-    const probe = if (threads == 0 and want > 1) @min(n, batch_probe) else 0;
+    want = @min(want, pool.max_threads + 1);
+    // With threads == 0 a batch uses as many threads as its estimated time
+    // pays for (waking a thread costs more than whole runs of a cheap
+    // function). The first run times its first items on this thread.
+    const probe = if (threads == 0 and want > 1 and st.est.ns == 0) @min(n, batch_probe) else 0;
     var workers = @max(1, @min(want, (n - probe) / Queue.min_chunk));
+    if (threads == 0 and st.est.ns != 0) workers = @min(workers, st.est.workers(n, want));
     var q: Queue = .init(probe, n);
     const chunks = try oa.alloc(Chunk, workers);
-    for (chunks) |*c| {
+    try growSlots(st, workers);
+    for (chunks, st.slot_mem[0..workers]) |*c, *m| {
+        m.retain.reset(&m.arena);
         const args = try oa.alloc(Value, other.?.len + 1);
         @memcpy(args[0..st.param], other.?[0..st.param]);
         @memcpy(args[st.param + 1 ..], other.?[st.param..]);
@@ -2284,27 +2503,27 @@ fn runBatch(comptime D: type, st: *BatchState, args_text: []const u8, threads: u
             .args = args,
             .results = results,
             .bits = bits,
-            .arena = .init(allocator),
+            .mem = m,
         };
     }
-    defer for (chunks) |*c| c.arena.deinit();
     if (probe > 0) {
         const t0 = monoNs();
         runItems(D, &chunks[0], 0, probe);
-        const spent = monoNs() -| t0;
-        if (t0 != 0 and n > probe) {
-            const rest_ns = spent / probe * (n - probe) + spent % probe * (n - probe) / probe;
-            workers = @max(1, @min(workers, rest_ns / ns_per_worker));
-        }
+        st.est.add(monoNs() -| t0, chunks[0].calls);
+        if (st.est.ns != 0) workers = @min(workers, st.est.workers(n - probe, want));
     }
     q.workers = workers;
-    if (comptime can_thread) {
-        const handles = try oa.alloc(?std.Thread, workers);
-        @memset(handles, null);
-        for (chunks[1..workers], 1..) |*c, k| handles[k] = spawnWorker(workerMain, .{ D, c });
-        runChunk(D, &chunks[0]);
-        for (handles[1..]) |h| if (h) |t| t.join();
-    } else runChunk(D, &chunks[0]);
+    const Run = struct {
+        fn all(c: *Chunk) void {
+            runChunk(D, c);
+        }
+        fn spawned(c: *Chunk) void {
+            workerMain(D, c);
+        }
+    };
+    const before = chunks[0].calls;
+    const ns = runParallel(Chunk, Run.all, Run.spawned, chunks, workers);
+    if (threads == 0) st.est.add(ns, chunks[0].calls - before);
     var calls: u64 = 0;
     for (chunks) |*c| calls += c.calls;
     _ = statAdd(&stats.calls, calls);
@@ -2336,6 +2555,24 @@ fn runBatch(comptime D: type, st: *BatchState, args_text: []const u8, threads: u
     }
     out.appendAssumeCapacity(']');
     st.result = out.items;
+}
+
+fn destroyBatch(st: *BatchState) void {
+    for (st.slot_mem) |*m| m.arena.deinit();
+    allocator.free(st.slot_mem);
+    st.mem.deinit();
+    st.out.deinit();
+    allocator.destroy(st);
+}
+
+/// At least `n` kept slot arenas.
+fn growSlots(st: *BatchState, n: usize) Allocator.Error!void {
+    if (st.slot_mem.len >= n) return;
+    const more = try allocator.alloc(SlotMem, n);
+    @memcpy(more[0..st.slot_mem.len], st.slot_mem);
+    for (more[st.slot_mem.len..]) |*m| m.* = .{ .arena = .init(allocator) };
+    allocator.free(st.slot_mem);
+    st.slot_mem = more;
 }
 
 /// Parses the items of za_batch_new: a JSON array, or (for a number
@@ -2381,9 +2618,7 @@ fn exportBatch(comptime D: type) void {
             return @intFromPtr(st);
         }
         fn fail(st: *BatchState) usize {
-            st.mem.deinit();
-            st.out.deinit();
-            allocator.destroy(st);
+            destroyBatch(st);
             return 0;
         }
         /// Asks for packed results ('q' + i64s or 'd' + f64s, little-endian)
@@ -2581,9 +2816,7 @@ fn batchFor(id: u32, param: u32, items: []const u8) !*BatchState {
 }
 
 fn freeBatch(st: *BatchState) void {
-    st.mem.deinit();
-    st.out.deinit();
-    allocator.destroy(st);
+    destroyBatch(st);
 }
 
 test "batch runs match single calls, on one thread and many" {
@@ -2666,6 +2899,58 @@ test "guided chunks: the lowest failing index wins on many threads" {
         last = r[1];
     }
     try std.testing.expectEqual(@as(usize, 100_003), seen);
+}
+
+test "pool threads are reused, and a second concurrent run still works" {
+    // add(item, 10) over 3000 items, sum checked.
+    var items: std.ArrayList(u8) = .empty;
+    defer items.deinit(std.testing.allocator);
+    try items.append(std.testing.allocator, '[');
+    for (0..3000) |i| {
+        if (i > 0) try items.append(std.testing.allocator, ',');
+        try items.print(std.testing.allocator, "{d}", .{i});
+    }
+    try items.append(std.testing.allocator, ']');
+    const Check = struct {
+        fn sum(result: []const u8) !u64 {
+            try std.testing.expect(std.mem.startsWith(u8, result, "o["));
+            var total: u64 = 0;
+            var it = std.mem.tokenizeAny(u8, result[2 .. result.len - 1], ",");
+            var k: u64 = 0;
+            while (it.next()) |t| : (k += 1) total += try std.fmt.parseInt(u64, t, 10);
+            try std.testing.expectEqual(@as(u64, 3000), k);
+            return total;
+        }
+        fn many(st: *BatchState, ok: *bool) void {
+            for (0..30) |_| {
+                runBatch(TD, st, "[10]", 6) catch return;
+                const got = sum(st.result) catch return;
+                if (got != 3000 * 2999 / 2 + 3000 * 10) return;
+            }
+            ok.* = true;
+        }
+    };
+    const a = try batchFor(0, 0, items.items);
+    defer freeBatch(a);
+    const b = try batchFor(0, 0, items.items);
+    defer freeBatch(b);
+    var ok_a = false;
+    var ok_b = false;
+    const t = try std.Thread.spawn(.{}, Check.many, .{ b, &ok_b });
+    Check.many(a, &ok_a);
+    t.join();
+    try std.testing.expect(ok_a and ok_b);
+    // Repeated runs reuse the parked threads.
+    const started = pool.started;
+    if (pool.supported) try std.testing.expect(started >= 5);
+    for (0..20) |_| try runBatch(TD, a, "[10]", 6);
+    try std.testing.expectEqual(started, pool.started);
+    // threads == 0: the first run probes, later runs use the estimate.
+    for (0..5) |_| {
+        try runBatch(TD, a, "[10]", 0);
+        try std.testing.expectEqual(@as(u64, 3000 * 2999 / 2 + 3000 * 10), try Check.sum(a.result));
+    }
+    try std.testing.expect(a.est.ns > 0);
 }
 
 test "retain follows the recent peak and decays" {

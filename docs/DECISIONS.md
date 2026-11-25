@@ -366,3 +366,23 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
 * **T8. Native Python batches reset the scratch arena only for functions that take an allocator,** and the item loop
   keeps its state in locals. Reason: the other functions never touch the arena; one thread over 2,000 items went from
   17.3 µs to 13.9 µs.
+* **T4. Batch threads are a persistent pool that parks at once.** Each pool thread waits on its own word (`__ulock` on
+  macOS, futex on Linux, `RtlWaitOnAddress` on Windows; other targets start threads per run as before), and a run wakes
+  only the threads it uses (T6). Waking costs about 0.8 µs per thread against about 4.8 µs to start one (1,024 cheap
+  items: 15 threads 74 µs → 18 µs; `MeanBatch` over 300 lists of 1,000 floats on 15 threads 115 µs → 40 µs). One run
+  uses the pool at a time; a run that finds it busy (another thread's run, or a run inside a pool thread) starts its own
+  threads. A forked child starts a new pool. The threads live until the process ends, so a port library must not be
+  unloaded after a batch ran (no supported wrapper unloads one).
+* **M2. Batch memory stays between runs.** Pool threads keep their scratch arenas (M1 limits them), and each batch keeps
+  one result arena per thread. Reason: a run no longer maps and faults its memory again. Cost: up to one scratch arena
+  per pool thread stays mapped while the process runs.
+* **T2. Only a batch's first run is a timed probe.** Each run adds the caller's own time per item to a moving average
+  in the batch, and later runs with `threads=0` size their threads from it at once: n × cost / 20 µs (250 µs without
+  the pool), at most the CPU count. `MeanBatch` over 3,000 lists, auto: 0.70 ms → 0.20 ms. Risk: a run whose other
+  arguments make each item much dearer than in the last run starts with too few threads for that one run.
+* **T7. Pool threads take the QoS class of the thread that started the pool (macOS),** and no thread is pinned to a
+  core. Reason: macOS has no affinity to set; QoS decides between the Super and Performance cores, and a thread made
+  with default attributes could get a lower class than the caller.
+* **W1. zart reads the Windows clocks through ntdll** (`RtlGetSystemTimePrecise`, `RtlQueryPerformanceCounter`).
+  Reason: `clock_gettime` does not exist there, and the runtime did not compile for Windows.
+

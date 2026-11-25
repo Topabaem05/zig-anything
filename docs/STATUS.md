@@ -72,7 +72,9 @@ In every language, the suite checks that a mutation (one bug added on purpose) s
   6.0 MiB (7.6 MiB). `PageCountBatch` over 200,000 items: created in 0.71 ms (1.05 ms), run in 2.2 ms (2.2 ms),
   16 MiB (16 MiB). Since 2026-11-25 batches claim guided chunks (DECISIONS T1): `MeanBatch` over 20,000 lists of
   1,000 floats on 15 threads 1.3 ms with even costs, 2.3 ms (static slices: 9.2 ms) when the last 10% cost 10 times
-  more; `PageCountBatch` over 200,000 items runs in 2.0 ms. Not measured: text-heavy functions, Linux, Windows,
+  more; `PageCountBatch` over 200,000 items runs in 2.0 ms. Batch threads are a parked pool (DECISIONS T4): 300 lists
+  on 15 threads 40 µs (threads started per run: 115 µs). The pool's Linux and Windows paths are only compiled here, not
+  run. Not measured: text-heavy functions, Linux, Windows,
   free-threaded CPython.
 * C: pointer+length buffers, output arguments and structs are not supported (reported as risks).
 * JS: Node also loads a Node-API addon of the port (about 29 ns per call, against 443 ns through wasm); the npm package and browsers use the wasm module. `export const` functions cannot be enabled.
