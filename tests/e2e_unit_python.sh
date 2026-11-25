@@ -307,9 +307,39 @@ for i in range(500):
     o = w.Stack(4); o.push("x" * 100)
 del o; gc.collect()
 w._lib.za_stats(ctypes.byref(st)); assert st.live == live0, (st.live, live0)
+# Native objects: methods are method descriptors, the constructor and
+# __del__ native too; calls they do not take go to the JSON path, so the
+# answers match the JSON-path methods exactly.
+assert type(w.Stack.__dict__["push"]).__name__ == "method_descriptor"
+assert type(w.Stack.__dict__["__del__"]).__name__ == "method_descriptor"
+o = w.Stack(2); o.__del__(); o.__del__()
+def script(S):
+    out = []
+    s = S(2)
+    for f in (lambda: s.push("a"), lambda: s.push(5), lambda: s.push("a", "b"), lambda: s.push(item="k"),
+              lambda: s.push("\ud800"), lambda: s.push(None), lambda: s.pop(), lambda: s.peek(), lambda: s.size(),
+              lambda: s.push("b"), lambda: s.push("c"), lambda: S(0), lambda: S(2.5), lambda: S(True),
+              lambda: S(1 << 70), lambda: S(capacity=1).push("x")):
+        try:
+            out.append(("ok", f()))
+        except Exception as e:  # noqa: BLE001
+            out.append((type(e).__name__, str(e)))
+    return out
+def live():  # without this thread's scratch arena, which keeps what calls needed
+    gc.collect(); w._lib.za_stats_reset(); w._lib.za_stats(ctypes.byref(st)); return st.live
+live0 = live()
+nat = script(w.Stack)
+for cls, _n, _c, _jn, jm in w._classes:
+    for m, f in jm.items():
+        setattr(cls, m, f)
+w._native_new.clear()
+assert type(w.Stack.__dict__["push"]).__name__ == "function"
+jp = script(w.Stack)
+assert nat == jp, (nat, jp)
+assert live() == live0
 os.environ["ZIG_ANYTHING_MODE"] = "old"; w.refresh_config()
 assert type(w.Stack(2)).__module__ != w.__name__
-print("Stack objects behave like the original and free their memory")
+print("Stack objects behave like the original and free their memory; native and JSON paths agree")
 PYEOF
 cd "$WORK"
 echo "e2e unit python OK"

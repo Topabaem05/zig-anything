@@ -107,6 +107,16 @@ function loadNapi() {
       (name, args) => wasmCallPort(name, unpackArgs(napi.__pack[name], args)),
       (type, message) => { throw makeError(type, message); },
       (json) => __zaDec(JSON.parse(json)),
+      (args) => {
+        let json = "[";
+        for (let i = 0; i < args.length; i++) json += (i ? "," : "") + __zaDumps(args[i]);
+        return json + "]";
+      },
+      (json) => {
+        const v = JSON.parse(json);
+        if ("ok" in v) return __zaDec(v.ok);
+        throw makeError(v.err.type, v.err.message);
+      },
     );
     if (!napi.__pack) napi.__pack = {}; // an addon from an older zart
   } catch {
@@ -297,9 +307,37 @@ function readTagged(x, f, n) {
  *  strict), `new` gives an object of the original class instead. */
 export function classProxy(name, original) {
   const cid = FIDS.get(name);
+  // With the Node-API addon, objects live there and the prototype gets its
+  // native methods (set on the first construction).
+  let nativeNew = null;
+  function nativeClass() {
+    const n = napi === null ? loadNapi() : napi;
+    const c = n && n.__classes && n.__classes[name];
+    if (!c) return (nativeNew = false);
+    for (const m of CLASSES[name] || []) {
+      const nm = c.methods[m];
+      if (!nm) continue;
+      const key = name + "#" + m;
+      const defs = DEFAULTS[key];
+      if (!defs) P.prototype[m] = nm;
+      else if (defs.every((d) => d === null || d === "\u0000")) {
+        // Nothing to fill in: only extra arguments are dropped, as JS does.
+        const want = defs.length;
+        P.prototype[m] = function () {
+          return arguments.length > want ? nm.apply(this, Array.prototype.slice.call(arguments, 0, want)) : nm.apply(this, arguments);
+        };
+      } else P.prototype[m] = function (...args) { return nm.apply(this, fill(key, args)); };
+    }
+    return (nativeNew = c.new);
+  }
   const P = class {
     constructor(...args) {
       if (original && (cfg.mode !== "new" || cfg.off)) return new original(...args);
+      const nn = nativeNew === null ? nativeClass() : nativeNew;
+      if (nn) {
+        nn(this, ...fill(name + ".new", args));
+        return;
+      }
       let x;
       try {
         x = load();

@@ -506,6 +506,48 @@ fn freeAs(comptime T: type) fn (*ObjBox) void {
     }.f;
 }
 
+/// A box for a new object of class `id` (type T) with room for the struct;
+/// init has not run yet, so on failure give it to dropBox, not box.free.
+fn newBox(comptime T: type, id: u32) Allocator.Error!*ObjBox {
+    const box = try allocator.create(ObjBox);
+    box.* = .{ .class_id = id, .arena = .init(allocator), .ptr = undefined, .free = &freeAs(T) };
+    box.ptr = box.arena.allocator().create(T) catch |e| {
+        dropBox(box);
+        return e;
+    };
+    return box;
+}
+
+fn dropBox(box: *ObjBox) void {
+    box.arena.deinit();
+    allocator.destroy(box);
+}
+
+/// Index of the first parameter of `f` from `start` on that the caller
+/// passes: an Allocator at `start` is filled in by zart.
+fn firstArg(comptime f: anytype, comptime start: usize) usize {
+    const ps = @typeInfo(@TypeOf(f)).@"fn".param_types;
+    return if (ps.len > start and ps[start].? == Allocator) start + 1 else start;
+}
+
+/// True when every caller-passed parameter of `f` (from `start`) passes `ok`.
+fn argsOk(comptime f: anytype, comptime start: usize, comptime ok: fn (type) bool) bool {
+    const ps = @typeInfo(@TypeOf(f)).@"fn".param_types;
+    if (ps.len - firstArg(f, start) > 16) return false;
+    for (ps[firstArg(f, start)..]) |p| if (!ok(p.?)) return false;
+    return true;
+}
+
+fn retOk(comptime f: anytype, comptime ok: fn (type) bool) bool {
+    const R = @typeInfo(@TypeOf(f)).@"fn".return_type.?;
+    return ok(if (@typeInfo(R) == .error_union) @typeInfo(R).error_union.payload else R);
+}
+
+/// The struct type of class `k` of D, or void for a function.
+fn ClassOf(comptime D: type, comptime k: usize) type {
+    return if (isFnDecl(D.PortType, D.functions[k])) void else @field(D.PortType, D.functions[k]);
+}
+
 /// Decodes `args` into the parameters of `f` from index `start` on (an
 /// Allocator parameter there gets `alloc`). On a bad argument writes the
 /// TypeError to `w` and returns false.
@@ -1065,6 +1107,9 @@ extern fn napi_set_instance_data(env: napi_env, data: ?*anyopaque, finalize_cb: 
 extern fn napi_get_instance_data(env: napi_env, data: *?*anyopaque) c_int;
 extern fn napi_delete_reference(env: napi_env, ref: napi_ref) c_int;
 extern fn napi_is_typedarray(env: napi_env, v: napi_value, result: *bool) c_int;
+extern fn napi_wrap(env: napi_env, obj: napi_value, native: ?*anyopaque, finalize_cb: ?napi_finalize, hint: ?*anyopaque, result: ?*napi_ref) c_int;
+extern fn napi_unwrap(env: napi_env, obj: napi_value, result: *?*anyopaque) c_int;
+extern fn napi_get_value_string_utf8(env: napi_env, v: napi_value, buf: ?[*]u8, bufsize: usize, result: *usize) c_int;
 extern fn napi_get_typedarray_info(env: napi_env, v: napi_value, kind: *c_int, length: *usize, data: *?*anyopaque, arraybuffer: ?*napi_value, byte_offset: ?*usize) c_int;
 
 const NAPI_UNDEFINED = 0;
@@ -1086,6 +1131,11 @@ const JsHost = struct {
     json_path: napi_ref = null,
     raise: napi_ref = null,
     decode: napi_ref = null,
+    /// For objects: the JSON text of an argument array, and the value of a
+    /// {"ok":...} / {"err":...} result (or its error thrown). Null from a
+    /// wrapper without objects in the addon.
+    encode: napi_ref = null,
+    result: napi_ref = null,
 };
 
 const no_js_host: JsHost = .{};
@@ -1315,6 +1365,236 @@ fn NapiEntry(comptime D: type, comptime k: usize) type {
             var out: Writer.Allocating = .init(arena);
             encode(&out.writer, result) catch return null;
             return jsCall(env, jsRef(env, jsHost(env).decode), &.{jsString(env, out.written())});
+        }
+    };
+}
+
+// ---- objects of ported classes
+
+/// JSON text of an argument array, from the wrapper's encode. It lives in
+/// the general allocator's memory: the JSON-path call resets the scratch
+/// arena before it reads its input.
+const JsonArgs = struct {
+    buf: []u8,
+    len: usize,
+    fn text(a: JsonArgs) []const u8 {
+        return a.buf[0..a.len];
+    }
+    fn deinit(a: JsonArgs) void {
+        allocator.free(a.buf);
+    }
+};
+
+/// Null with a JS exception pending.
+fn jsArgsJson(env: napi_env, argv: []const napi_value) ?JsonArgs {
+    const h = jsHost(env);
+    if (h.encode == null) {
+        _ = jsRaise(env, "TypeError", "zig-anything: the wrapper is older than the addon (refresh the unit)");
+        return null;
+    }
+    var arr: napi_value = null;
+    _ = napi_create_array_with_length(env, argv.len, &arr);
+    for (argv, 0..) |x, i| _ = napi_set_element(env, arr, @intCast(i), x);
+    const sv = jsCall(env, jsRef(env, h.encode), &.{arr}) orelse return null;
+    var n: usize = 0;
+    if (napi_get_value_string_utf8(env, sv, null, 0, &n) != 0) {
+        _ = jsRaise(env, "TypeError", "zig-anything: arguments did not encode");
+        return null;
+    }
+    const buf = allocator.alloc(u8, n + 1) catch {
+        _ = jsNoMemory(env);
+        return null;
+    };
+    var got: usize = 0;
+    _ = napi_get_value_string_utf8(env, sv, buf.ptr, n + 1, &got);
+    return .{ .buf = buf, .len = got };
+}
+
+/// The value of a JSON-path result ({"ok":...}), or its error thrown.
+fn jsResult(env: napi_env, res: []const u8) napi_value {
+    return jsCall(env, jsRef(env, jsHost(env).result), &.{jsString(env, res)});
+}
+
+fn jsNotObject(comptime D: type, comptime k: usize, env: napi_env) napi_value {
+    return jsRaise(env, "TypeError", "zig-anything: not an object of class " ++ D.functions[k] ++ " in the port");
+}
+
+/// The constructor of class `k`: new(target, ...args) builds the object in
+/// the addon and ties it to `target` (napi_wrap), which frees it when
+/// collected.
+fn JsObjEntries(comptime D: type, comptime k: usize) type {
+    return struct {
+        const T = ClassOf(D, k);
+        const native_init = @hasDecl(T, "init") and argsOk(T.init, 0, jsArgOk);
+        const Made = union(enum) { box: *ObjBox, fallback, thrown };
+
+        fn new(env: napi_env, info: napi_callback_info) callconv(.c) napi_value {
+            var argv: [33]napi_value = @splat(null);
+            var argc: usize = argv.len;
+            _ = napi_get_cb_info(env, info, &argc, &argv, null, null);
+            if (argc < 1 or argc > argv.len) return jsRaise(env, "RangeError", "zig-anything: too many arguments");
+            const target = argv[0];
+            const given = argv[1..argc];
+            const made: Made = if (comptime native_init) native(env, given) else .fallback;
+            const box = switch (made) {
+                .box => |b| b,
+                .thrown => return null,
+                .fallback => viaJson(env, given) orelse return null,
+            };
+            if (napi_wrap(env, target, box, &finalize, null, null) != 0) {
+                box.free(box);
+                return jsRaise(env, "TypeError", "zig-anything: cannot tie the object to its JS object");
+            }
+            return jsUndefined(env);
+        }
+
+        fn native(env: napi_env, given: []const napi_value) Made {
+            const f = T.init;
+            const info = @typeInfo(@TypeOf(f)).@"fn";
+            const first = comptime firstArg(f, 0);
+            if (given.len != info.param_types.len - first) return .fallback;
+            const s = scratchState();
+            s.reset();
+            const arena = s.arena.allocator();
+            if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
+            const box = newBox(T, k) catch {
+                _ = jsNoMemory(env);
+                return .thrown;
+            };
+            var call_args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
+            inline for (info.param_types, 0..) |p, i| {
+                if (i < first) {
+                    call_args[i] = box.arena.allocator();
+                } else {
+                    call_args[i] = jsDecode(p.?, env, arena, given[i - first]) catch |e| {
+                        dropBox(box);
+                        switch (e) {
+                            error.Unsupported => return .fallback,
+                            error.OutOfMemory => {
+                                _ = jsNoMemory(env);
+                                return .thrown;
+                            },
+                        }
+                    };
+                }
+            }
+            msg_len = 0;
+            const ptr: *T = @ptrCast(@alignCast(box.ptr));
+            const R = info.return_type.?;
+            ptr.* = if (@typeInfo(R) == .error_union)
+                @call(.auto, f, call_args) catch |err| {
+                    dropBox(box);
+                    _ = jsRaise(env, @errorName(err), msg_buf[0..msg_len]);
+                    return .thrown;
+                }
+            else
+                @call(.auto, f, call_args);
+            _ = statAdd(&stats.calls, 1);
+            return .{ .box = box };
+        }
+
+        fn viaJson(env: napi_env, given: []const napi_value) ?*ObjBox {
+            const a = jsArgsJson(env, given) orelse return null;
+            defer a.deinit();
+            const res = D.newObject(k, a.text()) catch {
+                _ = jsNoMemory(env);
+                return null;
+            };
+            const t = tagged(res);
+            if (t.tag != 'o') {
+                _ = jsResult(env, res);
+                return null;
+            }
+            const h = std.fmt.parseInt(usize, t.body, 10) catch {
+                _ = jsRaise(env, "ZartProtocolError", "bad object handle");
+                return null;
+            };
+            return @ptrFromInt(h);
+        }
+
+        fn finalize(_: napi_env, data: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+            const box: *ObjBox = @ptrCast(@alignCast(data orelse return));
+            box.free(box);
+        }
+    };
+}
+
+/// Method `dn` of class `k`, set on the proxy class's prototype: `this` is
+/// the JS object, and napi_unwrap gives its object in the addon. Arguments
+/// it cannot convert as the JSON path would go through that path, still
+/// in the addon (the object lives here).
+fn JsMethodEntry(comptime D: type, comptime k: usize, comptime dn: []const u8) type {
+    return struct {
+        const T = ClassOf(D, k);
+        const m = @field(T, dn);
+        const native_ok = argsOk(m, 1, jsArgOk);
+
+        fn call(env: napi_env, info: napi_callback_info) callconv(.c) napi_value {
+            var argv: [33]napi_value = @splat(null);
+            var argc: usize = argv.len;
+            var this: napi_value = null;
+            _ = napi_get_cb_info(env, info, &argc, &argv, &this, null);
+            if (argc > argv.len) return jsRaise(env, "RangeError", "zig-anything: too many arguments");
+            const given = argv[0..argc];
+            var p: ?*anyopaque = null;
+            if (napi_unwrap(env, this, &p) != 0 or p == null) return jsNotObject(D, k, env);
+            const box: *ObjBox = @ptrCast(@alignCast(p.?));
+            if (box.class_id != k) return jsNotObject(D, k, env);
+            if (comptime native_ok) {
+                var out: napi_value = null;
+                if (native(env, box, given, &out)) return out;
+            }
+            const a = jsArgsJson(env, given) orelse return null;
+            defer a.deinit();
+            const res = D.callObject(@intFromPtr(box), dn, a.text()) catch return jsNoMemory(env);
+            return jsResult(env, res);
+        }
+
+        /// False when the call takes the JSON path instead.
+        fn native(env: napi_env, box: *ObjBox, given: []const napi_value, out: *napi_value) bool {
+            const info = @typeInfo(@TypeOf(m)).@"fn";
+            const first = comptime firstArg(m, 1);
+            if (given.len != info.param_types.len - first) return false;
+            const s = scratchState();
+            s.reset();
+            const arena = s.arena.allocator();
+            var call_args: std.meta.ArgsTuple(@TypeOf(m)) = undefined;
+            call_args[0] = @ptrCast(@alignCast(box.ptr));
+            inline for (info.param_types[1..], 1..) |pt, i| {
+                if (i < first) {
+                    call_args[i] = arena;
+                } else {
+                    call_args[i] = jsDecode(pt.?, env, arena, given[i - first]) catch |e| switch (e) {
+                        error.Unsupported => return false,
+                        error.OutOfMemory => {
+                            out.* = jsNoMemory(env);
+                            return true;
+                        },
+                    };
+                }
+            }
+            _ = statAdd(&stats.calls, 1);
+            if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
+            msg_len = 0;
+            const R = info.return_type.?;
+            const result = if (@typeInfo(R) == .error_union)
+                @call(.auto, m, call_args) catch |err| {
+                    out.* = jsRaise(env, @errorName(err), msg_buf[0..msg_len]);
+                    return true;
+                }
+            else
+                @call(.auto, m, call_args);
+            if (jsDirect(result)) {
+                out.* = jsBuild(env, result);
+                return true;
+            }
+            var w: Writer.Allocating = .init(arena);
+            encode(&w.writer, result) catch {
+                out.* = jsNoMemory(env);
+                return true;
+            };
+            out.* = jsCall(env, jsRef(env, jsHost(env).decode), &.{jsString(env, w.written())});
+            return true;
         }
     };
 }
@@ -1570,8 +1850,8 @@ fn JsBatchEntries(comptime D: type) type {
 pub fn exportNapi(comptime D: type) void {
     const S = struct {
         fn init(env: napi_env, info: napi_callback_info) callconv(.c) napi_value {
-            var argv: [3]napi_value = @splat(null);
-            var argc: usize = 3;
+            var argv: [5]napi_value = @splat(null);
+            var argc: usize = 5;
             _ = napi_get_cb_info(env, info, &argc, &argv, null, null);
             if (argc < 3) return null;
             var old: ?*anyopaque = null;
@@ -1586,15 +1866,50 @@ pub fn exportNapi(comptime D: type) void {
                 break :blk n;
             };
             // A second init (the wrapper loaded again) replaces the functions.
-            inline for (.{ &h.json_path, &h.raise, &h.decode }) |r| if (r.*) |x| {
+            inline for (.{ &h.json_path, &h.raise, &h.decode, &h.encode, &h.result }) |r| if (r.*) |x| {
                 _ = napi_delete_reference(env, x);
                 r.* = null;
             };
             _ = napi_create_reference(env, argv[0], 1, &h.json_path);
             _ = napi_create_reference(env, argv[1], 1, &h.raise);
             _ = napi_create_reference(env, argv[2], 1, &h.decode);
+            if (argc >= 5) {
+                _ = napi_create_reference(env, argv[3], 1, &h.encode);
+                _ = napi_create_reference(env, argv[4], 1, &h.result);
+            }
             var obj: napi_value = null;
             _ = napi_create_object(env, &obj);
+            // __classes: {Class: {new(target, ...args), methods: {name: fn}}}.
+            // Objects live in the addon, tied to their JS object (napi_wrap).
+            if (argc >= 5) {
+                var classes: napi_value = null;
+                _ = napi_create_object(env, &classes);
+                inline for (D.functions, 0..) |n, k| {
+                    if (comptime !isFnDecl(D.PortType, n)) {
+                        const T = ClassOf(D, k);
+                        const E = JsObjEntries(D, k);
+                        var c: napi_value = null;
+                        _ = napi_create_object(env, &c);
+                        var nf: napi_value = null;
+                        _ = napi_create_function(env, "new", 3, &E.new, null, &nf);
+                        _ = napi_set_named_property(env, c, "new", nf);
+                        var ms: napi_value = null;
+                        _ = napi_create_object(env, &ms);
+                        inline for (@typeInfo(T).@"struct".decl_names) |dn| {
+                            if (comptime isMethod(T, @field(T, dn))) {
+                                var mf: napi_value = null;
+                                _ = napi_create_function(env, dn.ptr, dn.len, &JsMethodEntry(D, k, dn).call, null, &mf);
+                                const dz: [:0]const u8 = (dn ++ "\x00")[0..dn.len :0];
+                                _ = napi_set_named_property(env, ms, dz.ptr, mf);
+                            }
+                        }
+                        _ = napi_set_named_property(env, c, "methods", ms);
+                        const nz: [:0]const u8 = (n ++ "\x00")[0..n.len :0];
+                        _ = napi_set_named_property(env, classes, nz.ptr, c);
+                    }
+                }
+                _ = napi_set_named_property(env, obj, "__classes", classes);
+            }
             inline for (D.functions, 0..) |n, k| {
                 if (comptime isFnDecl(D.PortType, n) and jsNative(@field(D.PortType, n))) {
                     var fv: napi_value = null;
@@ -1696,6 +2011,7 @@ const PyApi = extern struct {
     cmethod_new: *const fn (*PyMethodDef, ?*PyObject, ?*PyObject, ?*PyObject) callconv(.c) ?*PyObject,
     save_thread: *const fn () callconv(.c) ?*anyopaque,
     restore_thread: *const fn (?*anyopaque) callconv(.c) void,
+    descr_new_method: *const fn (*PyObject, *PyMethodDef) callconv(.c) ?*PyObject,
     t_int: *PyObject,
     t_float: *PyObject,
     t_str: *PyObject,
@@ -1955,6 +2271,165 @@ fn PyEntry(comptime D: type, comptime k: usize) type {
             return pyEncode(result);
         }
     };
+}
+
+// ---- objects of ported classes
+
+/// Offset of the `_h` slot (the handle, a Python int) in the wrapper's
+/// class proxy instances; 0 until za_py_obj_init.
+var py_slot: usize = 0;
+
+/// The object box behind proxy instance `o`, or null when its slot holds
+/// no live handle (never set, or freed).
+fn pyBox(o: *PyObject) ?*ObjBox {
+    if (py_slot == 0) return null;
+    const v = @as(*const ?*PyObject, @ptrFromInt(@intFromPtr(o) + py_slot)).* orelse return null;
+    if (pyType(v) != py.t_int) return null;
+    var ovf: c_int = 0;
+    const h = py.long_as_ll(v, &ovf);
+    if (ovf != 0 or h <= 0) return null;
+    return @ptrFromInt(@as(usize, @intCast(h)));
+}
+
+/// A call the native entry does not take: ctx[0] (the JSON-path method)
+/// gets it with `me` first, keywords and all, and answers as before.
+fn pyFallbackSelf(ctx: *PyObject, me: *PyObject, args: [*]const *PyObject, nargs: isize, kwnames: ?*PyObject) ?*PyObject {
+    const json_path = py.tuple_get(ctx, 0) orelse return null;
+    const nkw: usize = if (kwnames) |kn| @intCast(py.tuple_size(kn)) else 0;
+    const total = @as(usize, @intCast(nargs)) + nkw;
+    var buf: [33]*PyObject = undefined;
+    const all = if (total + 1 <= buf.len) buf[0 .. total + 1] else allocator.alloc(*PyObject, total + 1) catch return py.err_no_memory();
+    defer if (all.ptr != &buf) allocator.free(all);
+    all[0] = me;
+    @memcpy(all[1..], args[0..total]);
+    return py.vectorcall(json_path, all.ptr, @as(usize, @intCast(nargs)) + 1, kwnames);
+}
+
+/// Same as pyFallback, with keywords passed on.
+fn pyFallbackKw(ctx: *PyObject, args: [*]const *PyObject, nargs: isize, kwnames: ?*PyObject) ?*PyObject {
+    const json_path = py.tuple_get(ctx, 0) orelse return null;
+    return py.vectorcall(json_path, args, @intCast(nargs), kwnames);
+}
+
+/// The native constructor of class `k`: init's arguments in, the handle
+/// (a Python int) out. `self` is (JSON-path constructor, raise_error).
+fn PyNewEntry(comptime D: type, comptime k: usize) type {
+    return struct {
+        const T = ClassOf(D, k);
+        const f = T.init;
+        var def: PyMethodDef = .{ .name = "__za_new", .meth = @ptrCast(&call), .flags = METH_FASTCALL | METH_KEYWORDS, .doc = null };
+
+        fn call(self: ?*PyObject, args: [*]const *PyObject, nargs: isize, kwnames: ?*PyObject) callconv(.c) ?*PyObject {
+            const me = self orelse return null;
+            const info = @typeInfo(@TypeOf(f)).@"fn";
+            const first = comptime firstArg(f, 0);
+            if (kwnames != null or nargs != info.param_types.len - first) return pyFallbackKw(me, args, nargs, kwnames);
+            const s = scratchState();
+            s.reset();
+            const arena = s.arena.allocator();
+            if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
+            const box = newBox(T, k) catch return py.err_no_memory();
+            var call_args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
+            inline for (info.param_types, 0..) |p, i| {
+                if (i < first) {
+                    call_args[i] = box.arena.allocator();
+                } else {
+                    call_args[i] = pyDecode(p.?, arena, args[i - first]) catch |e| {
+                        dropBox(box);
+                        return switch (e) {
+                            error.Unsupported => pyFallbackKw(me, args, nargs, null),
+                            error.OutOfMemory => py.err_no_memory(),
+                        };
+                    };
+                }
+            }
+            msg_len = 0;
+            const ptr: *T = @ptrCast(@alignCast(box.ptr));
+            const R = info.return_type.?;
+            ptr.* = if (@typeInfo(R) == .error_union)
+                @call(.auto, f, call_args) catch |err| {
+                    dropBox(box);
+                    return pyRaise(me, @errorName(err), msg_buf[0..msg_len]);
+                }
+            else
+                @call(.auto, f, call_args);
+            _ = statAdd(&stats.calls, 1);
+            return py.long_from_ll(@intCast(@intFromPtr(box)));
+        }
+    };
+}
+
+/// Method `dn` of class `k` as a method descriptor of the proxy class:
+/// CPython passes the instance as `self`, and the handle comes from its
+/// slot. `ctx` is (JSON-path method, raise_error).
+fn PyMethodEntry(comptime D: type, comptime k: usize, comptime dn: []const u8) type {
+    return struct {
+        const T = ClassOf(D, k);
+        const m = @field(T, dn);
+        const name_z: [:0]const u8 = (dn ++ "\x00")[0..dn.len :0];
+        var def: PyMethodDef = .{ .name = name_z.ptr, .meth = @ptrCast(&call), .flags = METH_FASTCALL | METH_KEYWORDS, .doc = null };
+        var ctx: ?*PyObject = null;
+
+        fn call(self: ?*PyObject, args: [*]const *PyObject, nargs: isize, kwnames: ?*PyObject) callconv(.c) ?*PyObject {
+            const me = self orelse return null;
+            const c = ctx orelse return null;
+            const info = @typeInfo(@TypeOf(m)).@"fn";
+            const first = comptime firstArg(m, 1);
+            if (kwnames != null or nargs != info.param_types.len - first) return pyFallbackSelf(c, me, args, nargs, kwnames);
+            const box = pyBox(me) orelse return pyFallbackSelf(c, me, args, nargs, null);
+            if (box.class_id != k) return pyFallbackSelf(c, me, args, nargs, null);
+            const s = scratchState();
+            s.reset();
+            const arena = s.arena.allocator();
+            var call_args: std.meta.ArgsTuple(@TypeOf(m)) = undefined;
+            call_args[0] = @ptrCast(@alignCast(box.ptr));
+            inline for (info.param_types[1..], 1..) |p, i| {
+                if (i < first) {
+                    call_args[i] = arena;
+                } else {
+                    call_args[i] = pyDecode(p.?, arena, args[i - first]) catch |e| switch (e) {
+                        error.Unsupported => return pyFallbackSelf(c, me, args, nargs, null),
+                        error.OutOfMemory => return py.err_no_memory(),
+                    };
+                }
+            }
+            _ = statAdd(&stats.calls, 1);
+            if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
+            msg_len = 0;
+            const R = info.return_type.?;
+            const result = if (@typeInfo(R) == .error_union)
+                @call(.auto, m, call_args) catch |err| return pyRaise(c, @errorName(err), msg_buf[0..msg_len])
+            else
+                @call(.auto, m, call_args);
+            return pyEncode(result);
+        }
+    };
+}
+
+/// __del__ of the proxy classes: frees the object and sets the slot to 0,
+/// so a second call (an explicit __del__, then the collector's) does nothing.
+const PyFreeEntry = struct {
+    var def: PyMethodDef = .{ .name = "__del__", .meth = @ptrCast(&call), .flags = METH_FASTCALL | METH_KEYWORDS, .doc = null };
+
+    fn call(self: ?*PyObject, _: [*]const *PyObject, _: isize, _: ?*PyObject) callconv(.c) ?*PyObject {
+        const me = self orelse return null;
+        if (pyBox(me)) |box| {
+            const zero = py.long_from_ll(0) orelse return null;
+            const sp: *?*PyObject = @ptrFromInt(@intFromPtr(me) + py_slot);
+            const old = sp.*;
+            sp.* = zero;
+            if (old) |o| py.decref(o);
+            box.free(box);
+        }
+        return pyNone();
+    }
+};
+
+/// True when method `dn` of T takes the native path: Python arguments and
+/// result it converts itself.
+fn pyMethodNative(comptime T: type, comptime dn: []const u8) bool {
+    const m = @field(T, dn);
+    return isMethod(T, m) and argsOk(m, 1, pyArgOk) and retOk(m, pyRetOk);
 }
 
 /// Native batch: items decoded once into the batched parameter's Zig type
@@ -2331,6 +2806,60 @@ fn exportPython(comptime D: type) void {
             return pyNone();
         }
     };
+    const O = struct {
+        /// Sets the offset of the proxies' `_h` slot. Returns 1.
+        fn init(slot: usize) callconv(.c) u32 {
+            py_slot = slot;
+            return 1;
+        }
+        /// The native constructor of class `id` (`ctx` as PyNewEntry), or
+        /// None when init's arguments keep the JSON path.
+        fn new(id: u32, ctx: *PyObject) callconv(.c) ?*PyObject {
+            if (!py_ready) return null;
+            inline for (D.functions, 0..) |n, k| {
+                if (comptime !isFnDecl(D.PortType, n)) if (k == id) {
+                    const T = ClassOf(D, k);
+                    if (comptime !@hasDecl(T, "init")) return pyNone();
+                    if (comptime !argsOk(T.init, 0, pyArgOk)) return pyNone();
+                    return py.cmethod_new(&PyNewEntry(D, k).def, ctx, null, null);
+                };
+            }
+            return pyNone();
+        }
+        /// A method descriptor of `cls` for method `name` of class `id`,
+        /// or None when it keeps the JSON path. `ctx` (JSON-path method,
+        /// raise_error) serves every proxy class of that class.
+        fn method(id: u32, np: [*]const u8, nl: u32, cls: *PyObject, ctx: *PyObject) callconv(.c) ?*PyObject {
+            if (!py_ready) return null;
+            const name = np[0..nl];
+            inline for (D.functions, 0..) |n, k| {
+                if (comptime !isFnDecl(D.PortType, n)) if (k == id) {
+                    const T = ClassOf(D, k);
+                    inline for (@typeInfo(T).@"struct".decl_names) |dn| {
+                        if (comptime pyMethodNative(T, dn)) if (std.mem.eql(u8, dn, name)) {
+                            const E = PyMethodEntry(D, k, dn);
+                            py.incref(ctx);
+                            if (E.ctx) |old| py.decref(old);
+                            E.ctx = ctx;
+                            return py.descr_new_method(cls, &E.def);
+                        };
+                    }
+                    return pyNone();
+                };
+            }
+            return pyNone();
+        }
+        /// The native __del__ descriptor of `cls`.
+        fn free(cls: *PyObject) callconv(.c) ?*PyObject {
+            if (!py_ready) return null;
+            if (py_slot == 0) return pyNone();
+            return py.descr_new_method(cls, &PyFreeEntry.def);
+        }
+    };
+    @export(&O.init, .{ .name = "za_py_obj_init" });
+    @export(&O.new, .{ .name = "za_py_obj_new" });
+    @export(&O.method, .{ .name = "za_py_method" });
+    @export(&O.free, .{ .name = "za_py_obj_free" });
     @export(&S.init, .{ .name = "za_py_init" });
     @export(&S.function, .{ .name = "za_py_function" });
     @export(&NB.new, .{ .name = "za_py_batch_new" });

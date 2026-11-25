@@ -65,7 +65,9 @@ safe way to switch it on, and a gate that says when the port is done.
 Every bridge sits on one C ABI that zart, the small runtime copied into each port, exports:
 `za_call_id`, `za_batch_*` and `za_stats`. Python also gets native entry points (`za_py_*`) that read CPython
 objects directly, with text borrowed and no JSON in between, and JS ports also build a Node-API addon that
-node calls directly (the wasm module stays the fallback and the browser build).
+node calls directly (the wasm module stays the fallback and the browser build). Objects of ported classes take the
+same native path in both: Python methods are method descriptors on the class, JS objects live in the addon (tied to
+their JS object with `napi_wrap`), so a method call costs 20–90 ns instead of 0.3–1.6 µs.
 
 ## Installation
 

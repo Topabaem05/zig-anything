@@ -55,6 +55,12 @@ _native = {}
 _native_batch = {}
 _py_batch_new = None
 _py_batch_free = None
+# Class proxies: (class, name, class index, JSON-path constructor, JSON-path
+# methods). Once the native entry points load, each gets native methods.
+_classes = []
+# Class index -> native constructor (za_py_obj_new), or None.
+_native_new = {}
+_native_classes = None
 # (namespace, name, function index, Python wrapper): where install() and this
 # module bound a ported function. The binding is the native function while
 # _fast[0], else the wrapper (modes old and shadow, kill switch).
@@ -154,6 +160,7 @@ def _load():
                 _load_native()
             except Exception:  # noqa: BLE001  (the JSON path still works)
                 _native.clear()
+                _native_new.clear()
         _fast[0] = _cfg["mode"] == "new" and not _cfg["off"]
         _rebind()
     return _lib
@@ -165,7 +172,7 @@ _PY_API = ("PyLong_AsLongLongAndOverflow", "PyLong_FromLongLong", "PyLong_FromUn
            "PyBytes_AsStringAndSize", "PyBytes_FromStringAndSize", "PyList_Size", "PyList_GetItem", "PyList_New",
            "PyList_SetItem", "PyTuple_Size", "PyTuple_GetItem", "PyTuple_New", "PyTuple_SetItem", "PyDict_New",
            "PyDict_SetItemString", "PyErr_Clear", "PyErr_NoMemory", "Py_IncRef", "Py_DecRef", "PyObject_Vectorcall",
-           "PyCMethod_New", "PyEval_SaveThread", "PyEval_RestoreThread")
+           "PyCMethod_New", "PyEval_SaveThread", "PyEval_RestoreThread", "PyDescr_NewMethod")
 
 
 def _type_offset():
@@ -221,6 +228,8 @@ def _load_native():
         nf = make(i, (_json_path(i), _raise_error, _wrappers[i]))
         if nf is not None:
             _native[i] = nf
+    if _classes and hasattr(plib, "za_py_method"):
+        _load_native_classes(plib)
     global _py_batch_new, _py_batch_free
     if BATCHES and hasattr(plib, "za_py_batch_new"):
         mk = plib.za_py_batch_function
@@ -235,6 +244,59 @@ def _load_native():
         _py_batch_free = _lib.za_py_batch_free
         _py_batch_free.argtypes = [c.c_size_t]
         _py_batch_free.restype = None
+
+
+def _slot_offset(cls):
+    """Byte offset of the `_h` slot in instances of a class proxy."""
+    c = _za_ctypes
+    o = object.__new__(cls)
+    mark = object()
+    o._h = mark
+    try:
+        for off in range(8, cls.__basicsize__, 8):
+            if c.c_void_p.from_address(id(o) + off).value == id(mark):
+                return off
+        return None
+    finally:
+        o._h = 0
+
+
+def _load_native_classes(plib):
+    """Native objects (za_py_obj_new, za_py_method, za_py_obj_free): the
+    constructor, the methods and __del__ convert Python objects directly.
+    Calls they cannot take go to the JSON-path methods, as before."""
+    c = _za_ctypes
+    off = _slot_offset(_classes[0][0])
+    if off is None:
+        return
+    plib.za_py_obj_init.argtypes = [c.c_size_t]
+    plib.za_py_obj_init.restype = c.c_uint32
+    plib.za_py_obj_new.argtypes = [c.c_uint32, c.py_object]
+    plib.za_py_obj_new.restype = c.py_object
+    plib.za_py_method.argtypes = [c.c_uint32, c.c_char_p, c.c_uint32, c.py_object, c.py_object]
+    plib.za_py_method.restype = c.py_object
+    plib.za_py_obj_free.argtypes = [c.py_object]
+    plib.za_py_obj_free.restype = c.py_object
+    plib.za_py_obj_init(off)
+    global _native_classes
+    _native_classes = plib
+    for entry in _classes:
+        _install_native(entry)
+
+
+def _install_native(entry):
+    cls, name, cid, json_new, json_methods = entry
+    plib = _native_classes
+    if cid not in _native_new:
+        _native_new[cid] = plib.za_py_obj_new(cid, (json_new, _raise_error))
+    for m, jm in json_methods.items():
+        mb = m.encode()
+        d = plib.za_py_method(cid, mb, len(mb), cls, (jm, _raise_error))
+        if d is not None:
+            setattr(cls, m, d)
+    d = plib.za_py_obj_free(cls)
+    if d is not None:
+        cls.__del__ = d
 
 
 def _batch_json_path(batch, *args):
@@ -579,6 +641,11 @@ def _class_proxy(name, original):
     bind = _binder(name, original)
 
     def new(cls, *args, **kwargs):
+        nn = _native_new.get(cid)
+        if nn is not None and _fast[0] and not kwargs and not kwonly and len(args) == n:
+            obj = object.__new__(cls)
+            obj._h = nn(*args)
+            return obj
         orig = original or _original(name)
         if _cfg["mode"] != "new" or _cfg["off"]:
             return orig(*args, **kwargs)
@@ -593,10 +660,14 @@ def _class_proxy(name, original):
             return orig(*args, **kwargs)
         if kwargs or kwonly or len(args) != n:
             args = bind(args, kwargs)
-        payload = _encode_args(args)
         obj = object.__new__(cls)
-        obj._h = int(_tagged(lambda b: lib.za_obj_new(cid, payload, len(payload), b[2], b[1])))
+        nn = _native_new.get(cid)
+        obj._h = nn(*args) if nn is not None else json_new(*args)
         return obj
+
+    def json_new(*args):
+        payload = _encode_args(args)
+        return int(_tagged(lambda b: _lib.za_obj_new(cid, payload, len(payload), b[2], b[1])))
 
     def free(self):
         h = getattr(self, "_h", 0)
@@ -605,6 +676,7 @@ def _class_proxy(name, original):
             _lib.za_obj_free(h)
 
     ns = {"__new__": new, "__del__": free, "__slots__": ("_h",), "__module__": __name__}
+    json_methods = {}
     for m in CLASSES[name]:
         mb = m.encode()
 
@@ -613,8 +685,13 @@ def _class_proxy(name, original):
             return _tagged(lambda b: _lib.za_obj_call(_za_ctypes.c_size_t(self._h), _m, len(_m), payload, len(payload), b[2], b[1]))
 
         method.__name__ = method.__qualname__ = m
-        ns[m] = method
-    return type(name, (), ns)
+        ns[m] = json_methods[m] = method
+    cls = type(name, (), ns)
+    entry = (cls, name, cid, json_new, json_methods)
+    _classes.append(entry)
+    if _native_classes is not None:
+        _install_native(entry)
+    return cls
 
 
 def _make(name, original):

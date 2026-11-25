@@ -203,14 +203,46 @@ cp "$ROOT/tests/fixtures/jsstacks/port.zig" zig/stacks/src/port.zig
 cat > t.mjs <<'JSEOF'
 import { Stack, half } from "./stacks.ts";
 const s = new Stack(2);
-if (s.push("a") !== 1 || s.push("b") !== 2 || s.peek() !== "b" || s.__zaH === undefined) throw new Error("state");
+if (s.push("a") !== 1 || s.push("b") !== 2 || s.peek() !== "b") throw new Error("state");
 let name = "";
 try { s.push("c"); } catch (e) { name = e.name; }
 if (name !== "RangeError") throw new Error("full: " + name);
 if (s.pop() !== "b" || s.pop() !== "a" || s.pop() !== null || half(3) !== 1.5) throw new Error("pops");
+// Calls the addon's objects send to the JSON path (in the addon): the same
+// answers as the wasm objects (ZIG_ANYTHING_NAPI=0 below).
+const t = new Stack(3);
+for (const f of [() => t.push(5), () => t.push("a", "b"), () => t.push(), () => t.push("\ud800"), () => t.push(null),
+                 () => t.size(), () => t.pop(), () => t.pop(), () => new Stack(0), () => new Stack("x"), () => new Stack(),
+                 () => new Stack(2, 3).push("y")]) {
+  try { console.log("ok", JSON.stringify(f())); } catch (e) { console.log(e.name, e.message); }
+}
 console.log("Stack objects in the port behave like the original");
 JSEOF
-node t.mjs
+node t.mjs > obj_on.txt
+ZIG_ANYTHING_NAPI=0 node t.mjs > obj_off.txt
+cat obj_on.txt
+cmp obj_on.txt obj_off.txt
+cat > gc.mjs <<'JSEOF'
+import { Stack } from "./stacks.ts";
+import { Worker, isMainThread, parentPort } from "node:worker_threads";
+const big = "x".repeat(10000);
+const churn = (n) => { for (let i = 0; i < n; i++) new Stack(4).push(big); };
+const settle = async () => { globalThis.gc(); await new Promise((r) => setTimeout(r, 30)); globalThis.gc(); };
+if (isMainThread) {
+  churn(20000); await settle();
+  const r0 = process.memoryUsage().rss;
+  for (let k = 0; k < 10; k++) { churn(20000); await settle(); }
+  const grew = (process.memoryUsage().rss - r0) / 1048576;
+  if (grew > 64) throw new Error("objects not freed: rss +" + grew.toFixed(0) + " MiB");
+  const w = new Worker(new URL(import.meta.url));
+  w.on("message", (m) => { if (m !== "2,b,a") throw new Error("worker: " + m); console.log("objects freed when collected; worker objects OK"); });
+  await new Promise((r) => w.on("exit", r));
+} else {
+  const s = new Stack(3); s.push("a"); s.push("b");
+  parentPort.postMessage([s.size(), s.pop(), s.peek()].join(","));
+}
+JSEOF
+node --expose-gc gc.mjs
 "$ZA" disable stacks >/dev/null
 cd "$WORK"
 echo "e2e unit js OK"

@@ -426,3 +426,25 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   unit's build.zig: the host's with the package's CPU model (baseline by default), the others for baseline. The wrapper loads the one for `process.platform`-`process.arch`
   and otherwise runs the wasm module. Windows is refused: its addons link against `node.lib`. A build.zig from before
   these options packages no addon and says to run `refresh`.
+
+## Native method calls for objects (2026-11-26)
+
+* **O1. Python: each method of a ported class whose arguments and result the native entry converts becomes a
+  method descriptor (`PyDescr_NewMethod`, stable ABI) on the proxy class.** CPython passes the instance as `self`; the
+  handle comes from its `_h` slot, whose offset the wrapper finds once by writing a marker object. The constructor
+  (`za_py_obj_new`) and `__del__` (`za_py_obj_free`, which sets the slot to 0 so a second call does nothing) are native
+  too. Keywords, another argument count or an argument the entry cannot convert exactly go to the old JSON-path
+  method, so answers and errors stay the same; the e2e check runs one script both ways and compares. M5 Pro:
+  `size()` 1,062 → 20 ns, `push("ab")` 1,563 → 40 ns, construction and free 1,430 → 221 ns (the original class: 25,
+  49 and 175 ns).
+* **O2. JS: with the Node-API addon, objects live in the addon, not in the wasm module.** The constructor ties the
+  object to its JS object (`napi_wrap`), whose finalizer frees it when collected; the prototype's methods are the
+  addon's functions (with a forwarder that drops extra arguments, as `fill` did), and they read the object with
+  `napi_unwrap`. A call the addon does not convert takes the JSON path inside the addon (the object lives there),
+  through two new wrapper functions given to `init`: `encode` (argument array → JSON) and `result` ({"ok"}/{"err"} →
+  value or throw). An addon without `__classes`, or `ZIG_ANYTHING_NAPI=0`, keeps the wasm objects; the e2e check
+  compares the two. M5 Pro: `size()` 268 → 44 ns, `push("ab")` 472 → 86 ns, construction 633 → 356 ns. V8 inlines the
+  original's methods (about 1 ns), so only methods that do more work than a call get faster.
+* **O3. Method arguments are not packed into Float64Arrays** (unlike functions, N2): a caller's own typed array
+  would then cross differently from the JSON path. A `number[]` argument is read element by element.
+
