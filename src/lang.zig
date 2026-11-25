@@ -322,6 +322,9 @@ pub fn writeWrapperWith(arena: Allocator, io: Io, env: *const std.process.Enviro
     const cwd = Io.Dir.cwd();
     if (std.fs.path.dirname(u.wrapper)) |d| try cwd.createDirPath(io, d);
     const lib_dir = lib_dir_override orelse try std.fs.path.join(arena, &.{ u.port_dir, "zig-out", if (l == .js) "bin" else "lib" });
+    // JS: the Node-API addon. A package keeps one per platform in
+    // napi/<platform>-<arch>/ next to the wasm module (package --napi).
+    const napi_dir = if (lib_dir_override) |d| try std.fs.path.join(arena, &.{ d, "napi" }) else try std.fs.path.join(arena, &.{ u.port_dir, "zig-out", "lib" });
     const pairs = [_][2][]const u8{
         .{ "__UNITENV__", try upperName(arena, u.name) },
         .{ "__UNIT__", u.name },
@@ -339,6 +342,8 @@ pub fn writeWrapperWith(arena: Allocator, io: Io, env: *const std.process.Enviro
         .{ "__LIB_DIR_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, lib_dir)) },
         .{ "__LIB_BASE__", u.lib_base },
         .{ "__MODULE__", u.module orelse u.name },
+        .{ "__NAPI_DIR_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, napi_dir)) },
+        .{ "__NAPI_PER_PLATFORM__", if (lib_dir_override != null) "true" else "false" },
     };
     const text: []const u8 = switch (l) {
         .python => try std.mem.concat(arena, u8, &.{ python_codec, try replaceAll(arena, python_wrapper, &pairs) }),

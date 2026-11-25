@@ -27,7 +27,7 @@ pub const Tool = struct {
 };
 
 const unit_p: Param = .{ .name = "unit", .kind = .string, .required = true, .positional = true, .desc = "Unit name (or path to its unit.json)." };
-const batch_p: Param = .{ .name = "batch", .kind = .string, .desc = "FUNCTION:PARAMETER (Python, JS, Ruby): add a batch class, e.g. SlugBatch(items).run(...), that keeps the items in Zig and runs the function over all of them per call, on all cores (JS: one thread; Python also has run_array for number results). Replaces the unit's batches." };
+const batch_p: Param = .{ .name = "batch", .kind = .string, .desc = "FUNCTION:PARAMETER (Python, JS, Ruby): add a batch class, e.g. SlugBatch(items).run(...), that keeps the items in Zig and runs the function over all of them per call, on all cores (JS through the Node-API addon; on wasm one thread). Python run_array and JS runArray return number results as one array. Replaces the unit's batches." };
 const source_p: Param = .{ .name = "source", .kind = .string, .required = true, .positional = true, .desc = "Source file of the original (.py, .c, .js/.ts, .go, .rb, .java, .kt, .php, .cs, .ps1/.psm1)." };
 const lang_p: Param = .{ .name = "lang", .kind = .string, .desc = "Language when the extension does not tell: python, c, js, go, ruby, java, kotlin, php." };
 const fn_p: Param = .{ .name = "fn", .kind = .strings, .desc = "Only these functions (default: every portable one)." };
@@ -105,12 +105,13 @@ pub const all = [_]Tool{
         .{ .name = "dry_run", .kind = .boolean, .desc = "Print what would be removed and its size." },
     } },
     .{ .name = "report", .cli = &.{"report"}, .desc = "Write REPORT.md and card.svg from the last diff, gate and bench.", .params = &.{ unit_p, .{ .name = "out", .kind = .string, .desc = "Output folder (default zig-anything/units/<unit>/report)." } } },
-    .{ .name = "package", .cli = &.{"package"}, .desc = "Make an installable Python (pyproject) or npm package of a verified port: wrapper, built library, and for Python the original as the fallback.", .params = &.{
+    .{ .name = "package", .cli = &.{"package"}, .desc = "Make an installable Python (pyproject) or npm package of a verified port: wrapper, built library (npm: the wasm module and Node-API addons), and for Python the original as the fallback.", .params = &.{
         unit_p,
         .{ .name = "out", .kind = .string, .desc = "Output folder (default dist/<unit>-zig)." },
         .{ .name = "name", .kind = .string, .desc = "Package name (default <unit>-zig)." },
         .{ .name = "version", .kind = .string, .desc = "Package version (default 0.1.0)." },
         .{ .name = "cpu", .kind = .string, .desc = "CPU model for the library (default: unit.json cpu, else baseline so it runs on any CPU of the arch)." },
+        .{ .name = "napi", .kind = .string, .desc = "JS: Node-API addons to include, in napi/<platform>-<arch>/: host (default), all, none, or a comma list of darwin-arm64, darwin-x64, linux-x64, linux-arm64 (cross-built). Other platforms use the wasm module." },
         .{ .name = "force", .kind = .boolean, .desc = "Package even without a passing diff." },
         .{ .name = "dry_run", .kind = .boolean, .desc = "List the files the package would have; write and build nothing." },
     } },

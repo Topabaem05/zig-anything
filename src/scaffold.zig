@@ -76,9 +76,14 @@ pub fn buildZig(arena: Allocator, u: unit_mod.Unit, target: Target) ![]u8 {
         \\    lib.rdynamic = true;
         \\    b.installArtifact(lib);
         \\
-        \\    // Node-API addon for the host: the wrapper calls it directly when it
-        \\    // loads (node resolves the napi_* symbols), else the wasm module.
-        \\    const napi_mod = b.createModule(.{ .root_source_file = b.path("src/napi.zig"), .target = b.graph.host, .optimize = optimize, .link_libc = true });
+        \\    // Node-API addon (for the host unless -Dnapi-target says otherwise):
+        \\    // the wrapper calls it directly when it loads (node resolves the
+        \\    // napi_* symbols), else the wasm module.
+        \\    const napi_query = std.Target.Query.parse(.{
+        \\        .arch_os_abi = b.option([]const u8, "napi-target", "Node-API addon target (default: native)") orelse "native",
+        \\        .cpu_features = b.option([]const u8, "napi-cpu", "Node-API addon CPU (default: native for the host, baseline otherwise)"),
+        \\    }) catch @panic("bad -Dnapi-target or -Dnapi-cpu");
+        \\    const napi_mod = b.createModule(.{ .root_source_file = b.path("src/napi.zig"), .target = b.resolveTargetQuery(napi_query), .optimize = optimize, .link_libc = true });
         \\    const napi = b.addLibrary(.{ .name = "__LIB___napi", .linkage = .dynamic, .root_module = napi_mod });
         \\    napi.linker_allow_shlib_undefined = true;
         \\    b.installArtifact(napi);

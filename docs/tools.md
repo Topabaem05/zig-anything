@@ -30,7 +30,7 @@ Create a unit: zig-anything/units/<unit>/unit.json, the Zig port project zig/<un
 | `lang` | string |  | Language when the extension does not tell: python, c, js, go, ruby, java, kotlin, php. |
 | `name` | string |  | Unit name (default: file stem). |
 | `force` | boolean |  | Regenerate the generated files; port.zig is kept. |
-| `batch` | string |  | FUNCTION:PARAMETER (Python, JS, Ruby): add a batch class, e.g. SlugBatch(items).run(...), that keeps the items in Zig and runs the function over all of them per call, on all cores (JS: one thread; Python also has run_array for number results). Replaces the unit's batches. |
+| `batch` | string |  | FUNCTION:PARAMETER (Python, JS, Ruby): add a batch class, e.g. SlugBatch(items).run(...), that keeps the items in Zig and runs the function over all of them per call, on all cores (JS through the Node-API addon; on wasm one thread). Python run_array and JS runArray return number results as one array. Replaces the unit's batches. |
 | `keep` | string[] |  | Functions to leave in the original language: NAME or "NAME: reason" (saved in unit.json as kept). |
 | `as_json` | string[] |  | TS type parameters to bridge as JSON values (zart.Value), e.g. T, when the app only fills them with data; other generic functions are kept in JS. |
 
@@ -43,7 +43,7 @@ Regenerate bridge.zig, zart.zig and the wrapper from unit.json (port.zig untouch
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `unit` | string | yes | Unit name (or path to its unit.json). |
-| `batch` | string |  | FUNCTION:PARAMETER (Python, JS, Ruby): add a batch class, e.g. SlugBatch(items).run(...), that keeps the items in Zig and runs the function over all of them per call, on all cores (JS: one thread; Python also has run_array for number results). Replaces the unit's batches. |
+| `batch` | string |  | FUNCTION:PARAMETER (Python, JS, Ruby): add a batch class, e.g. SlugBatch(items).run(...), that keeps the items in Zig and runs the function over all of them per call, on all cores (JS through the Node-API addon; on wasm one thread). Python run_array and JS runArray return number results as one array. Replaces the unit's batches. |
 
 ## `record`
 
@@ -193,9 +193,9 @@ Write REPORT.md and card.svg from the last diff, gate and bench.
 
 ## `package`
 
-CLI: `zig-anything package <unit> [--out …] [--name …] [--version …] [--cpu …] [--force] [--dry-run]`
+CLI: `zig-anything package <unit> [--out …] [--name …] [--version …] [--cpu …] [--napi …] [--force] [--dry-run]`
 
-Make an installable Python (pyproject) or npm package of a verified port: wrapper, built library, and for Python the original as the fallback.
+Make an installable Python (pyproject) or npm package of a verified port: wrapper, built library (npm: the wasm module and Node-API addons), and for Python the original as the fallback.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -204,6 +204,7 @@ Make an installable Python (pyproject) or npm package of a verified port: wrappe
 | `name` | string |  | Package name (default <unit>-zig). |
 | `version` | string |  | Package version (default 0.1.0). |
 | `cpu` | string |  | CPU model for the library (default: unit.json cpu, else baseline so it runs on any CPU of the arch). |
+| `napi` | string |  | JS: Node-API addons to include, in napi/<platform>-<arch>/: host (default), all, none, or a comma list of darwin-arm64, darwin-x64, linux-x64, linux-arm64 (cross-built). Other platforms use the wasm module. |
 | `force` | boolean |  | Package even without a passing diff. |
 | `dry_run` | boolean |  | List the files the package would have; write and build nothing. |
 

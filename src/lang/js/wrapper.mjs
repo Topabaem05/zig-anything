@@ -87,6 +87,10 @@ export function __zaPin(on) {
 // its functions read JS values directly. Arguments it cannot convert as the
 // JSON path would go to the wasm module. ZIG_ANYTHING_NAPI=0 turns it off.
 let napi = null;
+const NAPI_DIR = new URL(__NAPI_DIR_REL__ + "/", import.meta.url);
+// A package keeps an addon per platform (napi/<platform>-<arch>/); where
+// none matches, the wasm module runs.
+const NAPI_PER_PLATFORM = __NAPI_PER_PLATFORM__;
 function loadNapi() {
   if (napi !== null) return napi;
   napi = false;
@@ -95,18 +99,79 @@ function loadNapi() {
   try {
     const plat = process.platform;
     const file = (plat === "win32" ? "" : "lib") + "__LIB_BASE___napi" + (plat === "darwin" ? ".dylib" : plat === "win32" ? ".dll" : ".so");
-    const path = env.ZIG_ANYTHING_NAPI___UNITENV__ || decodeURIComponent(new URL("../lib/" + file, LIB_DIR).pathname);
+    const rel = NAPI_PER_PLATFORM ? plat + "-" + process.arch + "/" + file : file;
+    const path = env.ZIG_ANYTHING_NAPI___UNITENV__ || decodeURIComponent(new URL(rel, NAPI_DIR).pathname);
     const m = { exports: {} };
     process.dlopen(m, path);
     napi = m.exports.init(
-      (name, args) => wasmCallPort(name, args),
+      (name, args) => wasmCallPort(name, unpackArgs(napi.__pack[name], args)),
       (type, message) => { throw makeError(type, message); },
       (json) => __zaDec(JSON.parse(json)),
     );
+    if (!napi.__pack) napi.__pack = {}; // an addon from an older zart
   } catch {
     napi = false;
   }
   return napi;
+}
+
+// Number arrays cross to the addon as one Float64Array each (the addon's
+// __pack lists the parameters: 2 for number[], 1 for number), read in one
+// step instead of element by element. A parameter that is not a plain
+// array of numbers keeps the JSON path.
+function packNumbers(a) {
+  if (!Array.isArray(a)) return null;
+  const out = new Float64Array(a.length);
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    if (typeof x !== "number") return null; // holes too
+    out[i] = x;
+  }
+  return out;
+}
+
+// Batch items of number[]: all numbers in one array, and the offsets.
+function packLists(items) {
+  let total = 0;
+  for (const a of items) {
+    if (!Array.isArray(a)) return null;
+    total += a.length;
+  }
+  const data = new Float64Array(total), offs = new Float64Array(items.length + 1);
+  let k = 0;
+  for (let i = 0; i < items.length; i++) {
+    const a = items[i];
+    offs[i] = k;
+    for (let j = 0; j < a.length; j++) {
+      const x = a[j];
+      if (typeof x !== "number") return null;
+      data[k++] = x;
+    }
+  }
+  offs[items.length] = k;
+  return [data, offs];
+}
+
+// `args` with the number[] parameters packed (kinds: __pack of the
+// function, `skip` the batched position), or null for the JSON path.
+function packArgs(kinds, args, skip = -1) {
+  if (args.length !== kinds.length - (skip >= 0 ? 1 : 0)) return args;
+  let out = args;
+  for (let j = 0; j < kinds.length; j++) {
+    if (kinds[j] !== 2 || j === skip) continue;
+    const i = skip >= 0 && j > skip ? j - 1 : j;
+    const p = packNumbers(args[i]);
+    if (p === null) return null;
+    if (out === args) out = args.slice();
+    out[i] = p;
+  }
+  return out;
+}
+
+// The arguments as the caller gave them, for the JSON path.
+function unpackArgs(kinds, args) {
+  if (!kinds) return args;
+  return args.map((a, i) => (kinds[i] === 2 && a instanceof Float64Array ? Array.from(a) : a));
 }
 
 let statsPtr = 0;
@@ -273,7 +338,12 @@ export function __zaCallPort(name, args) {
   args = fill(name, args);
   const n = napi === null ? loadNapi() : napi;
   const nf = n && n[name];
-  if (nf) return nf(...args);
+  if (nf) {
+    const kinds = n.__pack[name];
+    if (!kinds) return nf(...args);
+    const a = packArgs(kinds, args);
+    if (a !== null) return nf(...a);
+  }
   return wasmCallPort(name, args);
 }
 
@@ -349,29 +419,58 @@ const batchRegistry = typeof FinalizationRegistry === "function" ? new Finalizat
 /** Keeps `items` in the Zig port. `run(...args)` calls the function over
  *  every item, with the item at the batched position and `args` around it,
  *  and returns the array of results; the first failing item throws its
- *  error, as a loop would. Without the port (mode old, kill switch, no
- *  module) it loops over the original when one was given. wasm runs on one
- *  thread; the win is crossing the bridge once per run instead of per item. */
+ *  error, as a loop would. `runArray(...args)` returns number results as a
+ *  Float64Array (BigInt64Array or BigUint64Array for integers past 2^53)
+ *  and throws a TypeError for other results.
+ *
+ *  With the Node-API addon, items the addon converts exactly (numbers,
+ *  bools, strings and arrays of them, for functions with number or bool
+ *  results) stay as native values and a run uses several threads:
+ *  `new XBatch(items, { threads })` sets how many (0, the default, picks
+ *  from the measured cost per item; 1 stays on the calling thread). Other
+ *  batches cross as JSON to the wasm module and run on one thread; the win
+ *  there is crossing the bridge once per run instead of per item. Without
+ *  the port (mode old, kill switch, no module) it loops over the original
+ *  when one was given. */
 class ZaBatch {
-  constructor(fn, param, items, original) {
+  constructor(fn, param, items, original, opts) {
     this.fn = fn;
     this.param = param;
     this.items = Array.from(items);
     this.original = original;
+    this.threads = threadsOption(opts);
     this.h = 0;
+    this.nh = null;
     if (original && (cfg.mode === "old" || cfg.off)) return;
+    const n = napi === null ? loadNapi() : napi;
+    if (n && typeof n.__batchNew === "function") {
+      this.kinds = n.__pack[fn];
+      const kind = this.kinds ? this.kinds[param] : 0;
+      const p = kind === 1 ? [packNumbers(this.items), null] : kind === 2 ? packLists(this.items) : null;
+      const h = p && p[0] ? n.__batchNew(FIDS.get(fn), param, this.items, p[0], p[1]) : n.__batchNew(FIDS.get(fn), param, this.items);
+      if (h !== undefined) {
+        this.n = n;
+        this.nh = h;
+        return;
+      }
+    }
+    this.wasmNew();
+  }
+
+  // The wasm batch: for items or arguments the addon leaves to JSON.
+  wasmNew() {
     let x;
     try {
       x = load();
       if (typeof x.za_batch_new !== "function" || !fastState(x).ok) throw new Error("zig-anything: the module has no batch entry points (rebuild it)");
     } catch (e) {
-      if (!original || cfg.strict) throw e;
-      log(cfg.fallbackLog, UNIT + "." + fn + " batch load: " + e.message);
+      if (!this.original || cfg.strict) throw e;
+      log(cfg.fallbackLog, UNIT + "." + this.fn + " batch load: " + e.message);
       return;
     }
     const bytes = enc.encode("[" + this.items.map(__zaDumps).join(",") + "]");
     const p = put(x, bytes);
-    this.h = x.za_batch_new(FIDS.get(fn), param, p, bytes.length);
+    this.h = x.za_batch_new(FIDS.get(this.fn), this.param, p, bytes.length);
     x.za_free(p, Math.max(1, bytes.length));
     if (!this.h) throw new RangeError("zig-anything: za_batch_new failed");
     this.x = x;
@@ -382,7 +481,20 @@ class ZaBatch {
     return this.items.length;
   }
 
+  // The addon's typed array of results, or undefined (arguments it leaves
+  // to JSON: the wasm batch runs them).
+  native(args) {
+    const a = this.kinds ? packArgs(this.kinds, args, this.param) : args;
+    const r = a === null ? undefined : this.n.__batchRun(this.nh, this.threads, ...a);
+    if (r === undefined && !this.h) this.wasmNew();
+    return r;
+  }
+
   run(...args) {
+    if (this.nh) {
+      const r = this.native(args);
+      if (r !== undefined) return plainResults(r);
+    }
     if (!this.h) {
       const p = this.param, before = args.slice(0, p), after = args.slice(p);
       return this.items.map((it) => this.original(...before, it, ...after));
@@ -403,7 +515,22 @@ class ZaBatch {
     throw makeError(v.type, v.message);
   }
 
+  runArray(...args) {
+    if (this.nh) {
+      const r = this.native(args);
+      if (r !== undefined) {
+        if (r instanceof Uint8Array) throw new TypeError("zig-anything: runArray needs number results");
+        return r;
+      }
+    }
+    return numberArray(this.run(...args));
+  }
+
   close() {
+    if (this.nh) {
+      this.n.__batchFree(this.nh);
+      this.nh = null;
+    }
     if (this.h) {
       if (batchRegistry) batchRegistry.unregister(this);
       this.x.za_batch_free(this.h);
@@ -412,10 +539,49 @@ class ZaBatch {
   }
 }
 
+function threadsOption(opts) {
+  const t = typeof opts === "number" ? opts : opts && opts.threads !== undefined ? opts.threads : 0;
+  if (!Number.isInteger(t) || t < 0 || t > 0xffffffff) throw new RangeError("zig-anything: threads must be an integer >= 0");
+  return t;
+}
+
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+
+// The addon's typed array as run() returns it: what the JSON path gives.
+function plainResults(r) {
+  if (r instanceof Float64Array) {
+    const out = new Array(r.length);
+    for (let i = 0; i < r.length; i++) out[i] = r[i];
+    return out;
+  }
+  // Loops: 8x faster than Array.from here.
+  const out = new Array(r.length);
+  if (r instanceof Uint8Array) {
+    for (let i = 0; i < r.length; i++) out[i] = r[i] !== 0;
+  } else {
+    for (let i = 0; i < r.length; i++) {
+      const v = r[i];
+      out[i] = v <= MAX_SAFE && v >= -MAX_SAFE ? Number(v) : v;
+    }
+  }
+  return out;
+}
+
+// runArray of results that crossed as JSON (or of the original's loop).
+function numberArray(v) {
+  if (v.every((x) => typeof x === "number")) return Float64Array.from(v);
+  if (v.every((x) => typeof x === "bigint" || Number.isInteger(x))) {
+    const big = v.map((x) => BigInt(x));
+    if (big.every((x) => x >= -(2n ** 63n) && x < 2n ** 63n)) return BigInt64Array.from(big);
+    if (big.every((x) => x >= 0n && x < 2n ** 64n)) return BigUint64Array.from(big);
+  }
+  throw new TypeError("zig-anything: runArray needs number results");
+}
+
 function batchClass(clsName, fn, param, original) {
   const C = class extends ZaBatch {
-    constructor(items) {
-      super(fn, param, items, original);
+    constructor(items, opts) {
+      super(fn, param, items, original, opts);
     }
   };
   Object.defineProperty(C, "name", { value: clsName });

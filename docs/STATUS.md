@@ -73,11 +73,15 @@ In every language, the suite checks that a mutation (one bug added on purpose) s
   16 MiB (16 MiB). Since 2026-11-25 batches claim guided chunks (DECISIONS T1): `MeanBatch` over 20,000 lists of
   1,000 floats on 15 threads 1.3 ms with even costs, 2.3 ms (static slices: 9.2 ms) when the last 10% cost 10 times
   more; `PageCountBatch` over 200,000 items runs in 2.0 ms. Batch threads are a parked pool (DECISIONS T4): 300 lists
-  on 15 threads 40 µs (threads started per run: 115 µs). The pool's Linux and Windows paths are only compiled here, not
-  run. Not measured: text-heavy functions, Linux, Windows,
+  on 15 threads 40 µs (threads started per run: 115 µs). On Linux (arm64 container, 4 CPUs) the pool ran the batch
+  checks, 3.6× on 4 threads, 300 runs without new threads; the Windows path is only compiled. Not measured: text-heavy functions, Linux, Windows,
   free-threaded CPython.
 * C: pointer+length buffers, output arguments and structs are not supported (reported as risks).
-* JS: Node also loads a Node-API addon of the port (about 29 ns per call, against 443 ns through wasm); the npm package and browsers use the wasm module. `export const` functions cannot be enabled.
+* JS: Node also loads a Node-API addon of the port (about 29 ns per call, against 443 ns through wasm), and batches
+  of number, bool and string items run there on several threads (DECISIONS N1–N5). npm packages carry addons for the
+  host or, with `--napi all`, macOS and Linux on arm64 and x64; Windows and browsers use the wasm module. The Linux
+  arm64 addon was loaded in a container with stub `napi_*` symbols, not run under node; linux-x64 and darwin-x64 are
+  only built. `export const` functions cannot be enabled.
 * Go float code: on arm64 (also ppc64, riscv64, s390x) Go fuses `x*y+z` into one FMA, and pure-Go
   `math` functions such as `Hypot` do too. A Zig port must use `@mulAdd` there to match to the last bit
   (see `tests/fixtures/gogeo/port.zig`); `diff` shows the 1-ulp mismatches if it does not.

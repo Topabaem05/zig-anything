@@ -748,6 +748,9 @@ pub fn buildPort(ctx: Ctx, u: Unit, l: Lang, optimize: []const u8) !bool {
     // host's, so it only applies to native libraries.
     if (u.cpu) |cpu| if (l.target() == .native) {
         try argv.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "-Dcpu={s}", .{cpu}));
+    } else if (try hasNapiOptions(ctx, u)) {
+        // The Node-API addon of a JS unit is a native library.
+        try argv.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "-Dnapi-cpu={s}", .{cpu}));
     };
     const r = exec.run(ctx.arena, ctx.io, ctx.env, .{ .argv = argv.items, .cwd = u.port_dir }) catch |e| switch (e) {
         error.CommandNotFound => {
@@ -767,6 +770,33 @@ pub fn buildPort(ctx: Ctx, u: Unit, l: Lang, optimize: []const u8) !bool {
     }
     if (l == .go) try @import("lang_go.zig").afterBuild(ctx, u);
     if (l.isJvm()) try @import("lang_java.zig").afterBuild(ctx, u);
+    return true;
+}
+
+/// The unit's build.zig takes -Dnapi-target and -Dnapi-cpu (scaffolds
+/// from before them do not, until `refresh`).
+pub fn hasNapiOptions(ctx: Ctx, u: Unit) !bool {
+    const bz = Io.Dir.cwd().readFileAlloc(ctx.io, try std.fs.path.join(ctx.arena, &.{ u.port_dir, "build.zig" }), ctx.arena, .limited(1 << 20)) catch return false;
+    return std.mem.indexOf(u8, bz, "\"napi-target\"") != null;
+}
+
+/// Builds the Node-API addon of a JS unit for `triple` (a zig target) into
+/// <port>/<prefix>/lib. Returns false (reported) when the build fails.
+pub fn buildNapi(ctx: Ctx, u: Unit, optimize: []const u8, triple: []const u8, cpu: []const u8, prefix: []const u8) !bool {
+    const argv = [_][]const u8{
+        zigExe(ctx.env),
+        "build",
+        try std.fmt.allocPrint(ctx.arena, "-Doptimize={s}", .{optimize}),
+        try std.fmt.allocPrint(ctx.arena, "-Dnapi-target={s}", .{triple}),
+        try std.fmt.allocPrint(ctx.arena, "-Dnapi-cpu={s}", .{cpu}),
+        "--prefix",
+        prefix,
+    };
+    const r = try exec.run(ctx.arena, ctx.io, ctx.env, .{ .argv = &argv, .cwd = u.port_dir });
+    if (!r.ok()) {
+        try ctx.err.print("error: zig build of the Node-API addon for {s} failed in {s}\n{s}\n", .{ triple, u.port_dir, r.stderr });
+        return false;
+    }
     return true;
 }
 

@@ -1055,6 +1055,17 @@ extern fn napi_create_function(env: napi_env, name: ?[*]const u8, len: usize, cb
 extern fn napi_call_function(env: napi_env, recv: napi_value, func: napi_value, argc: usize, argv: ?[*]const napi_value, result: *napi_value) c_int;
 extern fn napi_create_reference(env: napi_env, v: napi_value, count: u32, result: *napi_ref) c_int;
 extern fn napi_get_reference_value(env: napi_env, ref: napi_ref, result: *napi_value) c_int;
+const napi_finalize = *const fn (napi_env, ?*anyopaque, ?*anyopaque) callconv(.c) void;
+extern fn napi_create_external(env: napi_env, data: ?*anyopaque, finalize_cb: ?napi_finalize, hint: ?*anyopaque, result: *napi_value) c_int;
+extern fn napi_get_value_external(env: napi_env, v: napi_value, result: *?*anyopaque) c_int;
+extern fn napi_create_arraybuffer(env: napi_env, byte_length: usize, data: *?*anyopaque, result: *napi_value) c_int;
+extern fn napi_create_typedarray(env: napi_env, kind: c_int, length: usize, arraybuffer: napi_value, byte_offset: usize, result: *napi_value) c_int;
+extern fn napi_get_value_uint32(env: napi_env, v: napi_value, result: *u32) c_int;
+extern fn napi_set_instance_data(env: napi_env, data: ?*anyopaque, finalize_cb: ?napi_finalize, hint: ?*anyopaque) c_int;
+extern fn napi_get_instance_data(env: napi_env, data: *?*anyopaque) c_int;
+extern fn napi_delete_reference(env: napi_env, ref: napi_ref) c_int;
+extern fn napi_is_typedarray(env: napi_env, v: napi_value, result: *bool) c_int;
+extern fn napi_get_typedarray_info(env: napi_env, v: napi_value, kind: *c_int, length: *usize, data: *?*anyopaque, arraybuffer: ?*napi_value, byte_offset: ?*usize) c_int;
 
 const NAPI_UNDEFINED = 0;
 const NAPI_NULL = 1;
@@ -1062,11 +1073,28 @@ const NAPI_BOOLEAN = 2;
 const NAPI_NUMBER = 3;
 const NAPI_STRING = 4;
 
+const NAPI_UINT8_ARRAY = 1;
+const NAPI_FLOAT64_ARRAY = 8;
+const NAPI_BIGINT64_ARRAY = 9;
+const NAPI_BIGUINT64_ARRAY = 10;
+
 /// The wrapper's JS functions: the JSON path (name, args), the error
-/// raiser (name, message) and the codec decoder (json text).
-var js_json_path: napi_ref = null;
-var js_raise: napi_ref = null;
-var js_decode: napi_ref = null;
+/// raiser (name, message) and the codec decoder (json text). One set per
+/// environment (napi instance data): the main thread and every worker
+/// thread that loads the addon have their own.
+const JsHost = struct {
+    json_path: napi_ref = null,
+    raise: napi_ref = null,
+    decode: napi_ref = null,
+};
+
+const no_js_host: JsHost = .{};
+
+fn jsHost(env: napi_env) *const JsHost {
+    var p: ?*anyopaque = null;
+    _ = napi_get_instance_data(env, &p);
+    return if (p) |h| @ptrCast(@alignCast(h)) else &no_js_host;
+}
 
 /// Argument types the native entry converts exactly as the JSON path would.
 /// JS numbers always cross JSON in float form, so integer parameters
@@ -1140,6 +1168,41 @@ fn jsDecode(comptime T: type, env: napi_env, arena: Allocator, v: napi_value) Py
     }
 }
 
+/// How the wrapper packs a parameter of type T: 2 for a slice of f64 (one
+/// Float64Array instead of a JS array read element by element), 1 for an
+/// f64 (batch items only: one Float64Array for all of them), else 0.
+fn jsPackKind(comptime T: type) u8 {
+    if (T == f64) return 1;
+    return switch (@typeInfo(T)) {
+        .pointer => |p| if (p.size == .slice and p.child == f64) 2 else 0,
+        else => 0,
+    };
+}
+
+/// The elements of a Float64Array, or null for any other value.
+fn jsF64View(env: napi_env, v: napi_value) ?[]const f64 {
+    var is_ta = false;
+    if (napi_is_typedarray(env, v, &is_ta) != 0 or !is_ta) return null;
+    var kind: c_int = 0;
+    var len: usize = 0;
+    var data: ?*anyopaque = null;
+    if (napi_get_typedarray_info(env, v, &kind, &len, &data, null, null) != 0 or kind != NAPI_FLOAT64_ARRAY) return null;
+    if (len == 0) return &.{};
+    const p: [*]const f64 = @ptrCast(@alignCast(data.?));
+    return p[0..len];
+}
+
+/// A top-level argument: a slice of f64 may come packed as a Float64Array
+/// (the wrapper sends a user's own typed array to the JSON path, so only
+/// packed ones arrive here). A const slice reads the array in place; the
+/// call ends before the wrapper drops it.
+fn jsDecodeArg(comptime T: type, env: napi_env, arena: Allocator, v: napi_value) PyDecodeError!T {
+    if (comptime jsPackKind(T) == 2) if (jsF64View(env, v)) |xs| {
+        return if (comptime @typeInfo(T).pointer.attrs.@"const") xs else try arena.dupe(f64, xs);
+    };
+    return jsDecode(T, env, arena, v);
+}
+
 /// True when `value` can be built as a JS value directly with the result
 /// the JSON path's decoder would give (else the result crosses as JSON).
 fn jsDirect(value: anytype) bool {
@@ -1209,7 +1272,7 @@ fn jsFallback(env: napi_env, name: []const u8, argv: []const napi_value) napi_va
     var arr: napi_value = null;
     _ = napi_create_array_with_length(env, argv.len, &arr);
     for (argv, 0..) |x, i| _ = napi_set_element(env, arr, @intCast(i), x);
-    return jsCall(env, jsRef(env, js_json_path), &.{ jsString(env, name), arr });
+    return jsCall(env, jsRef(env, jsHost(env).json_path), &.{ jsString(env, name), arr });
 }
 
 fn NapiEntry(comptime D: type, comptime k: usize) type {
@@ -1233,7 +1296,7 @@ fn NapiEntry(comptime D: type, comptime k: usize) type {
                 if (takes_alloc and i == 0) {
                     call_args[0] = arena;
                 } else {
-                    call_args[i] = jsDecode(p.?, env, arena, argv[i - first]) catch return jsFallback(env, D.functions[k], given);
+                    call_args[i] = jsDecodeArg(p.?, env, arena, argv[i - first]) catch return jsFallback(env, D.functions[k], given);
                 }
             }
             _ = statAdd(&stats.calls, 1);
@@ -1243,7 +1306,7 @@ fn NapiEntry(comptime D: type, comptime k: usize) type {
             const result = if (@typeInfo(R) == .error_union)
                 @call(.auto, f, call_args) catch |err| {
                     const name = @errorName(err);
-                    return jsCall(env, jsRef(env, js_raise), &.{ jsString(env, name), jsString(env, msg_buf[0..msg_len]) });
+                    return jsRaise(env, name, msg_buf[0..msg_len]);
                 }
             else
                 @call(.auto, f, call_args);
@@ -1251,7 +1314,249 @@ fn NapiEntry(comptime D: type, comptime k: usize) type {
             // Big integers, bytes, tuples, structs: as JSON, through the codec.
             var out: Writer.Allocating = .init(arena);
             encode(&out.writer, result) catch return null;
-            return jsCall(env, jsRef(env, js_decode), &.{jsString(env, out.written())});
+            return jsCall(env, jsRef(env, jsHost(env).decode), &.{jsString(env, out.written())});
+        }
+    };
+}
+
+fn jsRaise(env: napi_env, name: []const u8, msg: []const u8) napi_value {
+    return jsCall(env, jsRef(env, jsHost(env).raise), &.{ jsString(env, name), jsString(env, msg) });
+}
+
+fn jsUndefined(env: napi_env) napi_value {
+    var r: napi_value = null;
+    _ = napi_get_undefined(env, &r);
+    return r;
+}
+
+fn jsNoMemory(env: napi_env) napi_value {
+    return jsRaise(env, "RangeError", "zig-anything: out of memory");
+}
+
+fn jsBatchOk(comptime f: anytype, comptime pi: usize) bool {
+    return jsNative(f) and batchOk(f, pi);
+}
+
+/// A typed array of n elements of `kind` (bytes `size` each) and its memory.
+fn jsTyped(env: napi_env, kind: c_int, comptime T: type, n: usize) ?struct { napi_value, []T } {
+    var data: ?*anyopaque = null;
+    var ab: napi_value = null;
+    if (napi_create_arraybuffer(env, @sizeOf(T) * n, &data, &ab) != 0) return null;
+    var ta: napi_value = null;
+    if (napi_create_typedarray(env, kind, n, ab, 0, &ta) != 0) return null;
+    const p: [*]T = if (n == 0) undefined else @ptrCast(@alignCast(data.?));
+    return .{ ta, p[0..n] };
+}
+
+/// Native batches for the Node-API addon: as PyBatch, with JS values.
+/// Results come back as one typed array (no number object per item): a
+/// Float64Array for floats and safe integers, a BigInt64Array or
+/// BigUint64Array for other integers and a Uint8Array for bools. The
+/// wrapper turns it into a plain array for run() and keeps it for
+/// runArray().
+fn JsBatch(comptime D: type, comptime k: usize, comptime pi: usize) type {
+    return struct {
+        const C = BatchCore(D, k, pi);
+        const R = C.R;
+
+        /// Decodes every item, or returns false (the wasm batch is used).
+        fn fill(st: *NativeBatch, env: napi_env, arr: napi_value) PyDecodeError!bool {
+            var is_arr = false;
+            if (napi_is_array(env, arr, &is_arr) != 0 or !is_arr) return false;
+            var n: u32 = 0;
+            _ = napi_get_array_length(env, arr, &n);
+            const ma = st.mem.allocator();
+            const items = try ma.alloc(C.Item, n);
+            for (items, 0..) |*x, i| {
+                var has = false;
+                _ = napi_has_element(env, arr, @intCast(i), &has);
+                if (!has) return false;
+                var e: napi_value = null;
+                _ = napi_get_element(env, arr, @intCast(i), &e);
+                x.* = jsDecode(C.Item, env, ma, e) catch |err| switch (err) {
+                    error.Unsupported => return false,
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
+            }
+            st.items = @ptrCast(items.ptr);
+            st.len = n;
+            return true;
+        }
+
+        /// Items packed by the wrapper (jsPackKind of Item): one
+        /// Float64Array of all numbers and, for slices, a Float64Array of
+        /// the n + 1 offsets of the items in it. Copied into st.mem.
+        fn fillPacked(st: *NativeBatch, env: napi_env, data_v: napi_value, offs_v: napi_value) Allocator.Error!bool {
+            const kind = comptime jsPackKind(C.Item);
+            if (kind == 0) return false;
+            const data = jsF64View(env, data_v) orelse return false;
+            const ma = st.mem.allocator();
+            if (kind == 1) {
+                const items = try ma.dupe(f64, data);
+                st.items = @ptrCast(items.ptr);
+                st.len = items.len;
+                return true;
+            }
+            const offs = jsF64View(env, offs_v) orelse return false;
+            if (offs.len == 0 or offs[0] != 0 or offs[offs.len - 1] != @as(f64, @floatFromInt(data.len))) return false;
+            const all = try ma.dupe(f64, data);
+            const items = try ma.alloc(C.Item, offs.len - 1);
+            for (items, 0..) |*x, i| {
+                const lo = offs[i];
+                const hi = offs[i + 1];
+                if (!(lo <= hi) or hi > @as(f64, @floatFromInt(all.len))) return false;
+                x.* = all[@intFromFloat(lo)..@intFromFloat(hi)];
+            }
+            st.items = @ptrCast(items.ptr);
+            st.len = items.len;
+            return true;
+        }
+
+        /// Returns undefined when an argument needs the wasm batch.
+        fn run(st: *NativeBatch, env: napi_env, args: []const napi_value, threads: u32) napi_value {
+            if (args.len != C.nparams - 1) return jsUndefined(env);
+            st.run_retain.reset(&st.run_mem);
+            const ra = st.run_mem.allocator();
+            var template: C.Args = undefined;
+            inline for (C.info.param_types, 0..) |p, j| {
+                if (C.takes_alloc and j == 0) continue;
+                if (j == C.first + pi) continue;
+                template[j] = jsDecodeArg(p.?, env, ra, args[C.argAt(j)]) catch |e| switch (e) {
+                    error.Unsupported => return jsUndefined(env),
+                    error.OutOfMemory => return jsNoMemory(env),
+                };
+            }
+            const out = C.exec(st, ra, &template, threads, .off) catch return jsNoMemory(env);
+            if (out.failed) |c| return jsRaise(env, c.err_name, c.err_msg[0..c.err_len]);
+            const results = out.results;
+            const n = results.len;
+            switch (@typeInfo(R)) {
+                .bool => {
+                    const t = jsTyped(env, NAPI_UINT8_ARRAY, u8, n) orelse return null;
+                    for (t[1], results) |*d, r| d.* = @intFromBool(r);
+                    return t[0];
+                },
+                .float => {
+                    const t = jsTyped(env, NAPI_FLOAT64_ARRAY, f64, n) orelse return null;
+                    for (t[1], results) |*d, r| d.* = @floatCast(r);
+                    return t[0];
+                },
+                .int => |info| {
+                    const safe = for (results) |r| {
+                        if (@as(i128, r) > max_safe_int or @as(i128, r) < -max_safe_int) break false;
+                    } else true;
+                    if (safe) {
+                        const t = jsTyped(env, NAPI_FLOAT64_ARRAY, f64, n) orelse return null;
+                        for (t[1], results) |*d, r| d.* = @floatFromInt(r);
+                        return t[0];
+                    }
+                    if (info.signedness == .signed) {
+                        const t = jsTyped(env, NAPI_BIGINT64_ARRAY, i64, n) orelse return null;
+                        for (t[1], results) |*d, r| d.* = r;
+                        return t[0];
+                    }
+                    const t = jsTyped(env, NAPI_BIGUINT64_ARRAY, u64, n) orelse return null;
+                    for (t[1], results) |*d, r| d.* = r;
+                    return t[0];
+                },
+                else => comptime unreachable,
+            }
+        }
+    };
+}
+
+fn jsBatchOf(env: napi_env, v: napi_value) ?*NativeBatch {
+    var p: ?*anyopaque = null;
+    if (napi_get_value_external(env, v, &p) != 0) return null;
+    return @ptrCast(@alignCast(p orelse return null));
+}
+
+fn jsU32(env: napi_env, v: napi_value) ?u32 {
+    var x: u32 = 0;
+    return if (napi_get_value_uint32(env, v, &x) == 0) x else null;
+}
+
+/// __batchNew(fn index, batched position, items), __batchRun(batch,
+/// threads, ...other args) and __batchFree(batch) of the addon.
+fn JsBatchEntries(comptime D: type) type {
+    return struct {
+        fn freeMem(st: *NativeBatch) void {
+            st.mem.deinit();
+            st.run_mem.deinit();
+            st.mem = .init(allocator);
+            st.run_mem = .init(allocator);
+            st.len = 0;
+        }
+
+        fn finalize(_: napi_env, data: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+            const st: *NativeBatch = @ptrCast(@alignCast(data orelse return));
+            st.mem.deinit();
+            st.run_mem.deinit();
+            allocator.destroy(st);
+        }
+
+        /// A native batch (an external value), or undefined when the
+        /// function or an item needs the wasm batch.
+        /// __batchNew(id, param, items[, data, offsets]): data and offsets
+        /// are the items packed (JsBatch.fillPacked).
+        fn new(env: napi_env, info: napi_callback_info) callconv(.c) napi_value {
+            var argv: [5]napi_value = @splat(null);
+            var argc: usize = 5;
+            _ = napi_get_cb_info(env, info, &argc, &argv, null, null);
+            if (argc < 3) return jsUndefined(env);
+            const id = jsU32(env, argv[0]) orelse return jsUndefined(env);
+            const param = jsU32(env, argv[1]) orelse return jsUndefined(env);
+            inline for (D.functions, 0..) |n, k| {
+                if (comptime isFnDecl(D.PortType, n)) if (k == id) {
+                    const f = @field(D.PortType, n);
+                    const np = @typeInfo(@TypeOf(f)).@"fn".param_types.len;
+                    inline for (0..np) |pi| {
+                        if (comptime jsBatchOk(f, pi)) if (pi == param) {
+                            const st = allocator.create(NativeBatch) catch return jsNoMemory(env);
+                            st.* = .{ .fn_id = id, .param = param, .mem = .init(allocator), .run_mem = .init(allocator), .items = undefined, .len = 0 };
+                            const JB = JsBatch(D, k, pi);
+                            const ok = if (argc >= 5) JB.fillPacked(st, env, argv[3], argv[4]) catch false else JB.fill(st, env, argv[2]) catch false;
+                            var ext: napi_value = null;
+                            if (!ok or napi_create_external(env, st, &finalize, null, &ext) != 0) {
+                                finalize(env, st, null);
+                                return jsUndefined(env);
+                            }
+                            return ext;
+                        };
+                    }
+                };
+            }
+            return jsUndefined(env);
+        }
+
+        fn run(env: napi_env, info: napi_callback_info) callconv(.c) napi_value {
+            var argv: [18]napi_value = @splat(null);
+            var argc: usize = argv.len;
+            _ = napi_get_cb_info(env, info, &argc, &argv, null, null);
+            if (argc < 2 or argc > argv.len) return jsUndefined(env);
+            const st = jsBatchOf(env, argv[0]) orelse return jsUndefined(env);
+            const threads = jsU32(env, argv[1]) orelse 0;
+            const args = argv[2..argc];
+            inline for (D.functions, 0..) |n, k| {
+                if (comptime isFnDecl(D.PortType, n)) if (k == st.fn_id) {
+                    const f = @field(D.PortType, n);
+                    const np = @typeInfo(@TypeOf(f)).@"fn".param_types.len;
+                    inline for (0..np) |pi| {
+                        if (comptime jsBatchOk(f, pi)) if (pi == st.param) return JsBatch(D, k, pi).run(st, env, args, threads);
+                    }
+                };
+            }
+            return jsUndefined(env);
+        }
+
+        /// Frees the items and run memory now; the external keeps the
+        /// (empty) batch until it is collected.
+        fn free(env: napi_env, info: napi_callback_info) callconv(.c) napi_value {
+            var argv: [1]napi_value = @splat(null);
+            var argc: usize = 1;
+            _ = napi_get_cb_info(env, info, &argc, &argv, null, null);
+            if (jsBatchOf(env, argv[0])) |st| freeMem(st);
+            return jsUndefined(env);
         }
     };
 }
@@ -1260,7 +1565,8 @@ fn NapiEntry(comptime D: type, comptime k: usize) type {
 /// init(jsonPath, raise, decode) keeps the wrapper's functions and returns
 /// an object with a native function per port function that converts its
 /// arguments exactly (the others are left out: the wrapper keeps the JSON
-/// path for them) and `__pin(on)`.
+/// path for them), `__pin(on)` and the native batch functions
+/// (JsBatchEntries).
 pub fn exportNapi(comptime D: type) void {
     const S = struct {
         fn init(env: napi_env, info: napi_callback_info) callconv(.c) napi_value {
@@ -1268,9 +1574,25 @@ pub fn exportNapi(comptime D: type) void {
             var argc: usize = 3;
             _ = napi_get_cb_info(env, info, &argc, &argv, null, null);
             if (argc < 3) return null;
-            _ = napi_create_reference(env, argv[0], 1, &js_json_path);
-            _ = napi_create_reference(env, argv[1], 1, &js_raise);
-            _ = napi_create_reference(env, argv[2], 1, &js_decode);
+            var old: ?*anyopaque = null;
+            _ = napi_get_instance_data(env, &old);
+            const h: *JsHost = if (old) |o| @ptrCast(@alignCast(o)) else blk: {
+                const n = allocator.create(JsHost) catch return null;
+                n.* = .{};
+                if (napi_set_instance_data(env, n, &freeHost, null) != 0) {
+                    allocator.destroy(n);
+                    return null;
+                }
+                break :blk n;
+            };
+            // A second init (the wrapper loaded again) replaces the functions.
+            inline for (.{ &h.json_path, &h.raise, &h.decode }) |r| if (r.*) |x| {
+                _ = napi_delete_reference(env, x);
+                r.* = null;
+            };
+            _ = napi_create_reference(env, argv[0], 1, &h.json_path);
+            _ = napi_create_reference(env, argv[1], 1, &h.raise);
+            _ = napi_create_reference(env, argv[2], 1, &h.decode);
             var obj: napi_value = null;
             _ = napi_create_object(env, &obj);
             inline for (D.functions, 0..) |n, k| {
@@ -1284,7 +1606,40 @@ pub fn exportNapi(comptime D: type) void {
             var pin: napi_value = null;
             _ = napi_create_function(env, "__pin", 5, &pinFn, null, &pin);
             _ = napi_set_named_property(env, obj, "__pin", pin);
+            // __pack: {function: [jsPackKind of each parameter]} for the
+            // native functions with a packed parameter.
+            var pack: napi_value = null;
+            _ = napi_create_object(env, &pack);
+            inline for (D.functions) |n| {
+                if (comptime isFnDecl(D.PortType, n) and jsNative(@field(D.PortType, n))) {
+                    const pinfo = @typeInfo(@TypeOf(@field(D.PortType, n))).@"fn";
+                    const pfirst = if (pinfo.param_types.len > 0 and pinfo.param_types[0].? == Allocator) 1 else 0;
+                    const kinds = comptime blk: {
+                        var ks: [pinfo.param_types.len - pfirst]u8 = undefined;
+                        for (&ks, pinfo.param_types[pfirst..]) |*kk, p| kk.* = jsPackKind(p.?);
+                        break :blk ks;
+                    };
+                    if (comptime std.mem.indexOfAny(u8, &kinds, &.{ 1, 2 }) != null) {
+                        var arr: napi_value = null;
+                        _ = napi_create_array_with_length(env, kinds.len, &arr);
+                        for (kinds, 0..) |kk, i| _ = napi_set_element(env, arr, @intCast(i), jsBuild(env, @as(f64, @floatFromInt(kk))));
+                        const nz: [:0]const u8 = (n ++ "\x00")[0..n.len :0];
+                        _ = napi_set_named_property(env, pack, nz.ptr, arr);
+                    }
+                }
+            }
+            _ = napi_set_named_property(env, obj, "__pack", pack);
+            const B = JsBatchEntries(D);
+            inline for (.{ .{ "__batchNew", &B.new }, .{ "__batchRun", &B.run }, .{ "__batchFree", &B.free } }) |e| {
+                var fv: napi_value = null;
+                _ = napi_create_function(env, e[0], e[0].len, e[1], null, &fv);
+                _ = napi_set_named_property(env, obj, e[0], fv);
+            }
             return obj;
+        }
+        fn freeHost(_: napi_env, data: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+            const h: *JsHost = @ptrCast(@alignCast(data orelse return));
+            allocator.destroy(h);
         }
         fn pinFn(env: napi_env, info: napi_callback_info) callconv(.c) napi_value {
             var argv: [1]napi_value = @splat(null);
@@ -1633,7 +1988,11 @@ fn Payload(comptime f: anytype) type {
 /// slices (items and other arguments are shared by the calls), and a bool
 /// or number result (kept without memory between the calls).
 fn pyBatchOk(comptime f: anytype, comptime pi: usize) bool {
-    if (!pyNative(f)) return false;
+    return pyNative(f) and batchOk(f, pi);
+}
+
+/// The part of pyBatchOk and jsBatchOk that does not depend on the host.
+fn batchOk(comptime f: anytype, comptime pi: usize) bool {
     const info = @typeInfo(@TypeOf(f)).@"fn";
     const first = if (info.param_types.len > 0 and info.param_types[0].? == Allocator) 1 else 0;
     if (pi >= info.param_types.len - first) return false;
@@ -1671,31 +2030,24 @@ fn bufferCode(comptime R: type) u8 {
     };
 }
 
-fn PyBatch(comptime D: type, comptime k: usize, comptime pi: usize) type {
+/// The run of a native batch over argument `pi` of function k, shared by
+/// the Python and Node-API entry points. Items and the other arguments are
+/// decoded before it starts, so the run touches no host object.
+fn BatchCore(comptime D: type, comptime k: usize, comptime pi: usize) type {
     return struct {
         const f = @field(D.PortType, D.functions[k]);
         const info = @typeInfo(@TypeOf(f)).@"fn";
         const takes_alloc = info.param_types.len > 0 and info.param_types[0].? == Allocator;
         const first = if (takes_alloc) 1 else 0;
+        const nparams = info.param_types.len - first;
         const Item = info.param_types[first + pi].?;
         const R = Payload(f);
         const Args = std.meta.ArgsTuple(@TypeOf(f));
 
-        /// Decodes every item, or returns false (the JSON batch is used).
-        fn fill(st: *NativeBatch, list: *PyObject) PyDecodeError!bool {
-            if (pyType(list) != py.t_list) return false;
-            const n: usize = @intCast(py.list_size(list));
-            const ma = st.mem.allocator();
-            const items = try ma.alloc(Item, n);
-            for (items, 0..) |*x, i| {
-                x.* = pyDecode(Item, ma, py.list_get(list, @intCast(i)).?) catch |e| switch (e) {
-                    error.Unsupported => return false,
-                    error.OutOfMemory => return error.OutOfMemory,
-                };
-            }
-            st.items = @ptrCast(items.ptr);
-            st.len = n;
-            return true;
+        /// Parameter j of f (j >= first, j != first + pi) is argument
+        /// `argAt(j)` of a run: the arguments around the batched one.
+        fn argAt(comptime j: usize) usize {
+            return if (j - first < pi) j - first else j - first - 1;
         }
 
         const Chunk2 = struct {
@@ -1755,26 +2107,19 @@ fn PyBatch(comptime D: type, comptime k: usize, comptime pi: usize) type {
             }
         }
 
-        /// args: the other arguments (as for a call, without the batched one).
-        fn run(st: *NativeBatch, self: *PyObject, args: [*]const *PyObject, nargs: isize, threads: u32, buffer: bool, gil_mode: GilMode) ?*PyObject {
-            const nparams = info.param_types.len - first;
-            // args[0] is the batch object, for the JSON fallback.
-            if (nargs - 1 != nparams - 1) return pyFallback(self, args, nargs);
-            st.run_retain.reset(&st.run_mem);
-            const ra = st.run_mem.allocator();
-            var template: Args = undefined;
-            inline for (info.param_types, 0..) |p, j| {
-                if (takes_alloc and j == 0) continue;
-                if (j == first + pi) continue;
-                const at = if (j - first < pi) j - first else j - first - 1;
-                template[j] = pyDecode(p.?, ra, args[1 + at]) catch |e| switch (e) {
-                    error.Unsupported => return pyFallback(self, args, nargs),
-                    error.OutOfMemory => return py.err_no_memory(),
-                };
-            }
+        const Outcome = struct {
+            results: []R,
+            /// The chunk with the lowest failing item, or null.
+            failed: ?*const Chunk2,
+        };
+
+        /// Runs f over st's items with `template` around them, in st.run_mem
+        /// (`ra`). `gil` is for Python hosts (others pass .off): whether the
+        /// run releases the GIL.
+        fn exec(st: *NativeBatch, ra: Allocator, template: *const Args, threads: u32, gil: GilMode) Allocator.Error!Outcome {
             const items = @as([*]const Item, @ptrCast(@alignCast(st.items)))[0..st.len];
             const n = items.len;
-            const results = ra.alloc(R, n) catch return py.err_no_memory();
+            const results = try ra.alloc(R, n);
             var want: usize = if (threads == 0) (if (can_thread) std.Thread.getCpuCount() catch 1 else 1) else threads;
             if (!can_thread) want = 1;
             want = @min(want, pool.max_threads + 1);
@@ -1782,8 +2127,8 @@ fn PyBatch(comptime D: type, comptime k: usize, comptime pi: usize) type {
             var workers = @max(1, @min(want, (n - probe) / Queue.min_chunk));
             if (threads == 0 and st.est.ns != 0) workers = @min(workers, st.est.workers(n, want));
             var q: Queue = .init(probe, n);
-            const chunks = ra.alloc(Chunk2, workers) catch return py.err_no_memory();
-            for (chunks) |*c| c.* = .{ .q = &q, .template = &template, .items = items, .results = results };
+            const chunks = try ra.alloc(Chunk2, workers);
+            for (chunks) |*c| c.* = .{ .q = &q, .template = template, .items = items, .results = results };
             if (probe > 0) {
                 const t0 = monoNs();
                 runRange(&chunks[0], 0, probe);
@@ -1792,24 +2137,70 @@ fn PyBatch(comptime D: type, comptime k: usize, comptime pi: usize) type {
             }
             q.workers = workers;
             const before = chunks[0].calls;
-            // Items and arguments are decoded: the run touches no Python
-            // object, so other Python threads may run meanwhile.
-            const release = switch (gil_mode) {
+            const release = switch (gil) {
                 .on => true,
                 .off => false,
                 .auto => st.est.ns != 0 and (n - probe) * st.est.ns / workers >= gil_release_ns,
             };
-            const gil = if (release) py.save_thread() else null;
+            const ts = if (release) py.save_thread() else null;
             const ns = runParallel(Chunk2, runAll, worker, chunks, workers);
-            if (gil) |ts| py.restore_thread(ts);
+            if (release) py.restore_thread(ts);
             st.est.add(ns, chunks[0].calls - before);
             var calls: u64 = 0;
             for (chunks) |*c| calls += c.calls;
             _ = statAdd(&stats.calls, calls);
             const first_err = q.stopAt();
             if (first_err != no_error) {
-                for (chunks) |*c| if (c.err_index == first_err) return pyRaise(self, c.err_name, c.err_msg[0..c.err_len]);
+                for (chunks) |*c| if (c.err_index == first_err) return .{ .results = results, .failed = c };
             }
+            return .{ .results = results, .failed = null };
+        }
+    };
+}
+
+fn PyBatch(comptime D: type, comptime k: usize, comptime pi: usize) type {
+    return struct {
+        const C = BatchCore(D, k, pi);
+        const R = C.R;
+
+        /// Decodes every item, or returns false (the JSON batch is used).
+        fn fill(st: *NativeBatch, list: *PyObject) PyDecodeError!bool {
+            if (pyType(list) != py.t_list) return false;
+            const n: usize = @intCast(py.list_size(list));
+            const ma = st.mem.allocator();
+            const items = try ma.alloc(C.Item, n);
+            for (items, 0..) |*x, i| {
+                x.* = pyDecode(C.Item, ma, py.list_get(list, @intCast(i)).?) catch |e| switch (e) {
+                    error.Unsupported => return false,
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
+            }
+            st.items = @ptrCast(items.ptr);
+            st.len = n;
+            return true;
+        }
+
+        /// args: the other arguments (as for a call, without the batched one).
+        fn run(st: *NativeBatch, self: *PyObject, args: [*]const *PyObject, nargs: isize, threads: u32, buffer: bool, gil_mode: GilMode) ?*PyObject {
+            // args[0] is the batch object, for the JSON fallback.
+            if (nargs - 1 != C.nparams - 1) return pyFallback(self, args, nargs);
+            st.run_retain.reset(&st.run_mem);
+            const ra = st.run_mem.allocator();
+            var template: C.Args = undefined;
+            inline for (C.info.param_types, 0..) |p, j| {
+                if (C.takes_alloc and j == 0) continue;
+                if (j == C.first + pi) continue;
+                template[j] = pyDecode(p.?, ra, args[1 + C.argAt(j)]) catch |e| switch (e) {
+                    error.Unsupported => return pyFallback(self, args, nargs),
+                    error.OutOfMemory => return py.err_no_memory(),
+                };
+            }
+            // Items and arguments are decoded: the run touches no Python
+            // object, so other Python threads may run meanwhile.
+            const out = C.exec(st, ra, &template, threads, gil_mode) catch return py.err_no_memory();
+            if (out.failed) |c| return pyRaise(self, c.err_name, c.err_msg[0..c.err_len]);
+            const results = out.results;
+            const n = results.len;
             const code = comptime bufferCode(R);
             if (code != 0 and buffer) {
                 // No int or float objects: the wrapper makes an array.array.
@@ -1818,15 +2209,15 @@ fn PyBatch(comptime D: type, comptime k: usize, comptime pi: usize) type {
                     'Q' => u64,
                     else => f64,
                 };
-                const out = ra.alloc(u8, 1 + 8 * n) catch return py.err_no_memory();
-                out[0] = code;
+                const bytes = ra.alloc(u8, 1 + 8 * n) catch return py.err_no_memory();
+                bytes[0] = code;
                 if (R == T) {
-                    @memcpy(out[1..], std.mem.sliceAsBytes(results));
+                    @memcpy(bytes[1..], std.mem.sliceAsBytes(results));
                 } else for (results, 0..) |r, i| {
                     const v: T = if (code == 'd') @floatCast(r) else @intCast(r);
-                    @memcpy(out[1 + 8 * i ..][0..8], std.mem.asBytes(&v));
+                    @memcpy(bytes[1 + 8 * i ..][0..8], std.mem.asBytes(&v));
                 }
-                return py.bytes_from(out.ptr, @intCast(out.len));
+                return py.bytes_from(bytes.ptr, @intCast(bytes.len));
             }
             const list = py.list_new(@intCast(n)) orelse return null;
             for (results, 0..) |r, i| {

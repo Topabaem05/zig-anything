@@ -67,10 +67,74 @@ if (msg !== want) throw new Error("batch error " + msg + " != " + want);
 console.log("batch OK");
 JSEOF
 node --experimental-strip-types --no-warnings batch.mjs
+echo "-- Node-API batches: native items on threads, runArray, the wasm batch for the rest; same results without the addon"
+"$ZA" refresh jskit --batch words:s --batch safeDiv:b --batch clamp:x --batch sum:xs >/dev/null
+"$ZA" build jskit >/dev/null
+cat > nbatch.mjs <<'JSEOF'
+import * as w from "./zig/jskit/js/jskit.zig.mjs";
+import * as o from "./jskit.ts";
+const napi = process.env.ZIG_ANYTHING_NAPI !== "0";
+const d = (v) => w.__zaDumps(v);
+const out = (...a) => console.log(a.map((x) => (typeof x === "string" ? x : d(x))).join(" "));
+const fail = (m) => { throw new Error(m); };
+const errOf = (f) => { try { return ["ok", d(f())]; } catch (e) { return ["err", e.name + ": " + e.message]; } };
+const xs = Array.from({ length: 5000 }, (_, i) => (i % 7 === 0 ? -0 : i % 11 === 0 ? NaN : (i % 200) - 100.5));
+const want = xs.map((x) => o.clamp(x, -50, 50));
+for (const t of [0, 1, 4]) {
+  const b = new w.ClampBatch(xs, { threads: t });
+  if ((b.nh !== null) !== napi) fail("ClampBatch native " + (b.nh !== null));
+  if (d(b.run(-50, 50)) !== d(want)) fail("clamp batch differs, threads " + t);
+  const a = b.runArray(-50, 50);
+  if (!(a instanceof Float64Array) || d(Array.from(a)) !== d(want)) fail("clamp runArray, threads " + t);
+  const e = errOf(() => b.run(5, 1)), we = errOf(() => xs.map((x) => o.clamp(x, 5, 1)));
+  if (e[0] !== "err" || e[1] !== we[1]) fail("clamp batch error " + e + " != " + we);
+  b.close();
+}
+const lists = Array.from({ length: 3000 }, (_, i) => Array.from({ length: i % 50 }, (_, j) => j * 0.1 - i));
+const sb = new w.SumBatch(lists, 4);
+if ((sb.nh !== null) !== napi) fail("SumBatch native");
+if (d(sb.run()) !== d(lists.map(o.sum))) fail("sum batch differs");
+out("sum", sb.runArray().constructor.name, Array.from(sb.runArray()).slice(0, 5));
+// Items or arguments the addon leaves to JSON: the wasm batch, same answers.
+if (new w.SumBatch([[1, 2], ["a"]]).nh !== null) fail("SumBatch of strings is native");
+out("sum strings", errOf(() => new w.SumBatch([[1, 2], ["a"], [, 3]]).run()));
+out("clamp string arg", errOf(() => new w.ClampBatch([1, 2]).run("a", 5)));
+out("clamp args", errOf(() => new w.ClampBatch([1, 2, 30]).run(0, 10, 99)));
+// Single calls with number[]: one Float64Array; a typed array of the caller keeps the JSON path.
+out("sum call", w.sum([1.5, 2, -0]), o.sum([1.5, 2, -0]), errOf(() => w.sum(new Float64Array([1, 2]))), errOf(() => w.sum([1, , 2])));
+const sd = new w.SafeDivBatch([1, 2, -4, 0, 8]);
+out("safeDiv", errOf(() => sd.run(10)), errOf(() => new w.SafeDivBatch([1, -1]).run(-0)));
+const wb = new w.WordsBatch(["a b", " c "]);
+if (wb.nh !== null) fail("WordsBatch is native");
+out("words", wb.run(), errOf(() => wb.runArray()));
+console.log("nbatch OK");
+JSEOF
+node --experimental-strip-types --no-warnings nbatch.mjs > nb_on.txt
+ZIG_ANYTHING_NAPI=0 node --experimental-strip-types --no-warnings nbatch.mjs > nb_off.txt
+cat nb_on.txt
+cmp nb_on.txt nb_off.txt
 
-echo "-- package: an npm package with the wasm module"
+echo "-- package: an npm package with the wasm module and the host's Node-API addon"
 "$ZA" package jskit
 test "$(cd / && node -e "import('$WORK/dist/jskit-zig/index.mjs').then(m => console.log(Object.is(m.safeDiv(-1, 2), -0), m.utf16Length('a\u{1F600}')))")" = "true 3"
+HOST=$(node -p 'process.platform + "-" + process.arch')
+case "$HOST" in
+darwin-arm64|darwin-x64|linux-x64|linux-arm64)
+  ls dist/jskit-zig/napi/$HOST/libza_jskit_napi.* >/dev/null
+  grep -q '"napi"' dist/jskit-zig/package.json
+  test "$(cd / && node -e "import('$WORK/dist/jskit-zig/index.mjs').then(m => console.log(new m.SumBatch([[1, 2], [3]]).nh !== null, String(m.sum([1, 2]))))")" = "true 3"
+  OTHER=$(test "$HOST" = linux-x64 && echo darwin-arm64 || echo linux-x64)
+  "$ZA" package jskit --napi "$OTHER" --out dist/cross | grep -q "Node-API addons for $OTHER"
+  ls dist/cross/napi/$OTHER/libza_jskit_napi.* >/dev/null
+  test ! -d dist/cross/napi/$HOST
+  # No addon for this machine: the wasm module runs.
+  test "$(cd / && node -e "import('$WORK/dist/cross/index.mjs').then(m => console.log(new m.SumBatch([[1, 2], [3]]).nh === null, String(m.sum([1, 2]))))")" = "true 3"
+  ;;
+esac
+"$ZA" package jskit --napi none --out dist/plain >/dev/null
+test ! -d dist/plain/napi
+expect_fail "$ZA" package jskit --napi win32-x64 --out dist/win
+grep -q "node.lib" "$WORK/out.txt"
 echo "-- enable: importers get the port"
 "$ZA" enable jskit
 printf 'import { safeDiv, utf16Length } from "./jskit.ts";\nconsole.log(Object.is(safeDiv(-1, 2), -0), utf16Length("a\\u{1F600}"));\n' > use.mjs

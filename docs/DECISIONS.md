@@ -401,3 +401,28 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   and once a run releases the GIL (or uses the JSON path, whose ctypes calls always release it) the GIL no longer
   orders runs. Waiting on the lock releases the GIL.
 
+## JS batches on Node-API and npm addons (2026-11-25)
+
+* **N1. JS batches run in the Node-API addon when the addon converts the items exactly.** The same rule as Python
+  (`batchOk`: native arguments, no mutable slices, a bool or number result); the run is shared with Python
+  (`BatchCore`), so JS gets the thread pool, the guided chunks, the per-batch estimate and lowest-failing-item errors.
+  Results come back as one typed array (Float64Array for floats and safe integers, BigInt64Array/BigUint64Array past
+  2^53, Uint8Array for bools); `run` makes the plain array with a loop (8× faster than `Array.from`), `runArray`
+  returns it. Items or arguments the addon leaves to JSON make the batch (lazily) use the wasm batch, with the same
+  answers: the e2e check compares a run with the addon against one without, byte for byte. M5 Pro: `mean` over 2,000
+  lists of 1,000 numbers runs in 0.15 ms against 8.4 ms on wasm; over 20,000 lists, 10.3 ms on one thread, 0.79–1.05 ms
+  on 15 (V8's own loop: 22 ms).
+* **N2. Number arrays cross as one Float64Array.** The addon lists the `number[]` and `number` parameters (`__pack`);
+  the wrapper copies a plain array of numbers into a Float64Array and the addon reads it in place
+  (`napi_get_typedarray_info`). A caller's own typed array, a hole or a non-number keeps the JSON path, and the JSON
+  fallback gets the plain arrays back. Reason: `napi_get_element` per number made a batch of 20 M numbers take 1.2 s
+  to create (now 97 ms) and single calls with 1,000 numbers 42 µs (now 1.7 µs).
+* **N3. The addon keeps the wrapper's functions per environment (napi instance data),** not in globals. Reason: a
+  worker thread that loads the addon calls `init` in its own environment, and a reference from another environment
+  is not valid there.
+* **N4. `close()` frees a native batch's memory at once; the external value frees the rest when collected.**
+* **N5. npm packages carry Node-API addons in `napi/<platform>-<arch>/`** (`package --napi`: the host by default,
+  `all` for darwin-arm64, darwin-x64, linux-x64, linux-arm64, or `none`), through `-Dnapi-target`/`-Dnapi-cpu` in the
+  unit's build.zig: the host's with the package's CPU model (baseline by default), the others for baseline. The wrapper loads the one for `process.platform`-`process.arch`
+  and otherwise runs the wasm module. Windows is refused: its addons link against `node.lib`. A build.zig from before
+  these options packages no addon and says to run `refresh`.

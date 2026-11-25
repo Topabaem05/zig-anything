@@ -173,13 +173,25 @@ instead of a list: 200,000 results in 0.25 ms instead of 2.1 ms, most of which w
 object take turns; `release_gil=True` lets other Python threads run during a run, `False` never does, and the default
 releases it for runs estimated at 5 ms or more (taking it back can wait for a busy thread's 5 ms switch interval).
 
+JS batches run in the Node-API addon when it loads and the function takes numbers, bools or strings (and arrays of
+them) and returns a number or bool: the items stay as native values and a run uses several threads
+(`new MeanBatch(lists, { threads: 4 })`; 0, the default, picks from the measured cost). `runArray(...args)` returns a
+`Float64Array`. Number arrays cross as one `Float64Array` each, single calls included. Other batches use the wasm
+module on one thread, with the same results.
+
+| JS, M5 Pro | wasm batch | Node-API batch |
+| --- | ---: | ---: |
+| `mean` over 2,000 lists of 1,000 numbers: create / run | 359 ms / 8.4 ms | 7.5 ms / 0.15 ms |
+| `clamp` over 200,000 numbers: run / `runArray` | 28.8 ms / 30.2 ms | 0.46 ms / 0.22 ms |
+
 - **`bench`** reports time per call, plus allocations per call and peak native bytes of the port
   (`za_stats`) and the host heap (Python bytes, Ruby and Go objects, Java bytes).
 - **`tune`** builds every optimize mode × CPU model (`baseline`, `x86_64_v3`, `native`,
   `apple_m1`, …) × allocator (`smp`, `c`, `page`). It drops every build that no longer matches
   the recording, and picks the best one for `--goal speed|memory|size`. Differences within the
   noise go to the safest, most portable build.
-- **`package`** builds for the `baseline` CPU, so the package runs on any CPU of that architecture.
+- **`package`** builds for the `baseline` CPU, so the package runs on any CPU of that architecture. npm packages
+  carry the host's Node-API addon; `--napi all` cross-builds macOS and Linux addons too (Windows uses the wasm module).
 
 ## The vocabulary
 
