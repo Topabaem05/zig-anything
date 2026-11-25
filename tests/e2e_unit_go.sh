@@ -99,4 +99,37 @@ bad = sorted({m["func"] for m in r["mismatches"]})
 assert bad == ["Words"], bad
 print("mutation caught in", bad)
 PYEOF
+echo "-- shadow: a zigshadow package with the original's API; mismatches logged"
+mkdir -p "$WORK/goshadow" && cd "$WORK/goshadow"
+printf 'module app\n\ngo 1.21\n' > go.mod
+cp "$ROOT/tests/fixtures/gokit/gokit.go" .
+"$ZA" bridge gokit.go >/dev/null
+cp "$ROOT/tests/fixtures/gokit/port.zig" zig/gokit/src/port.zig
+"$ZA" record gokit >/dev/null
+sed -i.bak 's/    return @max(lo, @min(x, hi));/    return @max(lo, @min(x, hi)) + 1;/' zig/gokit/src/port.zig
+"$ZA" build gokit >/dev/null
+"$ZA" shadow gokit | tail -1
+mkdir -p cmd/caller
+cat > cmd/caller/main.go <<'GOEOF'
+package main
+
+import (
+	"fmt"
+
+	gokit "app/zig/gokit/go/zigshadow"
+)
+
+func main() {
+	m, err := gokit.Mean([]float64{1, 2, 3})
+	fmt.Println(m, err, gokit.Clamp(5, 0, 3), gokit.Reverse("abc"))
+	defer func() { fmt.Println("recovered:", recover() != nil) }()
+	gokit.Clamp(1, 5, 3)
+}
+GOEOF
+rm -f zig-anything/units/gokit/shadow.log
+test "$(GOWORK=off GOFLAGS=-mod=mod go run ./cmd/caller 2>/dev/null)" = "2 <nil> 3 cba
+recovered: true"
+grep -q '"fn":"Clamp","original":"3","port":"4"' zig-anything/units/gokit/shadow.log
+test "$(wc -l < zig-anything/units/gokit/shadow.log | tr -d ' ')" = 1
+cd "$WORK"
 echo "e2e unit go OK"

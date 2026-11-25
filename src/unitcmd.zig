@@ -251,6 +251,19 @@ pub fn cmdShadow(ctx: Ctx, args: []const []const u8) !u8 {
     const u = lu.unit;
     const log_default = try std.fs.path.join(ctx.arena, &.{ lu.paths.dir, "shadow.log" });
     const log_abs = try std.fs.path.resolve(ctx.arena, &.{ try Io.Dir.cwd().realPathFileAlloc(ctx.io, ".", ctx.arena), a.get("log") orelse log_default });
+    switch (lu.lang) {
+        .go, .java, .kotlin, .c => {
+            const sn = @import("shadow_native.zig");
+            const written = switch (lu.lang) {
+                .go => try sn.goShadow(ctx, u, a.get("out"), log_abs),
+                .c => try sn.cShadow(ctx, u, a.get("out"), log_abs),
+                else => try sn.javaShadow(ctx, u, a.get("out"), log_abs),
+            };
+            try ctx.out.print("wrote {s}: the original's results for callers, the port checked on every call; mismatches go to {s}\n", .{ written, log_abs });
+            return 0;
+        },
+        else => {},
+    }
     const out = a.get("out") orelse switch (lu.lang) {
         .python => try std.fmt.allocPrint(ctx.arena, "{s}/python/{s}_shadow.py", .{ u.port_dir, u.name }),
         .js => try std.fmt.allocPrint(ctx.arena, "{s}/js/{s}.shadow.mjs", .{ u.port_dir, u.name }),

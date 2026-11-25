@@ -48,4 +48,21 @@ bad = sorted({m["func"] for m in r["mismatches"]})
 assert bad == ["floor_div"], bad
 print("mutation caught in", bad)
 PYEOF
+echo "-- shadow: the original's symbols run both; the original is compiled renamed"
+mkdir -p "$WORK/cshadow" && cd "$WORK/cshadow"
+cp "$ROOT/tests/fixtures/mathx/mathx.c" .
+"$ZA" bridge mathx.c >/dev/null
+cp "$ROOT/tests/fixtures/mathx/port.zig" zig/mathx/src/port.zig
+sed -i.bak 's/    return a + (b - a) \* t;/    return a + (b - a) * t + 1.0;/' zig/mathx/src/port.zig
+"$ZA" build mathx >/dev/null
+"$ZA" shadow mathx | tail -1
+printf '#include <stdio.h>\nint floor_div(int a, int b);\ndouble lerp(double a, double b, double t);\nint uses_helper(int x);\nint main(void) { printf("%%d %%g %%d\\n", floor_div(-7, 2), lerp(0, 10, 0.5), uses_helper(4)); return 0; }\n' > caller.c
+rm -f zig-anything/units/mathx/shadow.log
+"$ZIG" cc -c mathx.c $(cat zig/mathx/c/mathx_shadow.flags) -o orig.o
+"$ZIG" cc -c zig/mathx/c/mathx_shadow.c -o shadow.o
+"$ZIG" cc caller.c orig.o shadow.o -o caller
+test "$(./caller)" = "-4 5 4"
+grep -q '"fn":"lerp","original":5,"port":6' zig-anything/units/mathx/shadow.log
+test "$(wc -l < zig-anything/units/mathx/shadow.log | tr -d ' ')" = 1
+cd "$WORK"
 echo "e2e unit c OK"

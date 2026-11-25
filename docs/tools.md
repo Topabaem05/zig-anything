@@ -232,7 +232,7 @@ Remove exactly the block that enable added.
 
 CLI: `zig-anything shadow <unit> [--out …] [--log …]`
 
-Write a drop-in shadow module (Python, JS, Ruby): callers get the original's results, the port runs on every call too, and mismatches go to a log. Import it where the code imported the original.
+Write a drop-in shadow module (Python, JS, Ruby, Go, Java/Kotlin, C): callers get the original's results, the port runs on every call too, and mismatches go to a log. Import it where the code imported the original.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|

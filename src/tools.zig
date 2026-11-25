@@ -116,7 +116,7 @@ pub const all = [_]Tool{
     } },
     .{ .name = "enable", .cli = &.{"enable"}, .desc = "Route callers of the original (Python, JS, Ruby) to the port with one marked block; refuses until the last diff passed.", .params = &.{ unit_p, .{ .name = "force", .kind = .boolean, .desc = "Enable even without a passing diff." } } },
     .{ .name = "disable", .cli = &.{"disable"}, .desc = "Remove exactly the block that enable added.", .params = &.{unit_p} },
-    .{ .name = "shadow", .cli = &.{"shadow"}, .desc = "Write a drop-in shadow module (Python, JS, Ruby): callers get the original's results, the port runs on every call too, and mismatches go to a log. Import it where the code imported the original.", .params = &.{
+    .{ .name = "shadow", .cli = &.{"shadow"}, .desc = "Write a drop-in shadow module (Python, JS, Ruby, Go, Java/Kotlin, C): callers get the original's results, the port runs on every call too, and mismatches go to a log. Import it where the code imported the original.", .params = &.{
         unit_p,
         .{ .name = "out", .kind = .string, .desc = "Module path (default: next to the wrapper, <unit>_shadow.py / <unit>.shadow.mjs / <unit>_shadow.rb)." },
         .{ .name = "log", .kind = .string, .desc = "Shadow log (default zig-anything/units/<unit>/shadow.log; ZIG_ANYTHING_SHADOW_LOG overrides it at run time)." },

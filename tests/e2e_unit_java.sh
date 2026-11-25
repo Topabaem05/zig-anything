@@ -57,4 +57,31 @@ bad = sorted({m["func"] for m in r["mismatches"]})
 assert bad == ["floorMod"], bad
 print("mutation caught in", bad)
 PYEOF
+echo "-- shadow: <Class>Shadow in the original's package; exceptions rethrown, mismatches logged"
+mkdir -p "$WORK/jshadow" && cd "$WORK/jshadow"
+cp "$ROOT/tests/fixtures/jkit/TextOps.java" .
+"$ZA" bridge TextOps.java >/dev/null
+cp "$ROOT/tests/fixtures/jkit/port.zig" zig/textops/src/port.zig
+"$ZA" record textops >/dev/null
+sed -i.bak 's/    if (t.len == 0) return 0;/    if (t.len == 0) return 7;/' zig/textops/src/port.zig
+"$ZA" build textops >/dev/null
+"$ZA" shadow textops | tail -1
+mkdir -p caller out
+cat > caller/Caller.java <<'JEOF'
+import demo.text.TextOpsShadow;
+
+public class Caller {
+    public static void main(String[] a) {
+        System.out.println(TextOpsShadow.floorMod(-7, 3) + " " + TextOpsShadow.countWords("") + " " + TextOpsShadow.countWords("a b"));
+        try { TextOpsShadow.floorMod(1, 0); } catch (ArithmeticException e) { System.out.println("rethrown"); }
+    }
+}
+JEOF
+rm -f zig-anything/units/textops/shadow.log
+javac -nowarn -d out TextOps.java zig/textops/java/zigport/*.java zig/textops/java/shadow/TextOpsShadow.java caller/Caller.java
+test "$(java -cp out Caller)" = "2 0 2
+rethrown"
+grep -q '"fn":"countWords","args":\[""\],"original":"ok 0","port":"ok 7"' zig-anything/units/textops/shadow.log
+test "$(wc -l < zig-anything/units/textops/shadow.log | tr -d ' ')" = 1
+cd "$WORK"
 echo "e2e unit java OK"

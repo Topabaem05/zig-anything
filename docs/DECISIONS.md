@@ -210,8 +210,15 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
 * **A4. `shadow`, `--json` everywhere, `package --dry-run`, `setup --no-backup` (2026-11-25).** `shadow <unit>`
   writes a drop-in module (Python, JS, Ruby) that loads the wrapper and sets shadow mode on it alone (no
   environment change): callers get the original's results, the port runs on every call, mismatches go to the
-  shadow log. PHP's wrapper has shadow mode through ZIG_ANYTHING_MODE; Go, Java, Kotlin and C have no shadow module
-  yet. Commands without a JSON form of their own take `--json` too: the dispatcher captures their text output and
+  shadow log. PHP's wrapper has shadow mode through ZIG_ANYTHING_MODE. Go, Java/Kotlin and C (2026-11-25, src/shadow_native.zig):
+  Go gets a `zigshadow` package with the original's functions and type aliases; it imports the original by the path
+  its go.mod gives and zigport, converts arguments to the port's types through the codec, compares results as codec
+  text, errors by message and panics by kind, and returns or re-panics the original's. Java/Kotlin get
+  `<Class>Shadow` in the original's package (default package too), comparing results through ZaJson and exceptions
+  by type name, and rethrowing the original's exception. C gets `<unit>_shadow.c` with the original's names and a
+  flags file that compiles the original with its functions renamed to `za_orig_*`; the port is dlopen'ed with
+  RTLD_LOCAL so its exports do not clash, and integers, floats (NaN and -0 aware) and strings are compared. A crash
+  in a C port ends the program. Commands without a JSON form of their own take `--json` too: the dispatcher captures their text output and
   prints `{"schema", "command", "exit", "lines"}`; `fuzz --json` lists the mismatches.
 * **B11. JS `record --module`, `--resolve-from`, `--node-args` (2026-11-25).** Saved in unit.json, so diff, bench and
   fuzz run the same way. `--module` imports the original from built output instead of the source (analysis still
