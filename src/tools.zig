@@ -169,6 +169,19 @@ pub const all = [_]Tool{
         .{ .name = "no_check", .kind = .boolean, .desc = "Skip the build and the replay through the front door." },
     } },
     .{ .name = "app_lift", .cli = &.{ "app", "lift" }, .desc = "Whole-app mode: copy the front door to a standalone Zig program without the fallback; refuses until replay passes with 0% fallback.", .params = &.{.{ .name = "out", .kind = .string, .desc = "Recording folder (default zig-anything)." }} },
+    .{ .name = "app_package", .cli = &.{ "app", "package" }, .desc = "Whole-app mode: an npm package of the CLI front door (or of the lifted program): a JS shim as the command, the front door built per platform in native/, and the original as the fallback (its files, or an npm package it carries). Needs the replay to pass (or force).", .params = &.{
+        .{ .name = "bin", .kind = .string, .desc = "Command name (default: the front door's name)." },
+        .{ .name = "name", .kind = .string, .desc = "npm package name (default <bin>-zig)." },
+        .{ .name = "version", .kind = .string, .desc = "Package version (default 0.1.0)." },
+        .{ .name = "out", .kind = .string, .desc = "Output folder (default dist/<name>)." },
+        .{ .name = "platforms", .kind = .string, .desc = "host (default), all, none, or a list of darwin-arm64, darwin-x64, linux-x64, linux-arm64, win32-x64, win32-arm64." },
+        .{ .name = "original", .kind = .string, .desc = "The original is this npm package (an npm pack spec: name@range, folder, tarball); it is unpacked into the package and its dependencies become the package's. Without it the original's files are copied in." },
+        .{ .name = "include", .kind = .strings, .desc = "More files or folders of the original to copy in (relative to this folder)." },
+        .{ .name = "lifted", .kind = .boolean, .desc = "Package the lifted program (app lift) instead: no fallback." },
+        .{ .name = "no_fallback", .kind = .boolean, .desc = "Ship no original: commands without a handler fail with exit code 70." },
+        .{ .name = "force", .kind = .boolean, .desc = "Package without replaying the recording first." },
+        .{ .name = "dry_run", .kind = .boolean, .desc = "List the files it would write; build and write nothing." },
+    } },
     .{ .name = "doctor", .cli = &.{"doctor"}, .desc = "Show which toolchains are available (zig, python3, node, go, ruby, java, kotlinc, php)." },
 };
 

@@ -42,7 +42,7 @@ fn configPath(arena: Allocator, out_dir: []const u8) ![]const u8 {
     return std.fs.path.join(arena, &.{ out_dir, "front-door.json" });
 }
 
-fn loadConfig(ctx: Ctx, out_dir: []const u8) !FrontDoor {
+pub fn loadConfig(ctx: Ctx, out_dir: []const u8) !FrontDoor {
     const text = Io.Dir.cwd().readFileAlloc(ctx.io, try configPath(ctx.arena, out_dir), ctx.arena, .limited(1 << 20)) catch {
         try ctx.err.print("error: no front door in {s} (run `zig-anything app front-door -- <original>` first)\n", .{out_dir});
         return error.Reported;
@@ -149,10 +149,36 @@ fn mainZig(arena: Allocator, fd: FrontDoor, lifted: bool) ![]const u8 {
             \\        } else |_| {}
             \\    }
             \\    var argv: std.ArrayList([]const u8) = .empty;
-            \\    try argv.appendSlice(arena, &original);
+            \\    // An npm package of this front door (`zig-anything app package`)
+            \\    // says where the original is: a JSON array, or "none".
+            \\    if (init.environ_map.get("ZIG_ANYTHING_ORIGINAL")) |text| {
+            \\        if (std.mem.eql(u8, text, "none")) {
+            \\            ctx.err.print("{s}: no handler for this command\n", .{args[0]}) catch {};
+            \\            ctx.err.flush() catch {};
+            \\            return 70;
+            \\        }
+            \\        const o = std.json.parseFromSliceLeaky([]const []const u8, arena, text, .{}) catch {
+            \\            ctx.err.writeAll("error: ZIG_ANYTHING_ORIGINAL is not a JSON array of strings\n") catch {};
+            \\            ctx.err.flush() catch {};
+            \\            return 127;
+            \\        };
+            \\        try argv.appendSlice(arena, o);
+            \\    } else try argv.appendSlice(arena, &original);
             \\    for (args[1..]) |a| try argv.append(arena, a);
-            \\    const e = std.process.replace(io, .{ .argv = argv.items });
-            \\    ctx.err.print("error: cannot run the original: {s}\n", .{@errorName(e)}) catch {};
+            \\    if (comptime std.process.can_replace) {
+            \\        const e = std.process.replace(io, .{ .argv = argv.items });
+            \\        ctx.err.print("error: cannot run the original: {s}\n", .{@errorName(e)}) catch {};
+            \\    } else {
+            \\        // Windows has no exec: run the original and pass on its exit code.
+            \\        if (std.process.spawn(io, .{ .argv = argv.items })) |child0| {
+            \\            var child = child0;
+            \\            const term = child.wait(io) catch return 127;
+            \\            return switch (term) {
+            \\                .exited => |c| c,
+            \\                else => 1,
+            \\            };
+            \\        } else |e| ctx.err.print("error: cannot run the original: {s}\n", .{@errorName(e)}) catch {};
+            \\    }
             \\    ctx.err.flush() catch {};
             \\    return 127;
             \\}
@@ -191,7 +217,7 @@ fn wiredZig(arena: Allocator, names: []const []const u8) ![]const u8 {
 fn unitImports(arena: Allocator, units: []const []const u8) ![]const u8 {
     var aw: Io.Writer.Allocating = .init(arena);
     for (units) |u| try aw.writer.print(
-        \\    const unit_{s} = b.createModule(.{{ .root_source_file = b.path("../{s}/src/port.zig"), .target = target, .optimize = optimize }});
+        \\    const unit_{s} = b.createModule(.{{ .root_source_file = b.path("../{s}/src/port.zig"), .target = target, .optimize = optimize, .strip = strip }});
         \\    mod.addImport("{s}", unit_{s});
         \\    handlers_mod.addImport("{s}", unit_{s});
         \\
@@ -207,7 +233,9 @@ fn buildZig(arena: Allocator, name: []const u8, units: []const []const u8) ![]co
         \\pub fn build(b: *std.Build) void {{
         \\    const target = b.standardTargetOptions(.{{}});
         \\    const optimize = b.standardOptimizeOption(.{{}});
-        \\    const mod = b.createModule(.{{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize }});
+        \\    // -Dstrip: no debug info (`app package` builds with it).
+        \\    const strip = b.option(bool, "strip", "Leave out debug info");
+        \\    const mod = b.createModule(.{{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize, .strip = strip }});
         \\    const handlers_mod = b.createModule(.{{ .root_source_file = b.path("src/handlers.zig"), .target = target, .optimize = optimize }});
         \\{s}    const exe = b.addExecutable(.{{ .name = "{s}", .root_module = mod }});
         \\    b.installArtifact(exe);
@@ -223,7 +251,9 @@ fn buildZig(arena: Allocator, name: []const u8, units: []const []const u8) ![]co
         \\pub fn build(b: *std.Build) void {{
         \\    const target = b.standardTargetOptions(.{{}});
         \\    const optimize = b.standardOptimizeOption(.{{}});
-        \\    const mod = b.createModule(.{{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize }});
+        \\    // -Dstrip: no debug info (`app package` builds with it).
+        \\    const strip = b.option(bool, "strip", "Leave out debug info");
+        \\    const mod = b.createModule(.{{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize, .strip = strip }});
         \\    const exe = b.addExecutable(.{{ .name = "{s}", .root_module = mod }});
         \\    b.installArtifact(exe);
         \\    const tests = b.addTest(.{{ .root_module = b.createModule(.{{ .root_source_file = b.path("src/handlers.zig"), .target = target, .optimize = optimize }}) }});
@@ -326,7 +356,7 @@ fn recordedCommands(ctx: Ctx, out_dir: []const u8) ![]const []const u8 {
     return list.items;
 }
 
-fn writeProject(ctx: Ctx, fd: FrontDoor, dir: []const u8, lifted: bool, handlers_src: ?[]const u8) !void {
+pub fn writeProject(ctx: Ctx, fd: FrontDoor, dir: []const u8, lifted: bool, handlers_src: ?[]const u8) !void {
     const cwd = Io.Dir.cwd();
     const src = try std.fs.path.join(ctx.arena, &.{ dir, "src" });
     try cwd.createDirPath(ctx.io, src);
@@ -406,7 +436,7 @@ pub fn cmdFrontDoor(ctx: Ctx, args: []const []const u8) !u8 {
 
 /// Builds the front door and replays the recording through it; prints
 /// matches and fallbacks. Exit code 1 on a build failure or a mismatch.
-fn checkFrontDoor(ctx: Ctx, out_dir: []const u8, fd: FrontDoor) !u8 {
+pub fn checkFrontDoor(ctx: Ctx, out_dir: []const u8, fd: FrontDoor) !u8 {
     if (!try buildApp(ctx, fd.dir)) return 1;
     const cases_path = try std.fs.path.join(ctx.arena, &.{ out_dir, case.cases_dir });
     if (Io.Dir.cwd().statFile(ctx.io, cases_path, .{})) |_| {} else |_| {

@@ -33,6 +33,7 @@ const usage =
     \\                                                  mark subcommands as answered by Zig handlers;
     \\                                                  --unit lets the handlers @import a unit's port
     \\  zig-anything app lift                           standalone Zig program, once replay passes with 0% fallback
+    \\  zig-anything app package [--platforms all] [--original SPEC] [--lifted]  npm package of the front door
     \\
     \\Usage (one unit = functions of one source file):
     \\  zig-anything profile [--top N] -- <command...>  where the time goes (Python, Node, Ruby) and what to port first
@@ -222,7 +223,7 @@ pub fn dispatch(arena: Allocator, io: Io, env: *const std.process.Environ.Map, a
     }
     if (eql(cmd, "app")) {
         if (args.len < 2) {
-            try err.writeAll("error: `app` needs a subcommand: record, replay, front-door, wire or lift\n");
+            try err.writeAll("error: `app` needs a subcommand: record, replay, front-door, wire, lift or package\n");
             return error.Usage;
         }
         if (eql(args[1], "record")) return appRecord(arena, io, env, args[2..], out, err);
@@ -231,6 +232,7 @@ pub fn dispatch(arena: Allocator, io: Io, env: *const std.process.Environ.Map, a
         if (eql(args[1], "front-door")) return frontdoor.cmdFrontDoor(ctx, app_rest);
         if (eql(args[1], "wire")) return frontdoor.cmdWire(ctx, app_rest);
         if (eql(args[1], "lift")) return frontdoor.cmdLift(ctx, app_rest);
+        if (eql(args[1], "package")) return @import("frontdoor_npm.zig").cmdAppPackage(ctx, app_rest);
         try err.print("error: unknown app subcommand: {s}\n", .{args[1]});
         return error.Usage;
     }
@@ -491,6 +493,7 @@ test {
     _ = @import("mcp.zig");
     _ = @import("agent.zig");
     _ = @import("frontdoor.zig");
+    _ = @import("frontdoor_npm.zig");
     _ = @import("http.zig");
     _ = @import("lang_go.zig");
     _ = @import("lang_java.zig");

@@ -124,7 +124,7 @@ zig-anything enable colorsys                     # callers now get the port
 | `gate` | Checks fmt, no unsafe code, no stubs, the API, tests, the build, a fresh recording, all cases matching, and a recorded case for every error the port can return. |
 | `fuzz` / `bench` / `tune` | Fresh random inputs; time and memory per call; the best build settings. |
 | `enable` / `disable` | Switch callers over and back. |
-| `map` / `report` / `package` | Whole-port overview (`--check` fails on stale recordings); `REPORT.md` and a card for your pull request; a pip or npm package. |
+| `map` / `report` / `package` | Whole-port overview (`--check` fails on stale recordings); `REPORT.md` and a card for your pull request; a pip or npm package (`app package`: npm package of a CLI front door). |
 
 ## Quick start: a whole program
 
@@ -134,9 +134,21 @@ zig-anything app front-door -- python3 tcli.py   # Zig program; 100% fallback at
 zig-anything app wire --commands upper len       # port handlers one subcommand at a time
 zig-anything app replay -- ./zig/app/zig-out/bin/app
 zig-anything app lift                            # pure Zig, once replay passes with 0% fallback
+zig-anything app package --platforms all         # an npm package of the front door (or --lifted)
 ```
 
 HTTP servers use the same flow with `app record --http PORT -- <server command>`.
+
+**npm packages of a CLI.** `app package` makes `dist/<bin>-zig/`, whose command (`bin`) is a small JS shim. The shim runs
+the front door built for the user's platform from `native/<platform>-<arch>/`. It builds darwin-arm64/x64, linux-x64/arm64
+(static) and win32-x64/arm64 for the baseline CPU. The front door answers the wired subcommands and runs the original for
+the rest. A platform without a build runs the original directly, and `ZIG_ANYTHING_NATIVE=0` forces that. The original
+travels in the package: either the files of the recorded command (plus `--include` paths), or with `--original SPEC` an
+npm package. `npm pack SPEC` fetches that package, the package unpacks it, and its dependencies become the package's own.
+It is not a dependency, because its command of the same name would replace this one. `--lifted` packages the lifted
+program with no fallback. There is no install script, so `npm install --ignore-scripts` works. The node startup adds
+about 70 ms per run. The e2e test installs each kind of package offline and replays the recording through the installed
+command, with the native build and without it.
 
 **Side effects.** Two rewrites can print the same output while one of them sends the email twice.
 `--effects smtp,http` starts a local SMTP sink and a webhook sink and passes them to the program

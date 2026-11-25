@@ -335,6 +335,26 @@ Whole-app mode: copy the front door to a standalone Zig program without the fall
 |---|---|---|---|
 | `out` | string |  | Recording folder (default zig-anything). |
 
+## `app_package`
+
+CLI: `zig-anything app package [--bin …] [--name …] [--version …] [--out …] [--platforms …] [--original …] [--include …] [--lifted] [--no-fallback] [--force] [--dry-run]`
+
+Whole-app mode: an npm package of the CLI front door (or of the lifted program): a JS shim as the command, the front door built per platform in native/, and the original as the fallback (its files, or an npm package it carries). Needs the replay to pass (or force).
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `bin` | string |  | Command name (default: the front door's name). |
+| `name` | string |  | npm package name (default <bin>-zig). |
+| `version` | string |  | Package version (default 0.1.0). |
+| `out` | string |  | Output folder (default dist/<name>). |
+| `platforms` | string |  | host (default), all, none, or a list of darwin-arm64, darwin-x64, linux-x64, linux-arm64, win32-x64, win32-arm64. |
+| `original` | string |  | The original is this npm package (an npm pack spec: name@range, folder, tarball); it is unpacked into the package and its dependencies become the package's. Without it the original's files are copied in. |
+| `include` | string[] |  | More files or folders of the original to copy in (relative to this folder). |
+| `lifted` | boolean |  | Package the lifted program (app lift) instead: no fallback. |
+| `no_fallback` | boolean |  | Ship no original: commands without a handler fail with exit code 70. |
+| `force` | boolean |  | Package without replaying the recording first. |
+| `dry_run` | boolean |  | List the files it would write; build and write nothing. |
+
 ## `doctor`
 
 CLI: `zig-anything doctor`

@@ -448,3 +448,23 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
 * **O3. Method arguments are not packed into Float64Arrays** (unlike functions, N2): a caller's own typed array
   would then cross differently from the JSON path. A `number[]` argument is read element by element.
 
+## npm packages of a CLI front door (2026-11-26)
+
+* **P1. The command is a JS shim that runs the native front door for `process.platform`-`process.arch` with
+  `spawnSync` (stdio inherited, exit code and signal passed on).** There is no install script, so `--ignore-scripts`
+  works: all builds are in the one package (darwin, static musl linux and windows, for the baseline CPU, stripped,
+  340–450 KB each), not in optional per-platform packages. A platform without a build, or `ZIG_ANYTHING_NATIVE=0`,
+  runs the original directly. Cost: node's startup, about 70 ms per run on the M5 Pro (the front door alone: under
+  10 ms).
+* **P2. The shim tells the front door where the original is (`ZIG_ANYTHING_ORIGINAL`, a JSON argv, or `none`).** The
+  front door's built-in command holds absolute paths of the machine that recorded it. `app package` regenerates
+  main.zig so older front doors learn the variable. On Windows, which has no exec, the front door spawns the original
+  and passes on its exit code.
+* **P3. The original travels inside the package.** By default these are the files of the recorded command under this
+  folder (and `--include` paths), with the interpreter taken from PATH by name, or node itself. With `--original SPEC`,
+  `npm pack SPEC` fetches the original npm package, which is unpacked into `original/package/`, and its dependencies
+  become the package's. Reason: as a dependency, its command of the same name was linked in `node_modules/.bin` in
+  place of the shim (seen with npm 7).
+* **P4. `app package` replays the recording through the front door first** (as `package` needs a passing diff), unless
+  `--force` is given. `--lifted` packages the lifted program, which lift has already checked, with no original.
+

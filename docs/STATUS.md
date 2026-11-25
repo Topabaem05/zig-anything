@@ -8,6 +8,7 @@
 |---|---|---|
 | app record/replay (CLI) | Python `tcli` → Zig port, `--traps` 182 cases | 182/182; a buggy port fails only the 2 affected cases; a new recording is byte-for-byte identical |
 | app front-door/wire/lift | `tcli` | 100% → 70% fallback (lift refused) → 0%, lifted 17/17 |
+| app package (npm CLI) | `tcli`, a Node CLI with a dependency | installed offline with `--ignore-scripts`: replay 17/17 and 3/3 through the installed command, native and with `ZIG_ANYTHING_NATIVE=0`; the packaged original (files, or the npm package it carries) answers the unwired subcommands; `--lifted` has none; only this package's command is linked; linux and win32 builds cross-compiled (not run) |
 | app side effects | `signup.py` (CLI), `server.py` (HTTP) | email and webhooks are recorded; replay of the original passes; a rewrite that sends the email twice fails only on that case's effects |
 | app HTTP | Python `http.server` → Zig TCP server | 11/11; the mutation fails only `div-neg` |
 | HTTP front door | `httpfd` (Python http.server) | 100% fallback → 50% → 0% as routes are wired; lifted Zig server 4/4; no server left running |
