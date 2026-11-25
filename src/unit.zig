@@ -29,6 +29,10 @@ pub const Param = struct {
     kind: ?[]const u8 = null,
     /// The original declares a default; callers may leave it out.
     optional: bool = false,
+    /// Ruby and JS: the default as a literal in the source language (Ruby
+    /// source, or JSON for JS), when it is one; wrappers fill omitted
+    /// arguments with it.
+    default: ?[]const u8 = null,
 };
 
 pub const Function = struct {

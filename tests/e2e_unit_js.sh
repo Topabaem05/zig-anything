@@ -125,4 +125,28 @@ expect_fail "$ZA" record fmt
 "$ZA" record fmt --module dist/fmt.js --resolve-from ../shared --node-args "--no-warnings" | tail -1
 grep -q '"fn":"label","args":\[0.0\],"ok":"\*\*\*\*\*0"' zig-anything/units/fmt/cases.jsonl
 cd "$WORK"
+echo "== stacks: a class (method-call scripts), objects in the wasm port, enable"
+mkdir -p "$WORK/jscls" && cd "$WORK/jscls"
+cp "$ROOT/tests/fixtures/jsstacks/stacks.ts" .
+"$ZA" bridge stacks.ts > bridge.txt
+grep -q "Stack(capacity: number) -> Stack" bridge.txt
+grep -q "Stack.make is static" bridge.txt
+cp "$ROOT/tests/fixtures/jsstacks/port.zig" zig/stacks/src/port.zig
+"$ZA" record stacks | tail -1
+"$ZA" diff stacks | tail -1
+"$ZA" gate stacks | tail -1
+"$ZA" enable stacks >/dev/null
+cat > t.mjs <<'JSEOF'
+import { Stack, half } from "./stacks.ts";
+const s = new Stack(2);
+if (s.push("a") !== 1 || s.push("b") !== 2 || s.peek() !== "b" || s.__zaH === undefined) throw new Error("state");
+let name = "";
+try { s.push("c"); } catch (e) { name = e.name; }
+if (name !== "RangeError") throw new Error("full: " + name);
+if (s.pop() !== "b" || s.pop() !== "a" || s.pop() !== null || half(3) !== 1.5) throw new Error("pops");
+console.log("Stack objects in the port behave like the original");
+JSEOF
+node t.mjs
+"$ZA" disable stacks >/dev/null
+cd "$WORK"
 echo "e2e unit js OK"

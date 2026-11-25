@@ -13,6 +13,29 @@ require "fiddle"
 module ZigAnything___UNIT__
   UNIT = "__UNIT__"
   FUNCTIONS = __FUNCTIONS__
+  # Ported classes: name => methods, and name => the original class.
+  CLASSES = JSON.parse(__CLASSES_Q__)
+  CLASS_OWNERS = JSON.parse(__CLASS_OWNERS_Q__)
+  # Literal defaults per callable ("f", "Class.new", "Class#m"): nil for a
+  # required parameter, "\u0000" for a default that is not a literal.
+  DEFAULTS = JSON.parse(__DEFAULTS_Q__)
+  UNFILLABLE = "\u0000"
+
+  # `args` with omitted trailing arguments filled from the literal defaults;
+  # nil when a default is not a literal; raises Ruby's ArgumentError when a
+  # required argument is missing or there are too many.
+  def self.fill(key, args)
+    defs = DEFAULTS[key]
+    return args if defs.nil? || args.size == defs.size
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected #{defs.count(&:nil?) == defs.size ? defs.size : "#{defs.count(&:nil?)}..#{defs.size}"})" if args.size > defs.size
+    missing = defs[args.size..]
+    if missing.include?(nil)
+      req = defs.count(&:nil?)
+      raise ArgumentError, "wrong number of arguments (given #{args.size}, expected #{req}#{defs.size > req ? "..#{defs.size}" : ''})"
+    end
+    return nil if missing.include?(UNFILLABLE)
+    args + missing.map { |d| eval(d, TOPLEVEL_BINDING) } # rubocop:disable Security/Eval -- literals from the source
+  end
   # Batch classes: [class name, function, position of the batched parameter].
   BATCHES = __BATCHES__
   TARGET = "__MODULE__"
@@ -60,6 +83,13 @@ module ZigAnything___UNIT__
         call: Fiddle::Function.new(lib["za_call"], [Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T, Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T, Fiddle::TYPE_VOIDP], Fiddle::TYPE_VOIDP),
         free: Fiddle::Function.new(lib["za_free"], [Fiddle::TYPE_VOIDP, Fiddle::TYPE_SIZE_T], Fiddle::TYPE_VOID),
       }
+      if (on = (lib["za_obj_new"] rescue nil))
+        up = Fiddle::TYPE_UINTPTR_T
+        fns[:obj_new] = Fiddle::Function.new(on, [U32, Fiddle::TYPE_VOIDP, U32, Fiddle::TYPE_VOIDP, U32], I32)
+        fns[:obj_call] = Fiddle::Function.new(lib["za_obj_call"], [up, Fiddle::TYPE_VOIDP, U32, Fiddle::TYPE_VOIDP, U32, Fiddle::TYPE_VOIDP, U32], I32)
+        fns[:obj_free] = Fiddle::Function.new(lib["za_obj_free"], [up], Fiddle::TYPE_VOID)
+        fns[:fetch_tagged] = Fiddle::Function.new(lib["za_fetch_tagged"], [Fiddle::TYPE_VOIDP, U32], U32)
+      end
       id = (lib["za_call_id"] rescue nil)
       if id && same_order?(lib)
         u32 = U32
@@ -146,6 +176,47 @@ module ZigAnything___UNIT__
     raise exc_class(res["err"]["type"]), res["err"]["message"]
   end
 
+  # A tagged result ('o' + value or 'e' + error, as za_call_id writes it).
+  def self.tagged(n, buf)
+    f = load!
+    if n < 0
+      raise NoMemoryError, "zig-anything: the port ran out of memory" if n == -(1 << 31)
+      cap = [buf[1] * 2, -n].max
+      buf = Thread.current[BUF_KEY] = [Fiddle::Pointer.malloc(cap, Fiddle::RUBY_FREE), cap]
+      n = f[:fetch_tagged].call(buf[0], cap)
+    end
+    data = buf[0][0, n].force_encoding("UTF-8")
+    v = JSON.parse(data.byteslice(1, n - 1))
+    return ZaCodec.dec(v) if data.getbyte(0) == 111
+    raise exc_class(v["type"]), v["message"]
+  end
+
+  def self.obj_buf
+    Thread.current[BUF_KEY] ||= [Fiddle::Pointer.malloc(1 << 16, Fiddle::RUBY_FREE), 1 << 16]
+  end
+
+  # A new object of class `name` in the port; returns its handle.
+  def self.obj_new(name, args)
+    f = load!
+    raise LoadError, "zig-anything: the library has no object entry points (rebuild it)" unless f[:obj_new]
+    payload = payload(args)
+    buf = obj_buf
+    tagged(f[:obj_new].call(FIDS[name], payload, payload.bytesize, buf[0], buf[1]), buf)
+  end
+
+  def self.obj_call(h, m, args)
+    f = load!
+    payload = payload(args)
+    buf = obj_buf
+    tagged(f[:obj_call].call(h, m, m.bytesize, payload, payload.bytesize, buf[0], buf[1]), buf)
+  end
+
+  # Frees the port's object when Ruby collects its proxy (no reference to it).
+  def self.obj_finalizer(h)
+    f = @fns
+    proc { f[:obj_free].call(h) if f }
+  end
+
   def self.log(key, text)
     File.open(cfg[key], "a") { |f| f.puts(text) } if cfg[key]
   end
@@ -155,7 +226,34 @@ module ZigAnything___UNIT__
   end
 
   FUNCTIONS.each do |n|
-    define_singleton_method(n) { |*args| call_port(n, args) }
+    next if CLASSES.key?(n)
+    define_singleton_method(n) do |*args|
+      full = fill(n, args)
+      raise ArgumentError, "zig-anything: #{n} needs its default arguments here (they are not literals)" if full.nil?
+      call_port(n, full)
+    end
+  end
+
+  # ZigAnything_<unit>::<Class>: the original's methods, objects in the port.
+  CLASSES.each do |cname, methods|
+    k = Class.new do
+      define_method(:initialize) do |*args|
+        w = ZigAnything___UNIT__
+        full = w.fill("#{cname}.new", args)
+        raise ArgumentError, "zig-anything: #{cname}.new needs its default arguments here (they are not literals)" if full.nil?
+        @__za_h = w.obj_new(cname, full)
+        ObjectSpace.define_finalizer(self, w.obj_finalizer(@__za_h))
+      end
+      methods.each do |m|
+        define_method(m) do |*a|
+          w = ZigAnything___UNIT__
+          full = w.fill("#{cname}##{m}", a)
+          raise ArgumentError, "zig-anything: #{cname}##{m} needs its default arguments here (they are not literals)" if full.nil?
+          w.obj_call(@__za_h, m, full)
+        end
+      end
+    end
+    const_set(cname, k)
   end
 
   # The original methods, saved by install (batches loop over them when the
@@ -264,6 +362,9 @@ module ZigAnything___UNIT__
         define_method(meth) do |*args|
           c = wrapper.cfg
           mode = c[:mode]
+          full = wrapper.fill(n, args)
+          return super(*args) if full.nil?
+          args = full
           return wrapper.call_port(n, args) if mode == "new" && !c[:off] && wrapper.loaded?
           return super(*args) if mode == "old" || c[:off]
           begin
@@ -293,5 +394,41 @@ module ZigAnything___UNIT__
       end
     end
     target.singleton_class.prepend(ov)
+    install_classes
+  end
+
+  # The original classes: `new` makes the object in the port (mode new) and
+  # the ported methods call it; otherwise the original's own code runs.
+  def self.install_classes
+    wrapper = self
+    CLASSES.each do |cname, methods|
+      klass = (Object.const_get(CLASS_OWNERS[cname]) rescue nil)
+      next unless klass.is_a?(Class)
+      pm = Module.new do
+        define_method(:initialize) do |*args|
+          c = wrapper.cfg
+          full = wrapper.fill("#{cname}.new", args)
+          if c[:mode] == "new" && !c[:off] && full
+            begin
+              wrapper.load!
+              @__za_h = wrapper.obj_new(cname, full)
+              ObjectSpace.define_finalizer(self, wrapper.obj_finalizer(@__za_h))
+              return
+            rescue LoadError, Fiddle::DLError => e
+              raise if c[:strict]
+              wrapper.log(:fallback_log, "#{UNIT}.#{cname} load: #{e.message}")
+            end
+          end
+          super(*args)
+        end
+        methods.each do |m|
+          define_method(m) do |*a|
+            full = @__za_h && wrapper.fill("#{cname}##{m}", a)
+            full ? wrapper.obj_call(@__za_h, m, full) : super(*a)
+          end
+        end
+      end
+      klass.prepend(pm)
+    end
   end
 end

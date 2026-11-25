@@ -34,6 +34,7 @@
 | PHP shadow | phpkit | callers get the original's result; a buggy port's mismatch is logged |
 | app state | `stateapp` (SQLite, a data folder, a webhook, floats) | `--fresh`, `--db-reset`/`--db-dump`, `--effect-env`, `--float-tolerance`, `--float-file`: a rewrite with rounding noise passes; one that keeps a removed file or skips an insert fails only on that case |
 | Python keywords and classes | `kwkit`, `stacks` | keyword-only and default parameters, `"kwargs"` inputs; `Stack` scripts 200/200, objects freed |
+| JS and Ruby classes | `jsstacks` (TS), `rbstacks` (class in a module) | `Stack` scripts 200/200 in both; enable keeps the class (`is_a?` in Ruby); defaults and arity as in the original; objects freed |
 | JS async | `asynckit` | Promises and rejections, enable, shadow |
 | go / mcp / setup | textkit, temporary HOME | 0/890 → 890/890 → enable; MCP has 19 or more tools; setup is undone |
 

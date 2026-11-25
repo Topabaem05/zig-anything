@@ -99,4 +99,24 @@ bad = sorted({m["func"] for m in r["mismatches"]})
 assert bad == ["shellescape", "shelljoin"], bad
 print("mutation caught in", bad)
 PYEOF
+echo "== stacks: a class in a module, literal defaults, enable prepends to the original class"
+mkdir -p "$WORK/rbcls" && cd "$WORK/rbcls"
+cp "$ROOT/tests/fixtures/rbstacks/stacks.rb" .
+"$ZA" bridge stacks.rb > bridge.txt
+grep -q "unit stacks: 2 function" bridge.txt
+grep -q "Stacks::Stack#secret is private" bridge.txt
+cp "$ROOT/tests/fixtures/rbstacks/port.zig" zig/stacks/src/port.zig
+"$ZA" record stacks | tail -1
+"$ZA" diff stacks | tail -1
+"$ZA" gate stacks | tail -1
+"$ZA" enable stacks >/dev/null
+out=$(ruby -e 'require "./stacks"
+s = Stacks::Stack.new(1)
+r = [s.push("x"), s.is_a?(Stacks::Stack), !s.instance_variable_get(:@__za_h).nil?, Stacks::Stack.new.push("y")]
+begin; s.push("y"); rescue => e; r << e.class; end
+begin; Stacks::Stack.new(1, 2); rescue => e; r << e.class; end
+print r.inspect')
+test "$out" = "[1, true, true, 1, IndexError, ArgumentError]"
+"$ZA" disable stacks >/dev/null
+cd "$WORK"
 echo "e2e unit ruby OK"

@@ -211,6 +211,59 @@ fn asyncList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
     return aw.toOwnedSlice();
 }
 
+/// A Ruby single-quoted string literal.
+fn rubyQuote(arena: Allocator, s: []const u8) ![]const u8 {
+    const a = try std.mem.replaceOwned(u8, arena, s, "\\", "\\\\");
+    return std.fmt.allocPrint(arena, "'{s}'", .{try std.mem.replaceOwned(u8, arena, a, "'", "\\'")});
+}
+
+/// {"f": [null, "8"], "Stack.new": [...], "Stack#push": [...]}: per callable,
+/// each parameter's literal default (null: required, or not a literal).
+/// Every callable is listed, so wrappers also know its parameter count.
+fn defaultsList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
+    var aw: Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    try w.writeByte('{');
+    var n: usize = 0;
+    const One = struct {
+        fn put(wr: *Io.Writer, count: *usize, key: []const u8, params: []const unit_mod.Param) !void {
+            if (count.* > 0) try wr.writeAll(", ");
+            count.* += 1;
+            try std.json.Stringify.encodeJsonString(key, .{}, wr);
+            try wr.writeAll(": [");
+            for (params, 0..) |p, i| {
+                if (i > 0) try wr.writeAll(", ");
+                if (p.default) |d| try std.json.Stringify.encodeJsonString(d, .{}, wr) else try wr.writeAll(if (p.optional) "\"\\u0000\"" else "null");
+            }
+            try wr.writeByte(']');
+        }
+    };
+    for (u.functions) |f| {
+        if (unit_mod.isClass(f)) {
+            try One.put(w, &n, try std.fmt.allocPrint(arena, "{s}.new", .{f.name}), f.params);
+            for (f.methods) |m| try One.put(w, &n, try std.fmt.allocPrint(arena, "{s}#{s}", .{ f.name, m.name }), m.params);
+        } else try One.put(w, &n, f.name, f.params);
+    }
+    try w.writeByte('}');
+    return aw.toOwnedSlice();
+}
+
+/// {"Stack": "Mod::Stack", ...}: ported classes and the original's full name.
+fn classOwners(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
+    var aw: Io.Writer.Allocating = .init(arena);
+    try aw.writer.writeByte('{');
+    var n: usize = 0;
+    for (u.functions) |f| if (unit_mod.isClass(f)) {
+        if (n > 0) try aw.writer.writeAll(", ");
+        n += 1;
+        try std.json.Stringify.encodeJsonString(f.name, .{}, &aw.writer);
+        try aw.writer.writeAll(": ");
+        try std.json.Stringify.encodeJsonString(f.owner orelse f.name, .{}, &aw.writer);
+    };
+    try aw.writer.writeByte('}');
+    return aw.toOwnedSlice();
+}
+
 /// {"Stack": ["push", "pop"], ...}: ported classes and their methods.
 fn classList(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
     var aw: Io.Writer.Allocating = .init(arena);
@@ -275,6 +328,11 @@ pub fn writeWrapperWith(arena: Allocator, io: Io, env: *const std.process.Enviro
         .{ "__FUNCTIONS__", try functionList(arena, u) },
         .{ "__SIGNATURES__", try signatureList(arena, u) },
         .{ "__CLASSES__", try classList(arena, u) },
+        .{ "__CLASS_OWNERS__", try classOwners(arena, u) },
+        .{ "__DEFAULTS__", try defaultsList(arena, u) },
+        .{ "__DEFAULTS_Q__", try rubyQuote(arena, try defaultsList(arena, u)) },
+        .{ "__CLASSES_Q__", try rubyQuote(arena, try classList(arena, u)) },
+        .{ "__CLASS_OWNERS_Q__", try rubyQuote(arena, try classOwners(arena, u)) },
         .{ "__ASYNC__", try asyncList(arena, u) },
         .{ "__BATCHES__", try batchList(arena, u) },
         .{ "__SOURCE_REL__", try jsonString(arena, try relFromFile(arena, io, env, u.wrapper, u.source)) },
@@ -371,6 +429,12 @@ fn phpWrapper(arena: Allocator, io: Io, env: *const std.process.Environ.Map, u: 
 fn jsExports(arena: Allocator, u: unit_mod.Unit) ![]const u8 {
     var aw: Io.Writer.Allocating = .init(arena);
     for (u.functions) |f| {
+        if (unit_mod.isClass(f)) {
+            try aw.writer.print("export const {s} = classProxy(", .{f.name});
+            try std.json.Stringify.encodeJsonString(f.name, .{}, &aw.writer);
+            try aw.writer.writeAll(", null);\n");
+            continue;
+        }
         try aw.writer.print("export {s}function {s}(...args) {{ return __zaCallPort(", .{ if (f.awaits) "async " else "", f.name });
         try std.json.Stringify.encodeJsonString(f.name, .{}, &aw.writer);
         try aw.writer.writeAll(", args); }\n");
@@ -496,7 +560,8 @@ pub fn enable(arena: Allocator, io: Io, env: *const std.process.Environ.Map, l: 
 /// original (for old/shadow modes and fallback).
 fn jsEnableBlock(arena: Allocator, u: unit_mod.Unit, rel_json: []const u8) ![]const u8 {
     for (u.functions) |f| {
-        if (f.kind) |k| if (!std.mem.eql(u8, k, "function")) return error.NotRebindable;
+        // `export function` and `export class` bindings can be reassigned.
+        if (f.kind) |k| if (!std.mem.eql(u8, k, "function") and !std.mem.eql(u8, k, "class")) return error.NotRebindable;
     }
     // Import specifiers must start with ./ or ../
     const rel = std.mem.trim(u8, rel_json, "\"");

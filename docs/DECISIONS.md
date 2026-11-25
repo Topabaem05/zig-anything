@@ -177,8 +177,8 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   first gets the object's own arena, freed with it) and methods taking `self: *Name`; method arguments live only
   during the call. zart keeps objects behind handles (`za_obj_new`, `za_obj_call` by method name, `za_obj_free`,
   which calls `deinit` when the struct has one). The proxy's `__new__` gives an object of the original class in mode
-  old or shadow, with the kill switch, or when the port does not load (not strict). Not yet: classes in other
-  languages, shadow mode for objects, native (non-JSON) method calls.
+  old or shadow, with the kill switch, or when the port does not load (not strict). Not yet: shadow mode for objects,
+  native (non-JSON) method calls.
 * **B9. JS async functions (2026-11-24).** An `async` export is a unit function with `"awaits": true` and the
   `Promise<T>` return type unwrapped to T. The port computes T synchronously; the wrapper's export is
   `async`, so callers get a Promise and a port error becomes a rejection. The driver awaits a returned Promise,
@@ -250,6 +250,20 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   answered by the handler of that name in handlers.zig; any other is forwarded with `Connection: close`, and its route
   goes to ZIG_ANYTHING_FALLBACK_LOG. Stubs come from the recorded routes. `app lift` works as for CLIs: with 0%
   fallback, the lifted server answers 404 for unknown routes and does not start the original.
+* **B12. JS and Ruby classes (2026-11-25).** The same scripts and object handles as Python classes (B8). JS:
+  `export class` bodies are read by brace matching (constructor and public methods; static, accessor, async,
+  `#private` and generic members stay in JS), the wrapper's `classProxy` keeps a handle per object over the wasm
+  `za_obj_*` exports and frees it through a FinalizationRegistry, and `enable` rebinds `export class` bindings.
+  Node's type stripping does not take TS parameter properties (`constructor(private x)`): record built output
+  with `--module` for those. Ruby: classes are read with Ripper (top level or in modules; class methods,
+  private/protected methods, setters and splat/keyword/block parameters stay in Ruby; reopened core classes such as
+  `String` are skipped), `ZigAnything_<unit>::<Class>` is the proxy, and `install` prepends a module to the original
+  class, so its objects keep their class (`is_a?`) and the ported methods call the port.
+* **B13. Literal defaults and arity in JS and Ruby wrappers (2026-11-25).** Analysis records an optional parameter's
+  default when it is a literal (numbers, strings, true/false/nil or null). The wrapper fills omitted arguments (JS:
+  every `undefined` one) from it before the port is called, native and wasm paths alike. Ruby raises its own
+  ArgumentError for too few or too many arguments; JS drops extra arguments as JS does. A default that is not a
+  literal cannot be filled: Ruby's `install` path then runs the original, and the standalone proxy raises.
 ## Build settings and memory (2026-11-23)
 
 * **T1. Build settings live in unit.json (`optimize`, `cpu`, `allocator`).** Without values, behavior is the same as

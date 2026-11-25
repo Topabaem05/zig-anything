@@ -19,6 +19,27 @@ export const UNIT = "__UNIT__";
 export const FUNCTIONS = __FUNCTIONS__;
 // Async functions: their wrappers return Promises, as the originals do.
 const ASYNC = new Set(__ASYNC__);
+// Ported classes and their methods: objects live in the port (za_obj_*).
+const CLASSES = __CLASSES__;
+// Literal defaults per callable ("f", "Class.new", "Class#m"), as JSON text:
+// null for a required parameter, "\u0000" for a default that is not a literal.
+const DEFAULTS = __DEFAULTS__;
+
+// `undefined` arguments (omitted ones included) take their literal default,
+// as in the original.
+function fill(key, args) {
+  const defs = DEFAULTS[key];
+  if (!defs) return args;
+  // Extra arguments are ignored, as JS does.
+  let out = args.length > defs.length ? args.slice(0, defs.length) : args;
+  for (let i = 0; i < defs.length; i++) {
+    if (out[i] !== undefined || defs[i] === null || defs[i] === "\u0000") continue;
+    if (out === args) out = args.slice();
+
+    out[i] = JSON.parse(defs[i]);
+  }
+  return out;
+}
 const LIB_DIR = new URL(__LIB_DIR_REL__ + "/", import.meta.url);
 const env = (globalThis.process && process.env) || {};
 // The ZIG_ANYTHING_* settings, read when the module loads; call
@@ -186,7 +207,70 @@ function putArgs(x, f, args) {
   return w.written;
 }
 
+// Objects of ported classes: freed in the port when collected here.
+const objects = new FinalizationRegistry((h) => {
+  try { load().za_obj_free(h); } catch {}
+});
+const methodNames = new Map();
+
+function readTagged(x, f, n) {
+  if (n < 0) {
+    if (n === -2147483648) throw new RangeError("zig-anything: the port ran out of memory");
+    x.za_free(f.outPtr, f.outCap);
+    f.outCap = Math.max(f.outCap * 2, -n);
+    f.outPtr = x.za_alloc(f.outCap);
+    n = x.za_fetch_tagged(f.outPtr, f.outCap);
+  }
+  const out = new Uint8Array(x.memory.buffer, f.outPtr, n);
+  const v = JSON.parse(dec.decode(out.subarray(1)));
+  if (out[0] === 111) return __zaDec(v);
+  throw makeError(v.type, v.message);
+}
+
+/** A class with the original's methods whose objects live in the port. In
+ *  mode old, with the kill switch, or when the port cannot load (and not
+ *  strict), `new` gives an object of the original class instead. */
+export function classProxy(name, original) {
+  const cid = FIDS.get(name);
+  const P = class {
+    constructor(...args) {
+      if (original && (cfg.mode !== "new" || cfg.off)) return new original(...args);
+      let x;
+      try {
+        x = load();
+      } catch (e) {
+        if (!original || cfg.strict) throw e;
+        log(cfg.fallbackLog, UNIT + "." + name + " load: " + e.message);
+        return new original(...args);
+      }
+      const f = fastState(x);
+      const len = putArgs(x, f, fill(name + ".new", args));
+      const h = readTagged(x, f, x.za_obj_new(cid, f.inPtr, len, f.outPtr, f.outCap));
+      Object.defineProperty(this, "__zaH", { value: h });
+      objects.register(this, h);
+    }
+  };
+  for (const m of CLASSES[name] || []) {
+    P.prototype[m] = function (...args) {
+      const x = load();
+      const f = fastState(x);
+      let np = methodNames.get(m);
+      if (!np) {
+        const bytes = enc.encode(m);
+        const p = x.za_alloc(bytes.length);
+        new Uint8Array(x.memory.buffer, p, bytes.length).set(bytes);
+        methodNames.set(m, (np = [p, bytes.length]));
+      }
+      const len = putArgs(x, f, fill(name + "#" + m, args));
+      return readTagged(x, f, x.za_obj_call(this.__zaH, np[0], np[1], f.inPtr, len, f.outPtr, f.outCap));
+    };
+  }
+  Object.defineProperty(P, "name", { value: name });
+  return P;
+}
+
 export function __zaCallPort(name, args) {
+  args = fill(name, args);
   const n = napi === null ? loadNapi() : napi;
   const nf = n && n[name];
   if (nf) return nf(...args);
@@ -344,6 +428,10 @@ export function install(originals) {
   const out = {};
   for (const name of FUNCTIONS) {
     if (typeof originals[name] !== "function") continue;
+    if (name in CLASSES) {
+      out[name] = classProxy(name, originals[name]);
+      continue;
+    }
     const w = wrap(name, originals[name]);
     const o = originals[name];
     out[name] = ASYNC.has(name) ? async (...a) => (cfg.mode === "shadow" && !cfg.off ? shadowAsync(name, o, a) : w(...a)) : w;
