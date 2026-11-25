@@ -144,7 +144,7 @@ grep -q "zig-anything bridge textkit.py --fn slug --batch slug:s" prof.txt
 grep -q '"schema": "zig-anything/profile@1"' zig-anything/profile.json
 echo "-- batch: SlugBatch and SplitWordsBatch match the original loop, errors included"
 expect_fail "$ZA" refresh textkit --batch slug:nope
-"$ZA" refresh textkit --batch slug:s --batch split_words:s >/dev/null
+"$ZA" refresh textkit --batch slug:s --batch split_words:s --batch clamp:x --batch mean:xs >/dev/null
 "$ZA" build textkit >/dev/null
 $PY - <<'PYEOF'
 import importlib.util, sys
@@ -164,10 +164,44 @@ except ValueError as e:
     assert str(e) == "negative limit", e
 with w.SlugBatch([]) as b:
     assert b.run() == [] and len(b) == 0
+# run_array: number results as array.array, with no int/float per item.
+import array, math, threading
+nums = list(range(-20000, 20000))
+for threads in (1, 0):
+    for gil in (None, True, False):
+        a = w.ClampBatch(nums, threads=threads, release_gil=gil).run_array(-50, 50)
+        assert type(a) is array.array and a.typecode == "q" and a.tolist() == [o.clamp(x, -50, 50) for x in nums]
+lists = [[float(j) * 0.5 for j in range(i % 7 + 1)] for i in range(2000)] + [[float("nan")]]
+got = w.MeanBatch(lists).run_array()
+want = [o.mean(x) for x in lists]
+assert got.typecode == "d" and all(x == y or (x != x and y != y) for x, y in zip(got, want))
+try:
+    w.MeanBatch([[1.0], []]).run_array()
+    raise SystemExit("expected ZeroDivisionError")
+except ZeroDivisionError:
+    pass
+try:
+    w.SlugBatch(items[:3]).run_array()
+    raise SystemExit("expected TypeError")
+except TypeError:
+    pass
+# Runs of one batch object from several threads take turns.
+cb = w.ClampBatch(nums, release_gil=True)
+want_c = cb.run(-50, 50)
+bad = []
+def go():
+    for _ in range(20):
+        if cb.run(-50, 50) != want_c or cb.run_array(-50, 50).tolist() != want_c:
+            bad.append(1)
+ts = [threading.Thread(target=go) for _ in range(4)]
+[t.start() for t in ts]
+[t.join() for t in ts]
+assert not bad
 import os
 os.environ["ZIG_ANYTHING_MODE"] = "old"
 w.refresh_config()
 assert w.SlugBatch(items[:5]).run() == [o.slug(s) for s in items[:5]]
+assert w.ClampBatch(nums[:9]).run_array(-3, 3).tolist() == [o.clamp(x, -3, 3) for x in nums[:9]]
 print("batch OK")
 PYEOF
 echo "-- mutation: naive summation must be caught in mean() only"

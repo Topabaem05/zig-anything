@@ -1339,6 +1339,8 @@ const PyApi = extern struct {
     decref: *const fn (*PyObject) callconv(.c) void,
     vectorcall: *const fn (*PyObject, [*]const *PyObject, usize, ?*PyObject) callconv(.c) ?*PyObject,
     cmethod_new: *const fn (*PyMethodDef, ?*PyObject, ?*PyObject, ?*PyObject) callconv(.c) ?*PyObject,
+    save_thread: *const fn () callconv(.c) ?*anyopaque,
+    restore_thread: *const fn (?*anyopaque) callconv(.c) void,
     t_int: *PyObject,
     t_float: *PyObject,
     t_str: *PyObject,
@@ -1643,6 +1645,32 @@ fn pyBatchOk(comptime f: anytype, comptime pi: usize) bool {
     };
 }
 
+/// The `threads` bit of a native batch call that asks for number results
+/// as bytes: 'q' (i64), 'Q' (u64) or 'd' (f64) and the native-endian values.
+const py_batch_buffer: c_longlong = 1 << 32;
+
+/// Bits 33 and 34 of `threads`: always or never release the GIL
+/// (release_gil=True/False); neither is auto.
+const py_batch_gil_on: c_longlong = 1 << 33;
+const py_batch_gil_off: c_longlong = 1 << 34;
+
+/// Estimated wall time from which a native batch releases the GIL by
+/// default. Taking it back waits up to one switch interval (5 ms) when
+/// another Python thread is busy: 20 runs of 1.5 ms took 140 ms instead of
+/// 30 ms when they released it, so a shorter run keeps it.
+const gil_release_ns = 5 * std.time.ns_per_ms;
+
+const GilMode = enum { auto, on, off };
+
+/// The array typecode of number results of type R, or 0.
+fn bufferCode(comptime R: type) u8 {
+    return switch (@typeInfo(R)) {
+        .int => |i| if (i.bits <= 64 and (i.signedness == .signed or i.bits < 64)) 'q' else if (i.bits == 64) 'Q' else 0,
+        .float => |fl| if (fl.bits <= 64) 'd' else 0,
+        else => 0,
+    };
+}
+
 fn PyBatch(comptime D: type, comptime k: usize, comptime pi: usize) type {
     return struct {
         const f = @field(D.PortType, D.functions[k]);
@@ -1728,7 +1756,7 @@ fn PyBatch(comptime D: type, comptime k: usize, comptime pi: usize) type {
         }
 
         /// args: the other arguments (as for a call, without the batched one).
-        fn run(st: *NativeBatch, self: *PyObject, args: [*]const *PyObject, nargs: isize, threads: u32) ?*PyObject {
+        fn run(st: *NativeBatch, self: *PyObject, args: [*]const *PyObject, nargs: isize, threads: u32, buffer: bool, gil_mode: GilMode) ?*PyObject {
             const nparams = info.param_types.len - first;
             // args[0] is the batch object, for the JSON fallback.
             if (nargs - 1 != nparams - 1) return pyFallback(self, args, nargs);
@@ -1764,14 +1792,41 @@ fn PyBatch(comptime D: type, comptime k: usize, comptime pi: usize) type {
             }
             q.workers = workers;
             const before = chunks[0].calls;
+            // Items and arguments are decoded: the run touches no Python
+            // object, so other Python threads may run meanwhile.
+            const release = switch (gil_mode) {
+                .on => true,
+                .off => false,
+                .auto => st.est.ns != 0 and (n - probe) * st.est.ns / workers >= gil_release_ns,
+            };
+            const gil = if (release) py.save_thread() else null;
             const ns = runParallel(Chunk2, runAll, worker, chunks, workers);
-            if (threads == 0) st.est.add(ns, chunks[0].calls - before);
+            if (gil) |ts| py.restore_thread(ts);
+            st.est.add(ns, chunks[0].calls - before);
             var calls: u64 = 0;
             for (chunks) |*c| calls += c.calls;
             _ = statAdd(&stats.calls, calls);
             const first_err = q.stopAt();
             if (first_err != no_error) {
                 for (chunks) |*c| if (c.err_index == first_err) return pyRaise(self, c.err_name, c.err_msg[0..c.err_len]);
+            }
+            const code = comptime bufferCode(R);
+            if (code != 0 and buffer) {
+                // No int or float objects: the wrapper makes an array.array.
+                const T = switch (code) {
+                    'q' => i64,
+                    'Q' => u64,
+                    else => f64,
+                };
+                const out = ra.alloc(u8, 1 + 8 * n) catch return py.err_no_memory();
+                out[0] = code;
+                if (R == T) {
+                    @memcpy(out[1..], std.mem.sliceAsBytes(results));
+                } else for (results, 0..) |r, i| {
+                    const v: T = if (code == 'd') @floatCast(r) else @intCast(r);
+                    @memcpy(out[1 + 8 * i ..][0..8], std.mem.asBytes(&v));
+                }
+                return py.bytes_from(out.ptr, @intCast(out.len));
             }
             const list = py.list_new(@intCast(n)) orelse return null;
             for (results, 0..) |r, i| {
@@ -1801,12 +1856,16 @@ fn PyBatchEntry(comptime D: type, comptime k: usize) type {
             if (nargs < 3) return null;
             var ovf: c_int = 0;
             const h = py.long_as_ll(args[0], &ovf);
-            const threads = py.long_as_ll(args[1], &ovf);
-            if (ovf != 0 or h == 0 or threads < 0) return null;
+            const mode = py.long_as_ll(args[1], &ovf);
+            if (ovf != 0 or h == 0 or mode < 0) return null;
             const st: *NativeBatch = @ptrFromInt(@as(usize, @intCast(h)));
+            // Bit 32: number results as one tagged bytes object (run_array).
+            const buffer = mode & py_batch_buffer != 0;
+            const gil: GilMode = if (mode & py_batch_gil_off != 0) .off else if (mode & py_batch_gil_on != 0) .on else .auto;
+            const threads: u32 = @intCast(@min(mode & (py_batch_buffer - 1), std.math.maxInt(u32)));
             inline for (0..nparams) |pi| {
                 if (comptime pyBatchOk(@field(D.PortType, D.functions[k]), pi)) {
-                    if (st.param == pi) return PyBatch(D, k, pi).run(st, me, args + 2, nargs - 2, @intCast(@min(threads, std.math.maxInt(u32))));
+                    if (st.param == pi) return PyBatch(D, k, pi).run(st, me, args + 2, nargs - 2, threads, buffer, gil);
                 }
             }
             return null;

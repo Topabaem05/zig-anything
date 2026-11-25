@@ -165,7 +165,13 @@ zig-anything refresh textkit --batch slug:s
 ```python
 from textkit_zig import SlugBatch
 slugs = SlugBatch(titles).run()      # same as [slug(t) for t in titles], errors included
+pages = PageCountBatch(totals).run_array(7)   # array.array('q'): no int object per result
 ```
+
+Python batches also have `run_array(*args)`, which returns number results as an `array.array` (`'q'` or `'d'`)
+instead of a list: 200,000 results in 0.25 ms instead of 2.1 ms, most of which was making int objects. Runs of one batch
+object take turns; `release_gil=True` lets other Python threads run during a run, `False` never does, and the default
+releases it for runs estimated at 5 ms or more (taking it back can wait for a busy thread's 5 ms switch interval).
 
 - **`bench`** reports time per call, plus allocations per call and peak native bytes of the port
   (`za_stats`) and the host heap (Python bytes, Ruby and Go objects, Java bytes).

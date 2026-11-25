@@ -165,7 +165,7 @@ _PY_API = ("PyLong_AsLongLongAndOverflow", "PyLong_FromLongLong", "PyLong_FromUn
            "PyBytes_AsStringAndSize", "PyBytes_FromStringAndSize", "PyList_Size", "PyList_GetItem", "PyList_New",
            "PyList_SetItem", "PyTuple_Size", "PyTuple_GetItem", "PyTuple_New", "PyTuple_SetItem", "PyDict_New",
            "PyDict_SetItemString", "PyErr_Clear", "PyErr_NoMemory", "Py_IncRef", "Py_DecRef", "PyObject_Vectorcall",
-           "PyCMethod_New")
+           "PyCMethod_New", "PyEval_SaveThread", "PyEval_RestoreThread")
 
 
 def _type_offset():
@@ -682,18 +682,28 @@ class _ZaBatch:
     """Keeps `items` in the Zig port. `run(*args)` calls the function over
     every item, with the item in the batched position and `args` around it,
     on up to `threads` threads (0: one per CPU), and returns the list of
-    results. The first failing item raises its error, as a loop would.
+    results. `run_array(*args)` returns number results as an array.array
+    ('q' or 'd') without making an int or float object per item. The first
+    failing item raises its error, as a loop would. Runs of one batch
+    object take turns. release_gil: True lets other Python threads run
+    during a run (taking the GIL back can then wait for a busy thread's
+    switch interval), False never does, None does for runs estimated at
+    5 ms or more.
     Without the port (mode old, kill switch, no library) it runs the
     original in a loop."""
 
     _fn = None
     _param = 0
 
-    def __init__(self, items, threads=0):
+    def __init__(self, items, threads=0, release_gil=None):
         self.items = list(items)
         self.threads = threads
+        self._gil = 0 if release_gil is None else (_GIL_ON if release_gil else _GIL_OFF)
         self._h = None
         self._nh = 0
+        # The port keeps one run's memory per batch: runs take turns. The
+        # GIL does not order them (long runs release it).
+        self._turn = _za_threading.Lock()
         self._lib = None
         if _cfg["mode"] == "old" or _cfg["off"]:
             return
@@ -750,10 +760,14 @@ class _ZaBatch:
 
     def _port(self, args):
         if self._nh:
-            return self._nrun(self._nh, self.threads, self, *args)
-        return self._port_json(args)
+            with self._turn:
+                return self._nrun(self._nh, self.threads | self._gil, self, *args)
+        with self._turn:
+            return self._port_json(args)
 
-    def _port_json(self, args):
+    def _port_json(self, args, packed=False):
+        """The JSON batch. Call it holding self._turn. packed: number
+        results as (typecode, little-endian bytes) instead of a list."""
         if self._h is None:
             self._json_handle()
         lib = self._lib
@@ -775,6 +789,8 @@ class _ZaBatch:
         tag = ba[0]
         if tag == 113 or tag == 100:  # 'q' / 'd': packed int64 / float64 results
             code = "q" if tag == 113 else "d"
+            if packed:
+                return code, bytes(ba[1:r])
             if _LITTLE:
                 return memoryview(ba)[1:r].cast(code).tolist()
             arr = _za_array.array(code, bytes(ba[1:r]))
@@ -788,7 +804,8 @@ class _ZaBatch:
 
     def run(self, *args):
         if self._nh and _fast[0]:
-            return self._nrun(self._nh, self.threads, self, *args)
+            with self._turn:
+                return self._nrun(self._nh, self.threads | self._gil, self, *args)
         if self._h is None and not self._nh:
             return self._loop(args)
         if _cfg["mode"] == "shadow":
@@ -807,6 +824,30 @@ class _ZaBatch:
                 raise want[2]
             return _za_dec(want[1])
         return self._port(args)
+
+    def run_array(self, *args):
+        """Like run, but number results come back as an array.array: 'q'
+        for integers, 'd' when any result is a float. TypeError when a
+        result is not a number."""
+        if self._nh and _fast[0]:
+            with self._turn:
+                r = self._nrun(self._nh, self.threads | self._gil | _BUFFER, self, *args)
+            if type(r) is bytes:
+                a = _za_array.array(chr(r[0]))
+                a.frombytes(memoryview(r)[1:])
+                return a
+            return _as_array(r)
+        if self._h is not None and not self._nh and _cfg["mode"] != "shadow":
+            with self._turn:
+                r = self._port_json(args, packed=True)
+            if type(r) is tuple:
+                a = _za_array.array(r[0])
+                a.frombytes(r[1])
+                if not _LITTLE:
+                    a.byteswap()
+                return a
+            return _as_array(r)
+        return _as_array(self.run(*args))
 
     def close(self):
         if self._nh:
@@ -827,6 +868,28 @@ class _ZaBatch:
 
     def __exit__(self, *exc):
         self.close()
+
+
+# Bits of `threads` for the native batch: number results as bytes
+# (run_array), release_gil True, release_gil False.
+_BUFFER = 1 << 32
+_GIL_ON = 1 << 33
+_GIL_OFF = 1 << 34
+
+
+def _as_array(results):
+    """Number results as an array.array ('d' when any is a float)."""
+    code = "q"
+    for x in results:
+        t = type(x)
+        if t is float:
+            code = "d"
+        elif t is not int:
+            raise TypeError("run_array: a result is %s, not a number" % t.__name__)
+    try:
+        return _za_array.array(code, results)
+    except OverflowError:
+        return _za_array.array("Q", results)
 
 
 def _batch_class(cls_name, fn, param):

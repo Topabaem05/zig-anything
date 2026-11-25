@@ -386,3 +386,18 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
 * **W1. zart reads the Windows clocks through ntdll** (`RtlGetSystemTimePrecise`, `RtlQueryPerformanceCounter`).
   Reason: `clock_gettime` does not exist there, and the runtime did not compile for Windows.
 
+## Python batch results and the GIL (2026-11-25)
+
+* **Y1. `run_array(*args)` returns number results as an `array.array`.** The native batch returns one bytes object
+  (`'q'`/`'Q'`/`'d'` + native-endian values) and the wrapper makes the array; the JSON path uses its packed results.
+  `PageCountBatch` over 200,000 items: `run` 2.1 ms, `run_array` 0.25 ms. Reason: making the int objects of a list was
+  1.8 ms of the 2.2 ms. `run` keeps returning a list, as the loop does. A result that is not a number raises
+  TypeError; errors are those of `run`.
+* **Y2. A native batch run releases the GIL when its estimated wall time is 5 ms or more.** The items and arguments are
+  decoded before, and the run touches no Python object. `release_gil=True`/`False` forces it either way. Reason: taking
+  the GIL back waits for a busy thread's switch interval: with a CPU-bound Python thread, 20 runs of 1.5 ms took 140 ms
+  instead of 30 ms when each released it. At 13 ms per run the cost was 2% and the other thread did twice the work.
+* **Y3. Runs of one batch object take turns (a lock in the wrapper).** Reason: the port keeps one run's memory per batch,
+  and once a run releases the GIL (or uses the JSON path, whose ctypes calls always release it) the GIL no longer
+  orders runs. Waiting on the lock releases the GIL.
+
