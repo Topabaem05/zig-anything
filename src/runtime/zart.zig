@@ -914,6 +914,229 @@ pub fn Dispatch(comptime Port: type, comptime names: []const []const u8) type {
     };
 }
 
+// ------------------------------------------------------------ typed calls
+
+/// An argument or the result of za_call_v: 24 bytes in C layout, so any FFI
+/// can build an array of them (cgo, JNI, P/Invoke, Fiddle, PHP FFI).
+pub const ZaArg = extern struct {
+    tag: u32,
+    _pad: u32 = 0,
+    /// bool (0/1), integer bits, f64 bits, or a pointer.
+    a: u64 = 0,
+    /// Length (bytes, UTF-16 units or items) for text and lists.
+    n: u64 = 0,
+};
+
+pub const za_null: u32 = 0;
+pub const za_bool: u32 = 1;
+pub const za_i64: u32 = 2;
+pub const za_u64: u32 = 3;
+pub const za_f64: u32 = 4;
+/// UTF-8 text: a = pointer, n = bytes.
+pub const za_str: u32 = 5;
+/// UTF-16 text (Java, C#): a = pointer, n = code units.
+pub const za_str16: u32 = 6;
+/// A list: a = pointer to n ZaArg.
+pub const za_list: u32 = 7;
+/// A list of numbers in place: a = pointer to n f64 / n i64.
+pub const za_f64s: u32 = 8;
+pub const za_i64s: u32 = 9;
+/// Results only: a tuple (several return values), a = pointer to n ZaArg.
+pub const za_tuple: u32 = 10;
+
+const VError = Allocator.Error || error{NotConverted};
+
+/// The JSON value the host's codec text would have parsed to, so decode()
+/// gives the port exactly what the JSON path gives it (errors included).
+/// NotConverted: text that is not valid Unicode (the codec sends it as a
+/// marker), or an unknown tag; the host then uses the JSON path.
+fn argValue(arena: Allocator, x: ZaArg, depth: u32) VError!Value {
+    switch (x.tag) {
+        za_null => return .null,
+        za_bool => return .{ .bool = x.a != 0 },
+        za_i64 => return intValue(arena, @as(i64, @bitCast(x.a))),
+        za_u64 => return intValue(arena, x.a),
+        za_f64 => return .{ .float = @bitCast(x.a) },
+        za_str => {
+            const s = if (x.n == 0) "" else @as([*]const u8, @ptrFromInt(@as(usize, @intCast(x.a))))[0..@intCast(x.n)];
+            if (!std.unicode.utf8ValidateSlice(s)) return error.NotConverted;
+            return .{ .string = s };
+        },
+        za_str16 => {
+            const u = if (x.n == 0) &[_]u16{} else @as([*]const u16, @ptrFromInt(@as(usize, @intCast(x.a))))[0..@intCast(x.n)];
+            const s = std.unicode.utf16LeToUtf8Alloc(arena, u) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.NotConverted,
+            };
+            return .{ .string = s };
+        },
+        za_list, za_f64s, za_i64s => {
+            if (depth > 64) return error.NotConverted;
+            const n: usize = @intCast(x.n);
+            var arr = try std.json.Array.initCapacity(arena, n);
+            if (n > 0) {
+                const p: usize = @intCast(x.a);
+                for (0..n) |i| arr.appendAssumeCapacity(switch (x.tag) {
+                    za_list => try argValue(arena, @as([*]const ZaArg, @ptrFromInt(p))[i], depth + 1),
+                    za_f64s => .{ .float = @as([*]const f64, @ptrFromInt(p))[i] },
+                    else => try intValue(arena, @as([*]const i64, @ptrFromInt(p))[i]),
+                });
+            }
+            return .{ .array = arr };
+        },
+        else => return error.NotConverted,
+    }
+}
+
+/// Integers past 2^53 cross JSON as {"$int": "..."} (writeInt), so they
+/// get that marker here too.
+fn intValue(arena: Allocator, x: anytype) Allocator.Error!Value {
+    const v: i128 = x;
+    if (v <= max_safe_int and v >= -max_safe_int) return .{ .integer = @intCast(v) };
+    var m: std.json.ObjectMap = .empty;
+    try m.put(arena, "$int", .{ .string = try std.fmt.allocPrint(arena, "{d}", .{x}) });
+    return .{ .object = m };
+}
+
+/// Stores `value` in `out` when the host can take it typed: null/void,
+/// bool, integers and floats up to 64 bits, valid UTF-8 text, and lists and
+/// tuples of those (items in `arena`). False for everything else (then it
+/// crosses as JSON).
+fn typedOut(arena: Allocator, value: anytype, out: *ZaArg) Allocator.Error!bool {
+    const T = @TypeOf(value);
+    if (T == Value or T == Bytes or comptime hasHook(T, "zartEncode")) return false;
+    switch (@typeInfo(T)) {
+        .void => out.* = .{ .tag = za_null },
+        .bool => out.* = .{ .tag = za_bool, .a = @intFromBool(value) },
+        .int => |i| {
+            if (i.bits > 64) return false;
+            out.* = if (i.signedness == .signed) .{ .tag = za_i64, .a = @bitCast(@as(i64, value)) } else .{ .tag = za_u64, .a = value };
+        },
+        .float => |f| {
+            if (f.bits > 64) return false;
+            out.* = .{ .tag = za_f64, .a = @bitCast(@as(f64, @floatCast(value))) };
+        },
+        .optional => if (value) |v| return typedOut(arena, v, out) else {
+            out.* = .{ .tag = za_null };
+        },
+        .pointer => |p| {
+            if (p.size != .slice) return false;
+            if (p.child == u8) {
+                if (!std.unicode.utf8ValidateSlice(value)) return false;
+                out.* = .{ .tag = za_str, .a = @intFromPtr(value.ptr), .n = value.len };
+                return true;
+            }
+            const items = try arena.alloc(ZaArg, value.len);
+            for (value, items) |x, *it| if (!try typedOut(arena, x, it)) return false;
+            out.* = .{ .tag = za_list, .a = @intFromPtr(items.ptr), .n = items.len };
+        },
+        .@"struct" => |st| {
+            if (!st.is_tuple) return false;
+            const items = try arena.alloc(ZaArg, st.field_names.len);
+            inline for (st.field_names, 0..) |name, i| if (!try typedOut(arena, @field(value, name), &items[i])) return false;
+            out.* = .{ .tag = za_tuple, .a = @intFromPtr(items.ptr), .n = items.len };
+        },
+        else => return false,
+    }
+    return true;
+}
+
+/// za_call_v's result codes.
+const v_ok: i32 = 0;
+const v_err: i32 = 1;
+const v_json: i32 = 2;
+const v_fallback: i32 = 3;
+const v_oom: i32 = -1;
+
+/// Error JSON ({"type","message"}) of a `{"err":...}` text, as the result.
+fn vError(text: []const u8, out: *ZaArg) i32 {
+    const t = tagged(text);
+    out.* = .{ .tag = za_str, .a = @intFromPtr(t.body.ptr), .n = t.body.len };
+    return v_err;
+}
+
+/// Calls `f` on decoded `args` (decode() as the JSON path does). Typed
+/// results go to `out` (v_ok); others as JSON text of the value (v_json);
+/// errors as JSON of {"type","message"} (v_err).
+fn invokeV(comptime f: anytype, arena: Allocator, args: []const Value, out: *ZaArg) Allocator.Error!i32 {
+    const F = @TypeOf(f);
+    const info = @typeInfo(F).@"fn";
+    var aw: Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    const takes_alloc = info.param_types.len > 0 and info.param_types[0].? == Allocator;
+    const first = if (takes_alloc) 1 else 0;
+    const want = info.param_types.len - first;
+    if (args.len != want) {
+        var buf: [96]u8 = undefined;
+        writeErr(w, "TypeError", std.fmt.bufPrint(&buf, "expected {d} arguments, got {d}", .{ want, args.len }) catch "wrong number of arguments") catch return error.OutOfMemory;
+        return vError(aw.written(), out);
+    }
+    var call_args: std.meta.ArgsTuple(F) = undefined;
+    inline for (info.param_types, 0..) |p, i| {
+        if (takes_alloc and i == 0) {
+            call_args[0] = arena;
+        } else {
+            call_args[i] = decode(p.?, arena, args[i - first]) catch |e| switch (e) {
+                error.TypeError => {
+                    var buf: [160]u8 = undefined;
+                    writeErr(w, "TypeError", std.fmt.bufPrint(&buf, "argument {d}: expected {s}", .{ i - first + 1, @typeName(p.?) }) catch "bad argument") catch return error.OutOfMemory;
+                    return vError(aw.written(), out);
+                },
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+        }
+    }
+    msg_len = 0;
+    const R = info.return_type.?;
+    const result = if (@typeInfo(R) == .error_union)
+        @call(.auto, f, call_args) catch |err| {
+            writeErr(w, @errorName(err), msg_buf[0..msg_len]) catch return error.OutOfMemory;
+            return vError(aw.written(), out);
+        }
+    else
+        @call(.auto, f, call_args);
+    if (try typedOut(arena, result, out)) return v_ok;
+    encode(w, result) catch return error.OutOfMemory;
+    const text = aw.written();
+    out.* = .{ .tag = za_str, .a = @intFromPtr(text.ptr), .n = text.len };
+    return v_json;
+}
+
+/// za_call_v(id, args, n, out): function `id` (unit.json order) with n
+/// typed arguments. Returns 0 (typed result in out), 1 (error: out is the
+/// JSON of {"type","message"}), 2 (out is the JSON of the value), 3 (an
+/// argument the host must send as JSON instead), or -1 (out of memory).
+/// Text in `out` stays valid until the next call on this thread.
+fn exportTyped(comptime D: type) void {
+    const S = struct {
+        fn callV(id: u32, args: [*]const ZaArg, n: u32, out: *ZaArg) callconv(.c) i32 {
+            return callTyped(D, id, args[0..n], out);
+        }
+    };
+    @export(&S.callV, .{ .name = "za_call_v" });
+}
+
+fn callTyped(comptime D: type, id: u32, args: []const ZaArg, out: *ZaArg) i32 {
+    if (id >= D.functions.len) return v_oom;
+    const s = scratchState();
+    s.reset();
+    const arena = s.arena.allocator();
+    const vals = arena.alloc(Value, args.len) catch return v_oom;
+    for (vals, args) |*v, x| v.* = argValue(arena, x, 0) catch |e| return switch (e) {
+        error.NotConverted => v_fallback,
+        error.OutOfMemory => v_oom,
+    };
+    _ = statAdd(&stats.calls, 1);
+    if (isPinned()) pinned_rng = Mt19937.pythonSeed0();
+    inline for (D.functions, 0..) |nm, k| {
+        if (k == id) {
+            if (comptime !isFnDecl(D.PortType, nm)) return vError("{\"err\":{\"type\":\"TypeError\",\"message\":\"a class is not a function\"}}", out);
+            return invokeV(@field(D.PortType, nm), arena, vals, out) catch v_oom;
+        }
+    }
+    return v_oom;
+}
+
 /// Exports the C ABI for a dispatcher. Call from a `comptime` block.
 pub fn exportAbi(comptime D: type) void {
     const S = struct {
@@ -1062,6 +1285,7 @@ pub fn exportAbi(comptime D: type) void {
     @export(&S.version, .{ .name = "za_abi_version" });
     @export(&pinExport, .{ .name = "za_pin" });
     exportBatch(D);
+    exportTyped(D);
     if (comptime !builtin.cpu.arch.isWasm()) exportPython(D);
 }
 
@@ -3688,6 +3912,70 @@ const TestPort = struct {
 };
 
 const TD = Dispatch(TestPort, &.{ "add", "hsv", "div", "upper", "maybe", "sum", "big", "isum" });
+
+fn outText(r: ZaArg) []const u8 {
+    return @as([*]const u8, @ptrFromInt(@as(usize, @intCast(r.a))))[0..@intCast(r.n)];
+}
+
+test "typed calls (za_call_v) decode as the JSON path does" {
+    defer if (scratch) |*sc| {
+        sc.arena.deinit();
+        scratch = null;
+    };
+    var out: ZaArg = undefined;
+    // add(i64, i64): typed i64 result.
+    try std.testing.expectEqual(v_ok, callTyped(TD, 0, &.{ .{ .tag = za_i64, .a = @bitCast(@as(i64, -3)) }, .{ .tag = za_i64, .a = 5 } }, &out));
+    try std.testing.expectEqual(za_i64, out.tag);
+    try std.testing.expectEqual(@as(i64, 2), @as(i64, @bitCast(out.a)));
+    // A float for an int parameter: the JSON path's TypeError.
+    try std.testing.expectEqual(v_err, callTyped(TD, 0, &.{ .{ .tag = za_f64, .a = @bitCast(@as(f64, 1.5)) }, .{ .tag = za_i64, .a = 5 } }, &out));
+    try std.testing.expectEqualStrings("{\"type\":\"TypeError\",\"message\":\"argument 1: expected i64\"}", outText(out));
+    // Wrong count.
+    try std.testing.expectEqual(v_err, callTyped(TD, 0, &.{.{ .tag = za_i64, .a = 1 }}, &out));
+    try std.testing.expectEqualStrings("{\"type\":\"TypeError\",\"message\":\"expected 2 arguments, got 1\"}", outText(out));
+    // div: a port error with its message.
+    try std.testing.expectEqual(v_err, callTyped(TD, 2, &.{ .{ .tag = za_f64, .a = @bitCast(@as(f64, 1)) }, .{ .tag = za_i64, .a = 0 } }, &out));
+    try std.testing.expectEqualStrings("{\"type\":\"ZeroDivisionError\",\"message\":\"float division by zero\"}", outText(out));
+    // hsv: a tuple of floats.
+    try std.testing.expectEqual(v_ok, callTyped(TD, 1, &.{ .{ .tag = za_f64, .a = @bitCast(@as(f64, 0.5)) }, .{ .tag = za_i64, .a = 1 }, .{ .tag = za_f64, .a = @bitCast(@as(f64, 2)) } }, &out));
+    try std.testing.expectEqual(za_tuple, out.tag);
+    try std.testing.expectEqual(@as(u64, 3), out.n);
+    const items = @as([*]const ZaArg, @ptrFromInt(@as(usize, @intCast(out.a))))[0..3];
+    try std.testing.expectEqual(@as(f64, 1), @as(f64, @bitCast(items[1].a)));
+    // upper: UTF-8 text in and out; UTF-16 text in.
+    const s = "abc";
+    try std.testing.expectEqual(v_ok, callTyped(TD, 3, &.{.{ .tag = za_str, .a = @intFromPtr(s.ptr), .n = s.len }}, &out));
+    try std.testing.expectEqualStrings("ABC", outText(out));
+    const u = [_]u16{ 'x', 0xe9 };
+    try std.testing.expectEqual(v_ok, callTyped(TD, 3, &.{.{ .tag = za_str16, .a = @intFromPtr(&u), .n = 2 }}, &out));
+    try std.testing.expectEqualStrings("X\u{e9}", outText(out));
+    // Not valid Unicode: the host must use the JSON path.
+    const bad = "\xff";
+    try std.testing.expectEqual(v_fallback, callTyped(TD, 3, &.{.{ .tag = za_str, .a = @intFromPtr(bad.ptr), .n = 1 }}, &out));
+    const lone = [_]u16{0xd800};
+    try std.testing.expectEqual(v_fallback, callTyped(TD, 3, &.{.{ .tag = za_str16, .a = @intFromPtr(&lone), .n = 1 }}, &out));
+    // maybe: null in, null out.
+    try std.testing.expectEqual(v_ok, callTyped(TD, 4, &.{.{ .tag = za_null }}, &out));
+    try std.testing.expectEqual(za_null, out.tag);
+    // sum: a list of floats in place, and a list of ZaArg.
+    const xs = [_]f64{ 1.5, 2.5 };
+    try std.testing.expectEqual(v_ok, callTyped(TD, 5, &.{.{ .tag = za_f64s, .a = @intFromPtr(&xs), .n = 2 }}, &out));
+    try std.testing.expectEqual(@as(f64, 4), @as(f64, @bitCast(out.a)));
+    const ys = [_]ZaArg{ .{ .tag = za_i64, .a = 2 }, .{ .tag = za_f64, .a = @bitCast(@as(f64, 0.5)) } };
+    try std.testing.expectEqual(v_ok, callTyped(TD, 5, &.{.{ .tag = za_list, .a = @intFromPtr(&ys), .n = 2 }}, &out));
+    try std.testing.expectEqual(@as(f64, 2.5), @as(f64, @bitCast(out.a)));
+    // big: an i128 result crosses as JSON (the $int marker).
+    try std.testing.expectEqual(v_json, callTyped(TD, 6, &.{}, &out));
+    try std.testing.expectEqualStrings("{\"$int\":\"1152921504606846976\"}", outText(out));
+    // isum(Allocator, label, ?[]const i32): an i64 list in place; 2^53+1 as
+    // the $int marker the JSON path would send (out of i32 range: TypeError).
+    const label = "l";
+    const ns = [_]i64{ 1, 2, 3 };
+    try std.testing.expectEqual(v_ok, callTyped(TD, 7, &.{ .{ .tag = za_str, .a = @intFromPtr(label.ptr), .n = 1 }, .{ .tag = za_i64s, .a = @intFromPtr(&ns), .n = 3 } }, &out));
+    try std.testing.expectEqual(@as(i64, 6), @as(i64, @bitCast(out.a)));
+    const huge = [_]i64{(1 << 53) + 1};
+    try std.testing.expectEqual(v_err, callTyped(TD, 7, &.{ .{ .tag = za_str, .a = @intFromPtr(label.ptr), .n = 1 }, .{ .tag = za_i64s, .a = @intFromPtr(&huge), .n = 1 } }, &out));
+}
 
 fn expectCall(name: []const u8, args: []const u8, want: []const u8) !void {
     const got = try TD.call(std.testing.allocator, name, args);

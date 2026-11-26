@@ -468,3 +468,34 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
 * **P4. `app package` replays the recording through the front door first** (as `package` needs a passing diff), unless
   `--force` is given. `--lifted` packages the lifted program, which lift has already checked, with no original.
 
+## Typed calls for Go and Java (2026-11-26)
+
+* **T1. One typed entry for every FFI host: `za_call_v(id, args, n, out)` with 24-byte tagged records** (null, bool,
+  i64, u64, f64, UTF-8 text, UTF-16 text, lists of records, f64 or i64 lists in place). zart turns them into the JSON
+  values that the host's codec text would have parsed to, with the `$int` marker past 2^53 included. The port's own
+  `decode()` then runs, so conversions and error messages are those of the JSON path, which the unit test checks.
+  Text that is not valid Unicode (a `$bytes` marker in JSON) returns code 3, and the host then sends the call as JSON.
+* **T2. Results come back typed when they can.** These are null, bool, integers and floats up to 64 bits, valid UTF-8
+  text, and lists and tuples of those (items in the call's arena). Everything else comes back as the JSON text of the
+  value (code 2), and errors as the JSON of `{type, message}` (code 1). Text stays valid until the next call on the
+  thread.
+* **T3. The host converts a typed result exactly as its decoder converts the JSON one.** Generated code reads the
+  common types directly: integers with the same range check, floats, booleans, strings, and Go tuples and slices or
+  Java primitive arrays. Anything else is first turned into the value the codec's parser would have given, then
+  decoded as before (Go `Dec`, Java `ZaJson.decode`). The e2e tests run edge cases with `ZIG_ANYTHING_TYPED=0` and
+  without it and compare the output byte for byte. They also run `diff` both ways.
+* **T4. Arguments are written into memory the host owns off the heap.** Go uses a pooled C buffer, because cgo
+  forbids passing Go memory that holds Go pointers and `runtime.Pinner` allocates. Java uses a thread-local direct
+  `ByteBuffer` with a generic JNI `callV`, and the C shim flattens the result into the same buffer. Java 21 has FFM
+  only as a preview, so it stays on JNI. M5 Pro, per call (typed vs JSON):
+
+  | | typed | JSON |
+  | --- | ---: | ---: |
+  | Go `Clamp(int, int, int)` | 52 ns | 600 ns |
+  | Go `DivMod` (two results) | 55 ns | 1,083 ns |
+  | Go `Words(string) []string` | 91 ns | 1,003 ns |
+  | Go `Mean([]float64)`, 1,000 numbers | 1.5–2.5 µs | 103 µs |
+  | Java `floorMod(int, int)` | 36 ns | 480 ns |
+  | Java `countWords(String)`, 43 chars | 91 ns | 770 ns |
+  | Java `cumsum(int[])`, 1,000 ints | 10 µs | 226 µs |
+

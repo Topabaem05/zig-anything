@@ -368,6 +368,93 @@ fn jniLibName(arena: Allocator, u: Unit) ![]const u8 {
     return std.fmt.allocPrint(arena, "{s}/zig-out/lib/lib{s}_jni.{s}", .{ u.port_dir, u.lib_base, ext });
 }
 
+/// How a Java parameter crosses za_call_v (a Za setter call, and the extra
+/// buffer bytes as a Java expression), or null for the JSON path.
+fn javaTypedArg(arena: Allocator, t: []const u8, name: []const u8, i: usize) !?struct { set: []const u8, size: ?[]const u8 } {
+    const prim = [_]struct { []const u8, []const u8 }{
+        .{ "int", "i64" },    .{ "long", "i64" },  .{ "short", "i64" },    .{ "byte", "i64" },
+        .{ "double", "f64" }, .{ "float", "f64" }, .{ "boolean", "bool" },
+    };
+    for (prim) |e| if (std.mem.eql(u8, t, e[0])) return .{ .set = try std.fmt.allocPrint(arena, ".{s}({d}, {s})", .{ e[1], i, name }), .size = null };
+    for (prim) |e| if (std.mem.eql(u8, t, boxed(e[0]))) return .{ .set = try std.fmt.allocPrint(arena, ".{s}({d}, {s})", .{ e[1], i, name }), .size = null };
+    const refs = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "String", "str", "2 * {s}.length() + 8" }, .{ "int[]", "ints", "8 * {s}.length + 8" },
+        .{ "long[]", "longs", "8 * {s}.length + 8" }, .{ "double[]", "doubles", "8 * {s}.length + 8" },
+    };
+    for (refs) |e| if (std.mem.eql(u8, t, e[0])) {
+        const sz = try std.mem.replaceOwned(u8, arena, e[2], "{s}", name);
+        return .{ .set = try std.fmt.allocPrint(arena, ".{s}({d}, {s})", .{ e[1], i, name }), .size = try std.fmt.allocPrint(arena, "({s} == null ? 0 : {s})", .{ name, sz }) };
+    };
+    return null;
+}
+
+/// A null boxed argument crosses as null (as the JSON path sends it).
+fn javaNullable(t: []const u8) bool {
+    for ([_][]const u8{ "Integer", "Long", "Short", "Byte", "Double", "Float", "Boolean" }) |b| if (std.mem.eql(u8, t, b)) return true;
+    return false;
+}
+
+/// Lines that return the decoded result `r` (an Object as call() gives it).
+fn javaReturn(w: *Io.Writer, rt: []const u8, indent: []const u8) !void {
+    if (std.mem.eql(u8, rt, "void")) return;
+    if (std.mem.indexOfScalar(u8, rt, '<') != null) {
+        try w.print("{s}@SuppressWarnings(\"unchecked\")\n{s}{s} v = ({s}) ZaJson.decode(r, new ZaJson.TypeRef<{s}>() {{}}.type);\n{s}return v;\n", .{ indent, indent, rt, rt, rt, indent });
+    } else {
+        try w.print("{s}return ({s}) ZaJson.decode(r, {s}.class);\n", .{ indent, boxed(rt), rt });
+    }
+}
+
+/// The za_call_v part of a wrapper method (nothing when a parameter keeps
+/// the JSON path). Code 3 falls through to the JSON call after it.
+fn javaTypedBlock(arena: Allocator, w: *Io.Writer, f: unit_mod.Function, id: usize, rt: []const u8) !void {
+    var sets: std.ArrayList(u8) = .empty;
+    var sizes: std.ArrayList([]const u8) = .empty;
+    for (f.params, 0..) |p, i| {
+        const t = p.ctype orelse "int";
+        const a = try javaTypedArg(arena, t, p.name, i) orelse return;
+        if (javaNullable(t)) {
+            try sets.print(arena, ";\n            if ({s} == null) zaZ.nul({d}); else zaZ{s}", .{ p.name, i, a.set });
+        } else try sets.print(arena, ";\n            zaZ{s}", .{a.set});
+        if (a.size) |z| try sizes.append(arena, z);
+    }
+    const data = if (sizes.items.len == 0) "0" else try std.mem.join(arena, " + ", sizes.items);
+    try w.print("        if (TYPED) {{\n            Za zaZ = Za.begin({d}, {s}){s};\n            int zaRc = zaZ.call({d});\n", .{ f.params.len, data, sets.items, id });
+    const ints = [_]struct { []const u8, []const u8 }{
+        .{ "int", "Integer" }, .{ "long", "Long" }, .{ "short", "Short" }, .{ "byte", "Byte" },
+    };
+    for (ints) |e| {
+        const prim = std.mem.eql(u8, rt, e[0]);
+        if (prim or std.mem.eql(u8, rt, e[1])) {
+            try w.print("            if (zaRc == 0 && zaZ.intIn({s}.MIN_VALUE, {s}.MAX_VALUE)) return ({s}) zaZ.a();\n", .{ e[1], e[1], e[0] });
+            if (!prim) try w.writeAll("            if (zaRc == 0 && zaZ.tag() == 0) return null;\n");
+        }
+    }
+    for ([_]struct { []const u8, []const u8 }{ .{ "double", "Double" }, .{ "float", "Float" } }) |e| {
+        const prim = std.mem.eql(u8, rt, e[0]);
+        if (prim or std.mem.eql(u8, rt, e[1])) {
+            try w.print("            if (zaRc == 0 && zaZ.real()) return ({s}) zaZ.asReal();\n", .{e[0]});
+            if (!prim) try w.writeAll("            if (zaRc == 0 && zaZ.tag() == 0) return null;\n");
+        }
+    }
+    if (std.mem.eql(u8, rt, "boolean") or std.mem.eql(u8, rt, "Boolean")) {
+        try w.writeAll("            if (zaRc == 0 && zaZ.tag() == 1) return zaZ.a() != 0;\n");
+        if (rt[0] == 'B') try w.writeAll("            if (zaRc == 0 && zaZ.tag() == 0) return null;\n");
+    }
+    for ([_]struct { []const u8, []const u8 }{ .{ "int[]", "intsOut" }, .{ "long[]", "longsOut" }, .{ "double[]", "doublesOut" } }) |e| {
+        if (std.mem.eql(u8, rt, e[0])) try w.print("            if (zaRc == 0) {{\n                {s} zaA = zaZ.{s}();\n                if (zaA != null) return zaA;\n            }}\n", .{ e[0], e[1] });
+    }
+    if (std.mem.eql(u8, rt, "String")) {
+        try w.writeAll("            if (zaRc == 0 && zaZ.tag() == 5) return zaZ.string();\n            if (zaRc == 0 && zaZ.tag() == 0) return null;\n");
+    }
+    if (std.mem.eql(u8, rt, "void")) {
+        try w.writeAll("            if (zaRc != 3) {\n                zaZ.value();\n                return;\n            }\n        }\n");
+        return;
+    }
+    try w.writeAll("            if (zaRc != 3) {\n                Object r = zaZ.value();\n");
+    try javaReturn(w, rt, "                ");
+    try w.writeAll("            }\n        }\n");
+}
+
 fn wrapperSource(arena: Allocator, u: Unit) ![]const u8 {
     var aw: Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
@@ -378,22 +465,17 @@ fn wrapperSource(arena: Allocator, u: Unit) ![]const u8 {
             if (i > 0) try w.writeAll(", ");
             try w.print("{s} {s}", .{ p.ctype orelse "int", p.name });
         }
-        try w.print(") {{\n        Object r = call({d}, \"{s}\", new Object[] {{", .{ fi, f.name });
+        try w.writeAll(") {\n");
+        try javaTypedBlock(arena, w, f, fi, rt);
+        try w.print("        Object r = call({d}, \"{s}\", new Object[] {{", .{ fi, f.name });
         for (f.params, 0..) |p, i| {
             if (i > 0) try w.writeAll(", ");
             try w.writeAll(p.name);
         }
         try w.writeAll("});\n");
-        if (std.mem.eql(u8, rt, "void")) {
-            try w.writeAll("    }\n");
-        } else {
-            if (std.mem.indexOfScalar(u8, rt, '<') != null) {
-                // Generic results keep their element types through a type token.
-                try w.print("        @SuppressWarnings(\"unchecked\")\n        {s} v = ({s}) ZaJson.decode(r, new ZaJson.TypeRef<{s}>() {{}}.type);\n        return v;\n    }}\n", .{ rt, rt, rt });
-            } else {
-                try w.print("        return ({s}) ZaJson.decode(r, {s}.class);\n    }}\n", .{ boxed(rt), rt });
-            }
-        }
+        // Generic results keep their element types through a type token.
+        try javaReturn(w, rt, "        ");
+        try w.writeAll("    }\n");
     }
     var names: Io.Writer.Allocating = .init(arena);
     for (u.functions, 0..) |f, i| {

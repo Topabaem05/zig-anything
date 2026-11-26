@@ -1,5 +1,5 @@
 #!/bin/sh
-# End-to-end check of unit mode for Java (JNI shim over za_call).
+# End-to-end check of unit mode for Java (JNI shim over za_call_v and za_call).
 # Usage: tests/e2e_unit_java.sh <zig-anything>   (needs a JDK 21+, python3 and zig)
 set -eu
 ZA=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
@@ -17,6 +17,8 @@ grep -q '"type":"ArithmeticException"' zig-anything/units/textops/cases.jsonl
 expect_fail "$ZA" diff textops
 cp "$ROOT/tests/fixtures/jkit/port.zig" zig/textops/src/port.zig
 "$ZA" diff textops
+# The same cases with every call on JSON (no za_call_v).
+ZIG_ANYTHING_TYPED=0 "$ZA" diff textops | tail -1
 "$ZA" gate textops
 echo "-- bench and tune measure the Java port (za_call_id path)"
 "$ZA" bench textops --min-ms 20
@@ -45,6 +47,42 @@ public class Caller {
 JEOF
 javac -nowarn -d caller/classes caller/Caller.java zig/textops/java/zigport/ZigPort.java zig/textops/java/zigport/ZaJson.java
 test "$(java -cp caller/classes Caller 2>/dev/null)" = "2 [2147483647, -2147483648] 2 ArithmeticException fast=true"
+
+echo "-- typed calls (za_call_v) and JSON calls give the same answers, edge cases included"
+cat > caller/Edge.java <<'JEOF'
+import zigport.ZigPort;
+
+public class Edge {
+    interface F { Object get(); }
+    static void t(String name, F f) {
+        try {
+            Object v = f.get();
+            System.out.println(name + " " + (v instanceof int[] a ? java.util.Arrays.toString(a) : String.valueOf(v)));
+        } catch (RuntimeException e) {
+            System.out.println(name + " " + e.getClass().getSimpleName() + ": " + e.getMessage());
+        }
+    }
+    public static void main(String[] args) {
+        t("floorMod", () -> ZigPort.floorMod(-7, 3));
+        t("floorMod0", () -> ZigPort.floorMod(1, 0));
+        t("cumsum", () -> ZigPort.cumsum(new int[] {Integer.MAX_VALUE, 1, 2}));
+        t("cumsum-null", () -> ZigPort.cumsum(null));
+        t("cumsum-empty", () -> ZigPort.cumsum(new int[0]));
+        t("pal", () -> ZigPort.isPalindrome("Racecar"));
+        t("pal-surrogates", () -> ZigPort.isPalindrome("a\ud83d\ude00a"));
+        t("pal-lone-surrogate", () -> ZigPort.isPalindrome("a\ud800a"));
+        t("pal-null", () -> ZigPort.isPalindrome(null));
+        t("words", () -> ZigPort.countWords("  a\tb  \u00e9 "));
+        t("add", () -> ZigPort.checkedAdd(Long.MAX_VALUE - 1, 1));
+        t("add-overflow", () -> ZigPort.checkedAdd(Long.MAX_VALUE, 1));
+    }
+}
+JEOF
+javac -nowarn -d caller/classes caller/Edge.java zig/textops/java/zigport/ZigPort.java zig/textops/java/zigport/ZaJson.java
+java -cp caller/classes Edge > typed.txt
+ZIG_ANYTHING_TYPED=0 java -cp caller/classes Edge > json.txt
+cat typed.txt
+cmp typed.txt json.txt
 
 echo "-- mutation: truncating remainder is caught in floorMod only"
 sed 's/return @mod(a, b);/return @rem(a, b);/' "$ROOT/tests/fixtures/jkit/port.zig" > zig/textops/src/port.zig

@@ -18,6 +18,8 @@ grep -q '"type":"error","message":"mean of empty input"' zig-anything/units/goki
 expect_fail "$ZA" diff gokit
 cp "$ROOT/tests/fixtures/gokit/port.zig" zig/gokit/src/port.zig
 "$ZA" diff gokit
+# The same cases with every call on JSON (no za_call_v).
+ZIG_ANYTHING_TYPED=0 "$ZA" diff gokit | tail -1
 "$ZA" gate gokit
 echo "-- bench and tune measure the Go port"
 "$ZA" bench gokit --min-ms 10
@@ -88,6 +90,48 @@ GOEOF
 (cd caller && GOWORK=off GOFLAGS=-mod=mod go run .) > caller.txt
 cat caller.txt
 test "$(cat caller.txt)" = "-3 -1 [a b c] olléh 0 mean of empty input"
+
+echo "-- typed calls (za_call_v) and JSON calls give the same answers, edge cases included"
+mkdir -p edge
+printf 'module edge\n\ngo 1.21\n\nrequire zigport v0.0.0\nreplace zigport => %s/zig/gokit/go/zigport\n' "$WORK" > edge/go.mod
+cat > edge/main.go <<'GOEOF'
+package main
+
+import (
+	"fmt"
+	"math"
+
+	"zigport"
+)
+
+func try(name string, f func() any) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Printf("%s panic %v\n", name, r)
+		}
+	}()
+	fmt.Printf("%s %#v\n", name, f())
+}
+
+func main() {
+	try("clamp", func() any { return zigport.Clamp(5, 1, 10) })
+	try("clamp-big", func() any { return zigport.Clamp(1<<60, -(1 << 62), 1<<62) })
+	try("clamp-bad", func() any { return zigport.Clamp(1, 2, 0) })
+	try("divmod", func() any { q, r := zigport.DivMod(-7, 2); return [2]int{q, r} })
+	try("divmod0", func() any { q, r := zigport.DivMod(1, 0); return [2]int{q, r} })
+	try("words", func() any { return zigport.Words("a\u3000b  c") })
+	try("words-empty", func() any { return zigport.Words("") })
+	try("reverse", func() any { return zigport.Reverse("héllo") })
+	try("reverse-bad-utf8", func() any { return zigport.Reverse("a\xffb") })
+	try("mean", func() any { m, err := zigport.Mean([]float64{1, 2, math.Inf(1)}); return fmt.Sprint(m, err) })
+	try("mean-nan", func() any { m, err := zigport.Mean([]float64{math.NaN()}); return fmt.Sprint(m, err) })
+	try("mean-nil", func() any { m, err := zigport.Mean(nil); return fmt.Sprint(m, err) })
+}
+GOEOF
+(cd edge && GOWORK=off GOFLAGS=-mod=mod go run .) > typed.txt
+(cd edge && ZIG_ANYTHING_TYPED=0 GOWORK=off GOFLAGS=-mod=mod go run .) > json.txt
+cat typed.txt
+cmp typed.txt json.txt
 
 echo "-- mutation: missing U+2028 in the space set is caught in Words only"
 sed 's/0x2028, 0x2029,/0x2029,/' "$ROOT/tests/fixtures/gokit/port.zig" > zig/gokit/src/port.zig

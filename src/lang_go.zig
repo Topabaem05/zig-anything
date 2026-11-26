@@ -297,6 +297,107 @@ fn driverDir(arena: Allocator, u: Unit) ![]const u8 {
     return std.fs.path.join(arena, &.{ unit_mod.root_dir, "units", u.name, "go" });
 }
 
+/// How a Go parameter type crosses za_call_v: the setter call and the
+/// buffer space it needs (Go expressions), or null for the JSON path.
+fn typedArg(arena: Allocator, t: []const u8, name: []const u8, i: usize) !?struct { set: []const u8, size: ?[]const u8 } {
+    const ints = [_][]const u8{ "int", "int64", "int32", "int16", "int8", "rune" };
+    const uints = [_][]const u8{ "uint", "uint64", "uint32", "uint16", "uint8", "byte" };
+    for (ints) |x| if (std.mem.eql(u8, t, x)) return .{ .set = try std.fmt.allocPrint(arena, "zaB.setInt(zaB.arg({d}), int64({s}))", .{ i, name }), .size = null };
+    for (uints) |x| if (std.mem.eql(u8, t, x)) return .{ .set = try std.fmt.allocPrint(arena, "zaB.setUint(zaB.arg({d}), uint64({s}))", .{ i, name }), .size = null };
+    if (std.mem.eql(u8, t, "float64") or std.mem.eql(u8, t, "float32")) return .{ .set = try std.fmt.allocPrint(arena, "zaB.setF64(zaB.arg({d}), float64({s}))", .{ i, name }), .size = null };
+    if (std.mem.eql(u8, t, "bool")) return .{ .set = try std.fmt.allocPrint(arena, "zaB.setBool(zaB.arg({d}), {s})", .{ i, name }), .size = null };
+    if (std.mem.eql(u8, t, "string")) return .{ .set = try std.fmt.allocPrint(arena, "zaB.setStr(zaB.arg({d}), {s})", .{ i, name }), .size = try std.fmt.allocPrint(arena, "len({s}) + 7", .{name}) };
+    if (std.mem.eql(u8, t, "[]float64")) return .{ .set = try std.fmt.allocPrint(arena, "zaB.setF64s(zaB.arg({d}), {s})", .{ i, name }), .size = try std.fmt.allocPrint(arena, "8*len({s}) + 7", .{name}) };
+    for ([_][]const u8{ "[]int", "[]int64", "[]int32", "[]int16", "[]int8" }) |x| if (std.mem.eql(u8, t, x))
+        return .{ .set = try std.fmt.allocPrint(arena, "zaSetInts(zaB, zaB.arg({d}), {s})", .{ i, name }), .size = try std.fmt.allocPrint(arena, "8*len({s}) + 7", .{name}) };
+    if (std.mem.eql(u8, t, "[]string")) return .{ .set = try std.fmt.allocPrint(arena, "zaB.setStrs(zaB.arg({d}), {s})", .{ i, name }), .size = try std.fmt.allocPrint(arena, "zaStrsSize({s})", .{name}) };
+    return null;
+}
+
+/// Direct conversion of a typed result (the ZaArg pointer `r`) to Go type
+/// t, as `zaX(r, ...)`; see zaI64 & co. Null: the general path.
+fn typedResult(arena: Allocator, t: []const u8, r: []const u8) !?[]const u8 {
+    const table = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "int", "zaI64", ", 64" },    .{ "int64", "zaI64", ", 64" },  .{ "int32", "zaI64", ", 32" },
+        .{ "int16", "zaI64", ", 16" },  .{ "int8", "zaI64", ", 8" },    .{ "rune", "zaI64", ", 32" },
+        .{ "uint", "zaU64", ", 64" },   .{ "uint64", "zaU64", ", 64" }, .{ "uint32", "zaU64", ", 32" },
+        .{ "uint16", "zaU64", ", 16" }, .{ "uint8", "zaU64", ", 8" },   .{ "byte", "zaU64", ", 8" },
+        .{ "float64", "zaF64", "" },    .{ "float32", "zaF64", "" },    .{ "bool", "zaBool", "" },
+        .{ "string", "zaStr", "" },
+    };
+    for (table) |e| if (std.mem.eql(u8, t, e[0])) return try std.fmt.allocPrint(arena, "{s}({s}{s})", .{ e[1], r, e[2] });
+    return null;
+}
+
+/// The za_call_v part of a wrapper function (nothing when a parameter
+/// keeps the JSON path). Code 3 falls through to the JSON code after it.
+fn typedBlock(arena: Allocator, w: *Io.Writer, f: unit_mod.Function, id: u32, values: []const []const u8, has_err: bool) !void {
+    var sets: std.ArrayList([]const u8) = .empty;
+    var sizes: std.ArrayList([]const u8) = .empty;
+    for (f.params, 0..) |p, i| {
+        const t = try typedArg(arena, p.ctype orelse "int", p.name, i) orelse return;
+        try sets.append(arena, t.set);
+        if (t.size) |z| try sizes.append(arena, z);
+    }
+    const data = if (sizes.items.len == 0) "0" else try std.mem.join(arena, " + ", sizes.items);
+    try w.print("\tif zaTyped() {{\n\t\tzaB := zaGet({d}, {s})\n", .{ f.params.len, data });
+    for (sets.items) |x| try w.print("\t\t{s}\n", .{x});
+    try w.print("\t\tzaRc := zaB.call({d})\n", .{id});
+    const nil_err: []const u8 = if (has_err) ", nil" else "";
+    if (values.len == 0) {
+        try w.print("\t\tif zaRc == 0 {{\n\t\t\tzaPut(zaB)\n\t\t\treturn{s}\n\t\t}}\n", .{if (has_err) " nil" else ""});
+    } else if (values.len == 1) {
+        const t = values[0];
+        if (try typedResult(arena, t, "zaB.out()")) |get| {
+            try w.print("\t\tif zaRc == 0 {{\n\t\t\tif zaV, zaOk := {s}; zaOk {{\n\t\t\t\tzaPut(zaB)\n\t\t\t\treturn {s}(zaV){s}\n\t\t\t}}\n\t\t}}\n", .{ get, t, nil_err });
+        } else if (std.mem.startsWith(u8, t, "[]")) if (try typedResult(arena, t[2..], "&zaIt[zaI]")) |get| {
+            try w.print("\t\tif zaRc == 0 && zaB.out().tag == 7 {{\n\t\t\tzaIt := zaItems(zaB.out())\n\t\t\tzaS := make({s}, len(zaIt))\n\t\t\tzaAll := true\n\t\t\tfor zaI := range zaIt {{\n\t\t\t\tzaX, zaOk := {s}\n\t\t\t\tif !zaOk {{\n\t\t\t\t\tzaAll = false\n\t\t\t\t\tbreak\n\t\t\t\t}}\n\t\t\t\tzaS[zaI] = {s}(zaX)\n\t\t\t}}\n\t\t\tif zaAll {{\n\t\t\t\tzaPut(zaB)\n\t\t\t\treturn zaS{s}\n\t\t\t}}\n\t\t}}\n", .{ t, get, t[2..], nil_err });
+        };
+    } else {
+        var gets: std.ArrayList([]const u8) = .empty;
+        for (values, 0..) |t, i| {
+            const g = try typedResult(arena, t, try std.fmt.allocPrint(arena, "&zaIt[{d}]", .{i})) orelse break;
+            try gets.append(arena, g);
+        }
+        if (gets.items.len == values.len) {
+            try w.print("\t\tif zaRc == 0 && zaB.out().tag == 10 && zaB.out().n == {d} {{\n\t\t\tzaIt := zaItems(zaB.out())\n", .{values.len});
+            var oks: std.ArrayList(u8) = .empty;
+            var vals: std.ArrayList(u8) = .empty;
+            for (gets.items, values, 0..) |g, t, i| {
+                try w.print("\t\t\tzaV{d}, zaOk{d} := {s}\n", .{ i, i, g });
+                if (i > 0) {
+                    try oks.appendSlice(arena, " && ");
+                    try vals.appendSlice(arena, ", ");
+                }
+                try oks.print(arena, "zaOk{d}", .{i});
+                try vals.print(arena, "{s}(zaV{d})", .{ t, i });
+            }
+            try w.print("\t\t\tif {s} {{\n\t\t\t\tzaPut(zaB)\n\t\t\t\treturn {s}{s}\n\t\t\t}}\n\t\t}}\n", .{ oks.items, vals.items, nil_err });
+        }
+    }
+    try w.writeAll("\t\tif zaRc != 3 {\n");
+    var outs: std.ArrayList(u8) = .empty;
+    var rets: std.ArrayList(u8) = .empty;
+    for (values, 0..) |t, i| {
+        try w.print("\t\t\tvar zaT{d} {s}\n", .{ i, t });
+        if (i > 0) {
+            try outs.appendSlice(arena, ", ");
+            try rets.appendSlice(arena, ", ");
+        }
+        try outs.print(arena, "&zaT{d}", .{i});
+        try rets.print(arena, "zaT{d}", .{i});
+    }
+    const out_list = if (values.len == 0) "nil" else try std.fmt.allocPrint(arena, "[]any{{{s}}}", .{outs.items});
+    if (has_err) {
+        const sep: []const u8 = if (values.len > 0) ", " else "";
+        try w.print("\t\t\tzaErr := zaB.finish(zaRc, \"{s}\", {s})\n\t\t\treturn {s}{s}zaErr\n", .{ f.name, out_list, rets.items, sep });
+    } else {
+        try w.print("\t\t\tif zaErr := zaB.finish(zaRc, \"{s}\", {s}); zaErr != nil {{\n\t\t\t\tpanic(zaErr.Error())\n\t\t\t}}\n", .{ f.name, out_list });
+        try w.print("\t\t\treturn{s}{s}\n", .{ if (values.len > 0) " " else "", rets.items });
+    }
+    try w.writeAll("\t\t}\n\t\tzaPut(zaB)\n\t}\n");
+}
+
 /// Typed wrapper functions with the original signatures.
 fn wrapperFuncs(arena: Allocator, u: Unit) ![]const u8 {
     var aw: Io.Writer.Allocating = .init(arena);
@@ -308,7 +409,7 @@ fn wrapperFuncs(arena: Allocator, u: Unit) ![]const u8 {
         try w.print("\"{s}\"", .{f.name});
     }
     try w.writeAll("}\n");
-    for (u.functions) |f| {
+    for (u.functions, 0..) |f, fi| {
         var results: std.ArrayList([]const u8) = .empty;
         if (f.creturns) |cr| if (cr.len > 0) {
             var it = std.mem.splitScalar(u8, cr, ',');
@@ -324,6 +425,7 @@ fn wrapperFuncs(arena: Allocator, u: Unit) ![]const u8 {
         try w.writeAll(")");
         if (results.items.len == 1) try w.print(" {s}", .{results.items[0]}) else if (results.items.len > 1) try w.print(" ({s})", .{try std.mem.join(arena, ", ", results.items)});
         try w.writeAll(" {\n");
+        try typedBlock(arena, w, f, @intCast(fi), values, has_err);
         for (values, 0..) |t, i| try w.print("\tvar r{d} {s}\n", .{ i, t });
         var args: std.ArrayList(u8) = .empty;
         for (f.params, 0..) |p, i| {
