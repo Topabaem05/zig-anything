@@ -117,6 +117,18 @@ pub fn driverCommand(ctx: Ctx, l: Lang, u: ?Unit) ![]const []const u8 {
         .go => try @import("lang_go.zig").driverArgv(ctx, u orelse return error.NeedUnit),
         .java, .kotlin => try @import("lang_java.zig").driverArgv(ctx, u orelse return error.NeedUnit),
         .csharp => try @import("lang_csharp.zig").driverArgv(ctx, u orelse return error.NeedUnit),
+        .php => blk: {
+            const argv = try lang_mod.driverArgv(ctx.arena, ctx.io, l, if (u) |x| x.interpreter else l.defaultInterpreter());
+            // The unit's extension for typed calls, when it was built.
+            const x = u orelse break :blk argv;
+            const ext = try @import("lang_php.zig").extensionPath(ctx, x);
+            const abs = Io.Dir.cwd().realPathFileAlloc(ctx.io, ext, ctx.arena) catch break :blk argv;
+            var out: std.ArrayList([]const u8) = .empty;
+            try out.append(ctx.arena, argv[0]);
+            try out.appendSlice(ctx.arena, &.{ "-d", try std.fmt.allocPrint(ctx.arena, "extension={s}", .{abs}) });
+            try out.appendSlice(ctx.arena, argv[1..]);
+            break :blk out.items;
+        },
         else => try lang_mod.driverArgv(ctx.arena, ctx.io, l, if (u) |x| x.interpreter else l.defaultInterpreter()),
     };
 }
@@ -770,6 +782,8 @@ pub fn buildPort(ctx: Ctx, u: Unit, l: Lang, optimize: []const u8) !bool {
     }
     if (l == .go) try @import("lang_go.zig").afterBuild(ctx, u);
     if (l.isJvm()) try @import("lang_java.zig").afterBuild(ctx, u);
+    if (l == .ruby) try @import("lang_ruby.zig").afterBuild(ctx, u);
+    if (l == .php) try @import("lang_php.zig").afterBuild(ctx, u);
     return true;
 }
 

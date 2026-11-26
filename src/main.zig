@@ -119,10 +119,10 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(arena);
 
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_fw: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
+    var stdout_fw: Io.File.Writer = .initStreaming(.stdout(), io, &stdout_buf);
     const out = &stdout_fw.interface;
     var stderr_buf: [4096]u8 = undefined;
-    var stderr_fw: Io.File.Writer = .init(.stderr(), io, &stderr_buf);
+    var stderr_fw: Io.File.Writer = .initStreaming(.stderr(), io, &stderr_buf);
     const err = &stderr_fw.interface;
     defer out.flush() catch {};
     defer err.flush() catch {};

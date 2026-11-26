@@ -506,4 +506,31 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   Other result types are rebuilt as the JSON the port would have written and go through the codec's `Dec`. M5 Pro:
   `Clamp(long, long, long)` 56 ns (JSON 516 ns), `CountVowels(string)` with 43 chars 117 ns (497 ns), `Mean(double[])`
   of 1,000 numbers 2.6 µs (85 µs), `Range(int) -> List<int>` 200 ns (1.8 µs).
+* **T6. Ruby and PHP make the typed call in a small C extension, not through Fiddle or FFI.** Measured on the M5 Pro,
+  an empty Fiddle call costs 445 ns and `pack`/`unpack` about 130 ns each. A typed `shellescape` over Fiddle took
+  2.3 µs, against 2.0 µs on JSON. Over PHP's FFI, typed `slug` and `words` were slower than JSON too. So `build` compiles
+  one generic extension per unit with `zig cc`, against the headers of the `ruby` on PATH (`RbConfig`) or of
+  `php-config`. It converts the host's values to records and back in C, under the GVL or in PHP's single thread. It
+  gets `za_call_v` from the port library (Ruby passes the address from Fiddle; PHP `dlopen`s the library) and does not
+  link against it. A Ruby miss returns its own `Miss` object, because another thread may run before the caller reads
+  the reason. Without the headers, or for another Ruby or PHP than the build's, the wrappers keep the JSON path.
+  PHP cannot load an extension by path from a script (`enable_dl` is off), so it is loaded with `-d extension=`, which
+  the driver passes, or with php.ini. M5 Pro:
+
+  | | extension | JSON |
+  | --- | ---: | ---: |
+  | Ruby `shellescape` | 218 ns | 2,041 ns |
+  | Ruby `shellsplit` | 318 ns | 2,355 ns |
+  | Ruby `shelljoin` (5 strings) | 262 ns | 4,676 ns |
+  | PHP `clamp` | 110 ns | 686 ns |
+  | PHP `slug` | 109 ns | 577 ns |
+  | PHP `words` | 152 ns | 916 ns |
+  | PHP `mean`, 1,000 numbers | 7.6 µs | 116 µs |
+
+* **T7. zig-anything and the generated front doors write stdout and stderr as a stream.** `File.Writer.init` writes
+  at positions it tracks itself, starting at 0. When a script sends several commands to one file (`{ a; b; } > log`),
+  each command overwrote the output of the ones before it. This was found when the e2e logs lost lines. The old build
+  overwrote a line written before it, and the streaming writer keeps it.
+* PHP 8.6 deprecates calling `FFI::new()` statically, and the warning broke the PHP wrapper's output. The wrapper now
+  calls `new` on its FFI instance.
 

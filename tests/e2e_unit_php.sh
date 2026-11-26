@@ -1,5 +1,5 @@
 #!/bin/sh
-# End-to-end check of unit mode for PHP (wrapper over ext-ffi).
+# End-to-end check of unit mode for PHP (wrapper over ext-ffi and the unit's extension).
 # Usage: tests/e2e_unit_php.sh <zig-anything>   (needs php 8.1+ with ffi, python3 and zig)
 set -eu
 ZA=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
@@ -20,7 +20,45 @@ grep -q '"type":"InvalidArgumentException"' zig-anything/units/phpkit/cases.json
 expect_fail "$ZA" diff phpkit
 cp "$ROOT/tests/fixtures/phpkit/port.zig" zig/phpkit/src/port.zig
 "$ZA" diff phpkit
+# The same cases with every call on JSON (no extension calls, no za_call_v).
+ZIG_ANYTHING_TYPED=0 "$ZA" diff phpkit | tail -1
 "$ZA" gate phpkit
+
+echo "-- typed calls (the za_phpkit extension over za_call_v) and JSON calls give the same answers"
+EXT="-d extension=$WORK/zig/phpkit/zig-out/lib/za_phpkit.so"
+cat > edge.php <<'PHPEOF'
+<?php
+require __DIR__ . '/zig/phpkit/php/phpkit_zig.php';
+use function App\Text\{slug, clamp, int_div, mean, words};
+function t($name, $f) {
+    try { $v = $f(); echo $name, ' ', var_export($v, true), "\n"; }
+    catch (\Throwable $e) { echo $name, ' ', get_class($e), ': ', $e->getMessage(), "\n"; }
+}
+t('slug', fn() => slug("H\u{e9}llo, W\u{f6}rld!"));
+t('slug-empty', fn() => slug(""));
+t('slug-bad-utf8', fn() => slug("a\xffb"));
+t('clamp', fn() => clamp(9, 1, 5));
+t('clamp-big', fn() => clamp(PHP_INT_MAX, PHP_INT_MIN, PHP_INT_MAX));
+t('clamp-bad', fn() => clamp(1, 5, 2));
+t('div', fn() => int_div(-7, 2));
+t('div0', fn() => int_div(1, 0));
+t('div-min', fn() => int_div(PHP_INT_MIN, -1));
+t('mean', fn() => mean([1, 2.5, 4]));
+t('mean-empty', fn() => mean([]));
+t('mean-nan', fn() => mean([NAN]));
+t('mean-inf', fn() => mean([INF, 1]));
+t('mean-map', fn() => mean(['a' => 1]));
+t('mean-strings', fn() => mean(['1', '2']));
+t('words', fn() => implode('|', words("  a b  c d ")));
+t('words-limit', fn() => implode('|', words("x y z", 1)));
+PHPEOF
+php $EXT -r 'exit(function_exists("za_v_call_phpkit") ? 0 : 1);'
+php $EXT edge.php > typed.txt
+ZIG_ANYTHING_TYPED=0 php $EXT edge.php > json.txt
+php edge.php > noext.txt
+cat typed.txt
+cmp typed.txt json.txt
+cmp typed.txt noext.txt
 "$ZA" bench phpkit --min-ms 10
 grep -q '"port_native_allocs"' zig-anything/units/phpkit/bench.json
 

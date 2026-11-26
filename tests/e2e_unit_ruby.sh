@@ -30,7 +30,46 @@ grep -q '"type":"ArgumentError"' zig-anything/units/shellwords/cases.jsonl
 expect_fail "$ZA" diff shellwords
 cp "$ROOT/tests/fixtures/shellwords/port.zig" zig/shellwords/src/port.zig
 "$ZA" diff shellwords
+# The same cases with every call on JSON (no C extension, no za_call_v).
+ZIG_ANYTHING_TYPED=0 "$ZA" diff shellwords | tail -1
 "$ZA" gate shellwords
+echo "-- typed calls (the C extension over za_call_v) and JSON calls give the same answers"
+ls zig/shellwords/zig-out/lib/za_rb_shellwords.*
+cat > edge.rb <<'RBEOF'
+# encoding: utf-8
+require "./zig/shellwords/ruby/shellwords_zig"
+w = ZigAnything_shellwords
+def t(name)
+  v = yield
+  puts "#{name} #{v.inspect} #{v.is_a?(String) ? v.encoding : ''}"
+rescue StandardError => e
+  puts "#{name} #{e.class}: #{e.message}"
+end
+t("native") { w.load![:native].nil? ? "off" : "on" }
+t("escape") { w.call_port("shellescape", ["it's h\u00e9llo"]) }
+t("escape-empty") { w.call_port("shellescape", [""]) }
+t("escape-binary") { w.call_port("shellescape", ["\xff".b]) }
+t("escape-ascii-binary") { w.call_port("shellescape", ["ab c".b]) }
+t("escape-latin1") { w.call_port("shellescape", ["caf\xe9".force_encoding("ISO-8859-1")]) }
+t("escape-int") { w.call_port("shellescape", [42]) }
+t("escape-nil") { w.call_port("shellescape", [nil]) }
+t("split") { w.call_port("shellsplit", ["a 'b c' d\\ e"]) }
+t("split-bad") { w.call_port("shellsplit", ["bad 'quote"]) }
+t("join") { w.call_port("shelljoin", [["a b", "c", ""]]) }
+t("join-empty") { w.call_port("shelljoin", [[]]) }
+t("join-mixed") { w.call_port("shelljoin", [["a", 1]]) }
+t("join-symbol") { w.call_port("shelljoin", [[:a]]) }
+t("arity") { w.call_port("shellescape", ["a", "b"]) }
+t("big-int") { w.call_port("shellescape", [1 << 70]) }
+t("float") { w.call_port("shellescape", [Float::NAN]) }
+RBEOF
+ruby edge.rb > typed.txt
+ZIG_ANYTHING_TYPED=0 ruby edge.rb > json.txt
+cat typed.txt
+grep -q "^native \"on\"" typed.txt && grep -q "^native \"off\"" json.txt
+tail -n +2 typed.txt > typed.body
+tail -n +2 json.txt > json.body
+cmp typed.body json.body
 echo "-- record --from-tests: calls made by a minitest suite become cases"
 cat > test_shellwords.rb <<'RBEOF'
 require "minitest/autorun"

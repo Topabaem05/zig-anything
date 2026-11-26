@@ -53,10 +53,10 @@ safe way to switch it on, and a gate that says when the port is done.
 | C | `.c` functions | the original built with `zig cc`, one fork per call (crashes are recorded too) | `export fn` with the original symbols: relink and you are done |
 | TypeScript / JavaScript | module functions (`.ts` runs directly) | Node driver | wasm32 module; `enable` rebinds `export function`s |
 | Go | package functions, structs included | generated Go driver module | typed cgo wrapper package `zigport` with the original signatures and struct types (`za_call_v` for numbers, text and lists) |
-| Ruby | module functions | Ruby driver | Fiddle wrapper; `enable` prepends it, aliases included |
+| Ruby | module functions | Ruby driver | Fiddle wrapper, plus a small C extension for typed calls when the Ruby headers are there; `enable` prepends it, aliases included |
 | Java | `public static` methods | generated reflection driver | `zigport.ZigPort` with the original signatures (JNI, `za_call_v` for numbers, text and arrays) |
 | Kotlin | top-level functions (nullable types, `List`, `Map`) | `kotlinc`, then the Java driver on `<File>Kt` | the same `zigport.ZigPort` (JNI), callable from Kotlin |
-| PHP | top-level functions, namespaces included | PHP driver (`token_get_all`) | `ext-ffi` wrapper that you `require` in place of the original; shadow mode runs both |
+| PHP | top-level functions, namespaces included | PHP driver (`token_get_all`) | `ext-ffi` wrapper that you `require` in place of the original, plus the extension `za_<unit>` for typed calls when it is loaded (`-d extension=` or php.ini); shadow mode runs both |
 | C# | `public static` methods of a file or folder | a .NET driver built with the sources (`dotnet build`), signatures by reflection | `<namespace>.Zig.<Class>` with the original methods, over `za_call_v` (numbers, text, arrays, lists) or `za_call_into` (NativeLibrary); port errors become .NET exceptions |
 | PowerShell | functions of a `.ps1` or `.psm1` with `param()` blocks | a `pwsh` driver; signatures from the PowerShell parser | a `.ps1` that redeclares each function with its original `param()` block; `enable` dot-sources it after the original |
 | Whole CLI | any program | two runs in a sandbox: stdout, stderr, exit code, written files | front door → wire → lift |
@@ -68,9 +68,10 @@ objects directly, with text borrowed and no JSON in between, and JS ports also b
 node calls directly (the wasm module stays the fallback and the browser build). Objects of ported classes take the
 same native path in both: Python methods are method descriptors on the class, JS objects live in the addon (tied to
 their JS object with `napi_wrap`), so a method call costs 20–90 ns instead of 0.3–1.6 µs. Go, Java (and Kotlin,
-through the same wrapper) and C# call `za_call_v`: arguments go as an array of tagged 24-byte records (numbers, booleans, text,
+through the same wrapper), C#, Ruby and PHP call `za_call_v`: arguments go as an array of tagged 24-byte records (numbers, booleans, text,
 lists) in a reused off-heap buffer, results come back typed, and the port's decoder sees the values the JSON text would
-have parsed to, so answers and errors are the same. A call costs 35–100 ns instead of 0.5–1.4 µs. Other values (structs,
+have parsed to, so answers and errors are the same. A call costs 35–320 ns instead of 0.5–4.7 µs. Ruby and PHP get there through a small C
+extension that `build` compiles with `zig cc`. Fiddle and PHP's FFI cost more per call than the JSON they would replace. Other values (structs,
 maps, bytes) stay on JSON, and so does text that is not valid Unicode. `ZIG_ANYTHING_TYPED=0` turns the typed path off.
 
 ## Installation

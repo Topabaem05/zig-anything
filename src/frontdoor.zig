@@ -111,9 +111,9 @@ fn mainZig(arena: Allocator, fd: FrontDoor, lifted: bool) ![]const u8 {
         \\    const io = init.io;
         \\    const args = try init.minimal.args.toSlice(arena);
         \\    var out_buf: [8192]u8 = undefined;
-        \\    var out_fw: std.Io.File.Writer = .init(.stdout(), io, &out_buf);
+        \\    var out_fw: std.Io.File.Writer = .initStreaming(.stdout(), io, &out_buf);
         \\    var err_buf: [2048]u8 = undefined;
-        \\    var err_fw: std.Io.File.Writer = .init(.stderr(), io, &err_buf);
+        \\    var err_fw: std.Io.File.Writer = .initStreaming(.stderr(), io, &err_buf);
         \\    var ctx: app.Ctx = .{ .arena = arena, .io = io, .args = args, .out = &out_fw.interface, .err = &err_fw.interface, .env = init.environ_map };
         \\    const name: []const u8 = if (args.len > 1) args[1] else "_none";
         \\    inline for (wired) |w| {

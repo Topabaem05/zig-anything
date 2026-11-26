@@ -15,10 +15,10 @@
 | Python unit | CPython `colorsys`, `textkit` | 1182/1182, 890/890, enable/disable/shadow/fallback, package (pip) |
 | C unit | `mathx.c` | 1216/1216 (SEGV included); linking the original and the Zig library gives the same result |
 | TS/JS unit | `jskit.ts` (wasm32) | 881/881, enable, package (npm) |
-| Ruby unit | Ruby `shellwords` | 494/494, enable with aliases included |
+| Ruby unit | Ruby `shellwords` | 494/494 typed (C extension) and with `ZIG_ANYTHING_TYPED=0`, enable with aliases included; edge cases (binary and Latin-1 text, big ints, NaN, symbols, errors) give the same output both ways |
 | Go unit | `gokit.go` | 849/849 typed and with `ZIG_ANYTHING_TYPED=0`; a Go caller uses the generated wrapper; edge cases (big ints, NaN, invalid UTF-8, panics) give the same output both ways |
 | Kotlin unit | `TextKit.kt` (kotlinc, JNI) | 1070/1070; a Kotlin caller uses the fast path; generics and extension functions are skipped as risks; mutation |
-| PHP unit | `phpkit.php` (ext-ffi, namespaces) | 898/898; wrapper caller; falls back to the original when the library is missing; strict refuses; batch; mutation |
+| PHP unit | `phpkit.php` (ext-ffi, namespaces; PHP 8.6) | 898/898 typed (the `za_phpkit` extension) and with `ZIG_ANYTHING_TYPED=0`; wrapper caller; falls back to the original when the library is missing; strict refuses; batch; mutation; edge cases (invalid UTF-8, `PHP_INT_MIN`, NaN, maps, errors) give the same output with the extension, without it and with typed calls off |
 | PowerShell unit | `pskit.ps1` (pwsh 7.7, defaults, [OutputType], string arrays, exceptions) | 543/543; pipeline functions kept in PowerShell; gate passes; enable; mutation |
 | C# unit | `TextKit.cs` (.NET 11, namespace, List, arrays, void, exceptions) | 781/781 typed and with `ZIG_ANYTHING_TYPED=0`; `ref` parameters kept in C#; gate passes; mutation; edge cases (overflow, NaN, null, lone surrogates, exceptions) give the same output both ways |
 | Java unit | `TextOps.java` (JNI) | 842/842 typed and with `ZIG_ANYTHING_TYPED=0`; a Java caller uses the generated wrapper; edge cases (overflow, null, lone surrogates, errors) give the same output both ways |
@@ -48,8 +48,8 @@ In every language, the suite checks that a mutation (one bug added on purpose) s
   (this looks like an account or repository Actions setting). The results above come from local Linux.
 * macOS (aarch64, Apple Silicon, 2026-11-25): `zig build test` and `zig build e2e` pass for app, HTTP (with the
   HTTP front door), effects, app state, front door, agent/MCP/setup, Python, C, JS (wasm and Node-API), Go, Java,
-  Ruby (system Ruby 2.6 included), C# (.NET 11) and PowerShell (7.7). PHP and Kotlin were not run there (no `php` or
-  `kotlinc` on that machine). The port library also cross-compiles for x86_64-macos (`x86_64_v3`). No `tune`
+  Ruby (system Ruby 2.6 included), C# (.NET 11), PowerShell (7.7) and, since 2026-11-26, PHP (8.6, Homebrew). Kotlin
+  was not run there (no `kotlinc` on that machine). The port library also cross-compiles for x86_64-macos (`x86_64_v3`). No `tune`
   comparison of Apple Silicon CPU levels has been done yet.
   Windows: cross-compilation only; the drivers' fork and POSIX paths do not work on Windows.
 * Speed per CPU: `tune` can compare x86-64 levels and `native`. In small units the difference
@@ -67,7 +67,7 @@ In every language, the suite checks that a mutation (one bug added on purpose) s
 * The recording is the limit of the proof. Inputs that the generator and `--inputs` do not reach are not checked.
 * JSON bridge cost per call (in this container: Python about 2–4 µs, JS about 1.5 µs, Ruby about 3–5 µs,
   Go about 3 µs). A function that takes a few hundred ns does not get faster when ported. `bench` gives this verdict.
-  Go, Java and C# now call typed (`za_call_v`, DECISIONS T1–T5) for numbers, text and lists: 35–130 ns per call on the
+  Go, Java, C#, Ruby and PHP now call typed (`za_call_v`, DECISIONS T1–T7) for numbers, text and lists: 35–320 ns per call on the
   M5 Pro. Structs, maps and bytes still cross as JSON. Kotlin uses the same Java wrapper, but no Kotlin run has checked it.
   Python units call the port natively (DECISIONS B6) and no longer pay this. Against rust-anything's PyO3 port of
   `words.py` on Apple M5 Pro (2026-11-24): `page_count` 27 ns per call (PyO3: 36 ns), `mean` of 1,000 floats 2.9 µs

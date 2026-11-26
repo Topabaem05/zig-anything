@@ -1,8 +1,12 @@
 // ---- zig-anything wrapper for unit "__UNIT__". Generated; do not edit.
 //
 // Require this file in place of __SOURCE_NAME__: it declares the same
-// functions with the same signatures and calls the Zig port through
-// ext-ffi (za_call_id). When the port cannot load, or
+// functions with the same signatures and calls the Zig port. With the
+// unit's extension loaded (php -d extension=<lib dir>/za___UNIT__.so, built
+// by `zig-anything build`), ints, floats, booleans, null, strings and lists
+// of them go typed (za_call_v); everything else, and every call without the
+// extension, goes as codec JSON through ext-ffi (za_call_id). Both give the
+// same results and errors. ZIG_ANYTHING_TYPED=0 keeps every call on JSON. When the port cannot load, or
 // ZIG_ANYTHING_MODE=old / ZIG_ANYTHING_UNIT___UNITENV__=original, it
 // requires the original file instead. ZIG_ANYTHING_MODE=shadow runs both:
 // the original is loaded from a copy under the namespace
@@ -21,6 +25,8 @@ final class __PORT__
     public static $shadowNs = null;
     private static $buf = null;
     private static $cap = 0;
+    /** True when the unit's extension (za___UNIT__) takes typed calls. */
+    private static $native = false;
 
     public static function libPath(): string
     {
@@ -61,7 +67,7 @@ final class __PORT__
             if ($ffi->za_fn_count() !== count($names)) {
                 throw new \RuntimeException('zig-anything: the library has other functions than this wrapper (refresh and rebuild)');
             }
-            $nb = \FFI::new('char[512]');
+            $nb = $ffi->new('char[512]');
             foreach ($names as $i => $name) {
                 $n = $ffi->za_fn_name($i, $nb, 512);
                 if ($n < 0 || \FFI::string($nb, $n) !== $name) {
@@ -79,7 +85,8 @@ final class __PORT__
             return null;
         }
         self::$cap = 1 << 16;
-        self::$buf = \FFI::new('char[' . self::$cap . ']');
+        self::$buf = $ffi->new('char[' . self::$cap . ']');
+        self::$native = getenv('ZIG_ANYTHING_TYPED') !== '0' && function_exists('za_v_call___UNIT__') && za_v_init___UNIT__(self::libPath());
         if ($mode === 'shadow') {
             self::$shadowNs = self::loadOriginalAside();
         }
@@ -165,6 +172,23 @@ final class __PORT__
 
     private static function callPort(int $id, array $args)
     {
+        if (self::$native) {
+            $r = za_v_call___UNIT__($id, $args, $rc);
+            if ($rc === 0) {
+                return $r;
+            }
+            if ($rc === 1) {
+                $x = __CODEC__::loads($r);
+                throw self::error($x['type'], $x['message']);
+            }
+            if ($rc === 2) {
+                return __CODEC__::dec(__CODEC__::loads($r));
+            }
+            if ($rc < 0) {
+                throw new \OverflowException('zig-anything: za_call_v ran out of memory');
+            }
+            // 3: an argument the codec sends as a marker; the JSON path below.
+        }
         $payload = '[' . implode(',', array_map([__CODEC__::class, 'dumps'], $args)) . ']';
         $ffi = self::$ffi;
         $n = $ffi->za_call_id($id, $payload, strlen($payload), self::$buf, self::$cap);
@@ -173,7 +197,7 @@ final class __PORT__
                 throw new \OverflowException('zig-anything: za_call_id ran out of memory');
             }
             self::$cap = max(self::$cap * 2, -$n);
-            self::$buf = \FFI::new('char[' . self::$cap . ']');
+            self::$buf = $ffi->new('char[' . self::$cap . ']');
             $n = $ffi->za_fetch_tagged(self::$buf, self::$cap);
         }
         return self::result(\FFI::string(self::$buf, $n));
@@ -200,7 +224,7 @@ final class __PORT__
                 throw new \OverflowException('zig-anything: za_batch_run ran out of memory');
             }
             $cap = -$n;
-            $buf = \FFI::new('char[' . $cap . ']');
+            $buf = $ffi->new('char[' . $cap . ']');
             $n = $ffi->za_batch_fetch($h, $buf, $cap);
             return self::result(\FFI::string($buf, $n));
         }

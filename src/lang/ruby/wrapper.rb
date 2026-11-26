@@ -1,8 +1,13 @@
 
 # ---- zig-anything wrapper for unit "__UNIT__". Generated; do not edit.
 #
-# Calls the Zig port through its C ABI (za_call_id, or za_call with older
-# builds) with Fiddle. Environment, read once (refresh_config! re-reads it):
+# Calls the Zig port through its C ABI. Numbers, booleans, nil, UTF-8 text
+# and arrays of them go typed through the unit's C extension (za_call_v,
+# built by `zig-anything build` when the Ruby headers are there), everything
+# else as codec JSON with Fiddle (za_call_id, or za_call with older builds),
+# with the same results and errors. Environment, read once
+# (refresh_config! re-reads it):
+#   ZIG_ANYTHING_TYPED=0                  keep every call on JSON
 #   ZIG_ANYTHING_MODE=old|shadow|new      default new
 #   ZIG_ANYTHING_UNIT___UNITENV__=original   kill switch for this unit
 #   ZIG_ANYTHING_STRICT=1                 never fall back to the original
@@ -94,6 +99,7 @@ module ZigAnything___UNIT__
       if id && same_order?(lib)
         u32 = U32
         fns[:id] = Fiddle::Function.new(id, [u32, Fiddle::TYPE_VOIDP, u32, Fiddle::TYPE_VOIDP, u32], I32)
+        fns[:native] = load_native(lib)
         fns[:fetch] = Fiddle::Function.new(lib["za_fetch_tagged"], [Fiddle::TYPE_VOIDP, u32], u32)
         if (bn = (lib["za_batch_new"] rescue nil))
           up = Fiddle::TYPE_UINTPTR_T
@@ -105,6 +111,21 @@ module ZigAnything___UNIT__
       end
       fns
     end
+  end
+
+  # The unit's C extension (ZaNative___UNIT__), or nil: not built, built for
+  # another Ruby, or ZIG_ANYTHING_TYPED=0.
+  def self.load_native(lib)
+    return nil if ENV["ZIG_ANYTHING_TYPED"] == "0"
+    cv = (lib["za_call_v"] rescue nil) or return nil
+    require "rbconfig"
+    ext = File.join(LIB_DIR, "za_rb___UNIT__.#{RbConfig::CONFIG["DLEXT"]}")
+    return nil unless File.exist?(ext)
+    require ext
+    ZaNative___UNIT__.init(cv)
+    ZaNative___UNIT__
+  rescue LoadError, StandardError
+    nil
   end
 
   # True when the library lists the functions in the order of FUNCTIONS.
@@ -149,6 +170,18 @@ module ZigAnything___UNIT__
 
   def self.call_port(name, args)
     f = load!
+    if (nat = f[:native])
+      v = nat.call(FIDS[name], args)
+      return v unless v.instance_of?(nat::Miss)
+      case v.rc
+      when 1
+        e = JSON.parse(v.text)
+        raise exc_class(e["type"]), e["message"]
+      when 2 then return ZaCodec.dec(JSON.parse(v.text, quirks_mode: true))
+      when 3 then nil # an argument the codec sends as a marker: the JSON path below
+      else raise NoMemoryError, "zig-anything: the port ran out of memory"
+      end
+    end
     payload = payload(args)
     if (id = f[:id])
       buf = (Thread.current[BUF_KEY] ||= [Fiddle::Pointer.malloc(1 << 16, Fiddle::RUBY_FREE), 1 << 16])
