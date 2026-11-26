@@ -20,7 +20,7 @@
 | Kotlin unit | `TextKit.kt` (kotlinc, JNI) | 1070/1070; a Kotlin caller uses the fast path; generics and extension functions are skipped as risks; mutation |
 | PHP unit | `phpkit.php` (ext-ffi, namespaces) | 898/898; wrapper caller; falls back to the original when the library is missing; strict refuses; batch; mutation |
 | PowerShell unit | `pskit.ps1` (pwsh 7.7, defaults, [OutputType], string arrays, exceptions) | 543/543; pipeline functions kept in PowerShell; gate passes; enable; mutation |
-| C# unit | `TextKit.cs` (.NET 11, namespace, List, arrays, void, exceptions) | 781/781; `ref` parameters kept in C#; gate passes; mutation |
+| C# unit | `TextKit.cs` (.NET 11, namespace, List, arrays, void, exceptions) | 781/781 typed and with `ZIG_ANYTHING_TYPED=0`; `ref` parameters kept in C#; gate passes; mutation; edge cases (overflow, NaN, null, lone surrogates, exceptions) give the same output both ways |
 | Java unit | `TextOps.java` (JNI) | 842/842 typed and with `ZIG_ANYTHING_TYPED=0`; a Java caller uses the generated wrapper; edge cases (overflow, null, lone surrogates, errors) give the same output both ways |
 | gate / fuzz / bench / report | colorsys, shellwords, gokit, textops | gate passes; it fails on a stub and on an unrecorded error path |
 | bench memory / tune | colorsys, gokit, textops | bench measures time and memory in all 7 languages; `tune --apply` saves the chosen settings; for a wrong port it picks no build |
@@ -60,14 +60,14 @@ In every language, the suite checks that a mutation (one bug added on purpose) s
 * `enable`: Python, JS (`export function` only), Ruby. C, Go, Java and Kotlin switch over by linking or
   importing the wrapper; PHP callers require the wrapper in place of the original (PHP cannot redeclare a
   function, so there is no in-place switch).
-* C#: a JSON bridge per call (300 ns to 3 µs measured on Apple M5 Pro), so only methods that do more work than that get faster; no batches, shadow module or enable (callers use the `<namespace>.Zig` classes).
+* C#: numbers, text, arrays and lists of them call typed (`za_call_v`, 56–200 ns per call on the M5 Pro). Other types still cross as JSON (300 ns to 3 µs). There are no batches, no shadow module and no enable: callers use the `<namespace>.Zig` classes. PowerShell keeps its JSON bridge.
 
 ## Known limits
 
 * The recording is the limit of the proof. Inputs that the generator and `--inputs` do not reach are not checked.
 * JSON bridge cost per call (in this container: Python about 2–4 µs, JS about 1.5 µs, Ruby about 3–5 µs,
   Go about 3 µs). A function that takes a few hundred ns does not get faster when ported. `bench` gives this verdict.
-  Go and Java now call typed (`za_call_v`, DECISIONS T1–T4) for numbers, text and lists: 35–100 ns per call on the
+  Go, Java and C# now call typed (`za_call_v`, DECISIONS T1–T5) for numbers, text and lists: 35–130 ns per call on the
   M5 Pro. Structs, maps and bytes still cross as JSON. Kotlin uses the same Java wrapper, but no Kotlin run has checked it.
   Python units call the port natively (DECISIONS B6) and no longer pay this. Against rust-anything's PyO3 port of
   `words.py` on Apple M5 Pro (2026-11-24): `page_count` 27 ns per call (PyO3: 36 ns), `mean` of 1,000 floats 2.9 µs

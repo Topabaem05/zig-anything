@@ -499,3 +499,11 @@ Each decision has an ID, the decision and the reason. When a decision changes, d
   | Java `countWords(String)`, 43 chars | 91 ns | 770 ns |
   | Java `cumsum(int[])`, 1,000 ints | 10 µs | 226 µs |
 
+* **T5. C# uses the same entry through a `Marshal` delegate.** Arguments go into a thread's native buffer
+  (`AllocHGlobal`, written with `Marshal.Write*`), and results are read where zart left them. The wrapper is compiled
+  into the user's project, so it needs no `unsafe` code. Before using `za_call_v`, the wrapper checks that the
+  library's functions are in the unit's order (`za_fn_name`); the JSON path calls by name and never needed that.
+  Other result types are rebuilt as the JSON the port would have written and go through the codec's `Dec`. M5 Pro:
+  `Clamp(long, long, long)` 56 ns (JSON 516 ns), `CountVowels(string)` with 43 chars 117 ns (497 ns), `Mean(double[])`
+  of 1,000 numbers 2.6 µs (85 µs), `Range(int) -> List<int>` 200 ns (1.8 µs).
+

@@ -57,7 +57,7 @@ safe way to switch it on, and a gate that says when the port is done.
 | Java | `public static` methods | generated reflection driver | `zigport.ZigPort` with the original signatures (JNI, `za_call_v` for numbers, text and arrays) |
 | Kotlin | top-level functions (nullable types, `List`, `Map`) | `kotlinc`, then the Java driver on `<File>Kt` | the same `zigport.ZigPort` (JNI), callable from Kotlin |
 | PHP | top-level functions, namespaces included | PHP driver (`token_get_all`) | `ext-ffi` wrapper that you `require` in place of the original; shadow mode runs both |
-| C# | `public static` methods of a file or folder | a .NET driver built with the sources (`dotnet build`), signatures by reflection | `<namespace>.Zig.<Class>` with the original methods, over `za_call_into` (NativeLibrary); port errors become .NET exceptions |
+| C# | `public static` methods of a file or folder | a .NET driver built with the sources (`dotnet build`), signatures by reflection | `<namespace>.Zig.<Class>` with the original methods, over `za_call_v` (numbers, text, arrays, lists) or `za_call_into` (NativeLibrary); port errors become .NET exceptions |
 | PowerShell | functions of a `.ps1` or `.psm1` with `param()` blocks | a `pwsh` driver; signatures from the PowerShell parser | a `.ps1` that redeclares each function with its original `param()` block; `enable` dot-sources it after the original |
 | Whole CLI | any program | two runs in a sandbox: stdout, stderr, exit code, written files | front door → wire → lift |
 | Whole HTTP server | any server | two server runs, each request sent | replay against the new server |
@@ -67,8 +67,8 @@ Every bridge sits on one C ABI that zart, the small runtime copied into each por
 objects directly, with text borrowed and no JSON in between, and JS ports also build a Node-API addon that
 node calls directly (the wasm module stays the fallback and the browser build). Objects of ported classes take the
 same native path in both: Python methods are method descriptors on the class, JS objects live in the addon (tied to
-their JS object with `napi_wrap`), so a method call costs 20–90 ns instead of 0.3–1.6 µs. Go and Java (and Kotlin,
-through the same wrapper) call `za_call_v`: arguments go as an array of tagged 24-byte records (numbers, booleans, text,
+their JS object with `napi_wrap`), so a method call costs 20–90 ns instead of 0.3–1.6 µs. Go, Java (and Kotlin,
+through the same wrapper) and C# call `za_call_v`: arguments go as an array of tagged 24-byte records (numbers, booleans, text,
 lists) in a reused off-heap buffer, results come back typed, and the port's decoder sees the values the JSON text would
 have parsed to, so answers and errors are the same. A call costs 35–100 ns instead of 0.5–1.4 µs. Other values (structs,
 maps, bytes) stay on JSON, and so does text that is not valid Unicode. `ZIG_ANYTHING_TYPED=0` turns the typed path off.

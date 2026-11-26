@@ -20,6 +20,7 @@ const Ctx = unitcmd.Ctx;
 
 const driver_cs = @embedFile("lang/csharp/Driver.cs");
 const codec_cs = @embedFile("lang/csharp/Codec.cs");
+const za_cs = @embedFile("lang/csharp/Za.cs");
 
 const dotnet_env = [_][2][]const u8{
     .{ "DOTNET_CLI_TELEMETRY_OPTOUT", "1" },
@@ -169,6 +170,87 @@ pub fn wrapperPath(arena: Allocator, port_dir: []const u8, name: []const u8) ![]
     return std.fmt.allocPrint(arena, "{s}/cs/{s}Zig.cs", .{ port_dir, try pascal(arena, name) });
 }
 
+fn namesList(arena: Allocator, u: Unit) ![]const u8 {
+    var aw: Io.Writer.Allocating = .init(arena);
+    for (u.functions, 0..) |f, i| {
+        if (i > 0) try aw.writer.writeAll(", ");
+        try std.json.Stringify.encodeJsonString(f.name, .{}, &aw.writer);
+    }
+    return aw.written();
+}
+
+/// How a C# parameter crosses za_call_v (a Za setter), or null for JSON.
+fn csTypedArg(arena: Allocator, t: []const u8, name: []const u8, i: usize) !?struct { set: []const u8, size: ?[]const u8 } {
+    const base = if (std.mem.endsWith(u8, t, "?")) t[0 .. t.len - 1] else t;
+    const nullable = base.len != t.len;
+    const scalars = [_]struct { []const u8, []const u8 }{
+        .{ "long", "I64" },   .{ "int", "I64" },   .{ "short", "I64" },  .{ "sbyte", "I64" },
+        .{ "ulong", "U64" },  .{ "uint", "U64" },  .{ "ushort", "U64" }, .{ "byte", "U64" },
+        .{ "double", "F64" }, .{ "float", "F64" }, .{ "bool", "Bool" },
+    };
+    for (scalars) |e| if (std.mem.eql(u8, base, e[0])) {
+        const v = if (nullable) try std.fmt.allocPrint(arena, "@{s}.Value", .{name}) else try std.fmt.allocPrint(arena, "@{s}", .{name});
+        const call = try std.fmt.allocPrint(arena, "zaZ.{s}({d}, {s})", .{ e[1], i, v });
+        return .{ .set = if (nullable) try std.fmt.allocPrint(arena, "if (@{s} == null) zaZ.Nul({d}); else {s}", .{ name, i, call }) else call, .size = null };
+    };
+    if (nullable) return null;
+    const refs = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "string", "Str", "2 * @{s}.Length + 8" }, .{ "long[]", "Longs", "8 * @{s}.Length + 8" },
+        .{ "int[]", "Ints", "8 * @{s}.Length + 8" }, .{ "double[]", "Doubles", "8 * @{s}.Length + 8" },
+    };
+    for (refs) |e| if (std.mem.eql(u8, t, e[0])) {
+        const sz = try std.mem.replaceOwned(u8, arena, e[2], "{s}", name);
+        return .{ .set = try std.fmt.allocPrint(arena, "zaZ.{s}({d}, @{s})", .{ e[1], i, name }), .size = try std.fmt.allocPrint(arena, "(@{s} == null ? 0 : {s})", .{ name, sz }) };
+    };
+    return null;
+}
+
+/// The za_call_v part of a wrapper method (nothing when a parameter keeps
+/// JSON). Code 3 falls through to the JSON call after it.
+fn typedBlock(arena: Allocator, w: *Io.Writer, f: unit_mod.Function, id: usize, ret: []const u8, port: []const u8) !void {
+    var sets: std.ArrayList([]const u8) = .empty;
+    var sizes: std.ArrayList([]const u8) = .empty;
+    for (f.params, 0..) |p, i| {
+        const a = try csTypedArg(arena, p.ctype orelse "object", p.name, i) orelse return;
+        try sets.append(arena, a.set);
+        if (a.size) |z| try sizes.append(arena, z);
+    }
+    const data = if (sizes.items.len == 0) "0" else try std.mem.join(arena, " + ", sizes.items);
+    try w.print("            if (global::{s}.Typed)\n            {{\n                var zaZ = global::{s}.Za.Begin({d}, {s});\n", .{ port, port, f.params.len, data });
+    for (sets.items) |x| try w.print("                {s};\n", .{x});
+    try w.print("                int zaRc = zaZ.Call({d});\n", .{id});
+    const base = if (std.mem.endsWith(u8, ret, "?")) ret[0 .. ret.len - 1] else ret;
+    const ints = [_]struct { []const u8, bool }{
+        .{ "long", true },   .{ "int", true },   .{ "short", true },   .{ "sbyte", true },
+        .{ "ulong", false }, .{ "uint", false }, .{ "ushort", false }, .{ "byte", false },
+    };
+    for (ints) |e| if (std.mem.eql(u8, base, e[0])) {
+        if (e[1]) {
+            try w.print("                if (zaRc == 0 && zaZ.Int({s}.MinValue, {s}.MaxValue, out var zaV)) return ({s})zaV;\n", .{ e[0], e[0], e[0] });
+        } else try w.print("                if (zaRc == 0 && zaZ.UInt({s}.MaxValue, out var zaV)) return ({s})zaV;\n", .{ e[0], e[0] });
+    };
+    if (std.mem.eql(u8, base, "double") or std.mem.eql(u8, base, "float"))
+        try w.print("                if (zaRc == 0 && zaZ.Real(out var zaV)) return ({s})zaV;\n", .{base});
+    if (std.mem.eql(u8, base, "bool")) try w.writeAll("                if (zaRc == 0 && zaZ.Tag == 1) return zaZ.A != 0;\n");
+    if (std.mem.eql(u8, ret, "string")) try w.writeAll("                if (zaRc == 0 && zaZ.Tag == 5) return zaZ.Text();\n");
+    for ([_]struct { []const u8, []const u8 }{ .{ "long[]", "LongsOut" }, .{ "int[]", "IntsOut" }, .{ "double[]", "DoublesOut" }, .{ "string[]", "StrsOut" } }) |e| {
+        if (std.mem.eql(u8, ret, e[0])) try w.print("                if (zaRc == 0 && zaZ.{s}() is {s} zaA) return zaA;\n", .{ e[1], e[0] });
+        // List<T> and the interfaces Dec fills with a List<T>.
+        const elem = e[0][0 .. e[0].len - 2];
+        for ([_][]const u8{ "List", "IList", "IReadOnlyList", "IEnumerable" }) |g| {
+            for ([_][]const u8{ "", "System.Collections.Generic.", "global::System.Collections.Generic." }) |ns| {
+                if (std.mem.eql(u8, ret, try std.fmt.allocPrint(arena, "{s}{s}<{s}>", .{ ns, g, elem })))
+                    try w.print("                if (zaRc == 0 && zaZ.{s}() is {s} zaA) return new System.Collections.Generic.List<{s}>(zaA);\n", .{ e[1], e[0], elem });
+            }
+        }
+    }
+    if (std.mem.eql(u8, ret, "void")) {
+        try w.writeAll("                if (zaRc != 3) { zaZ.Value(typeof(void)); return; }\n            }\n");
+    } else {
+        try w.print("                if (zaRc != 3) return ({s})zaZ.Value(typeof({s}));\n            }}\n", .{ ret, ret });
+    }
+}
+
 /// The wrapper: `<namespace>.Zig.<Class>` with the original methods, calling the port.
 pub fn wrapperSource(arena: Allocator, u: Unit, lib_dir_abs: []const u8) ![]const u8 {
     var aw: Io.Writer.Allocating = .init(arena);
@@ -187,14 +269,25 @@ pub fn wrapperSource(arena: Allocator, u: Unit, lib_dir_abs: []const u8) ![]cons
         \\using System;
         \\using System.Runtime.InteropServices;
         \\
-        \\internal static class {[port]s}
+        \\internal static partial class {[port]s}
         \\{{
         \\    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         \\    delegate int CallInto(byte[] name, nuint nl, byte[] args, nuint al, byte[] outBuf, nuint cap, out nuint outLen);
         \\    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         \\    delegate nuint Fetch(byte[] outBuf, nuint cap);
+        \\    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        \\    internal delegate int CallV(uint id, IntPtr args, uint n, IntPtr outArg);
+        \\    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        \\    delegate uint FnCount();
+        \\    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        \\    delegate int FnName(uint i, byte[] outBuf, uint cap);
         \\    static CallInto callInto;
         \\    static Fetch fetch;
+        \\    // za_call_v, when the library's functions are in this order and
+        \\    // ZIG_ANYTHING_TYPED is not 0; else null (every call on JSON).
+        \\    internal static CallV callV;
+        \\    static readonly string[] names = {{ {[names]s} }};
+        \\    internal static bool Typed {{ get {{ Load(); return callV != null; }} }}
         \\    static readonly object gate = new object();
         \\    [ThreadStatic] static byte[] buf;
         \\
@@ -214,7 +307,23 @@ pub fn wrapperSource(arena: Allocator, u: Unit, lib_dir_abs: []const u8) ![]cons
         \\            var h = NativeLibrary.Load(path);
         \\            fetch = Marshal.GetDelegateForFunctionPointer<Fetch>(NativeLibrary.GetExport(h, "za_fetch"));
         \\            callInto = Marshal.GetDelegateForFunctionPointer<CallInto>(NativeLibrary.GetExport(h, "za_call_into"));
+        \\            if (Environment.GetEnvironmentVariable("ZIG_ANYTHING_TYPED") != "0" && NativeLibrary.TryGetExport(h, "za_call_v", out var cv) && SameOrder(h))
+        \\                callV = Marshal.GetDelegateForFunctionPointer<CallV>(cv);
         \\        }}
+        \\    }}
+        \\
+        \\    static bool SameOrder(IntPtr h)
+        \\    {{
+        \\        if (!NativeLibrary.TryGetExport(h, "za_fn_count", out var c) || !NativeLibrary.TryGetExport(h, "za_fn_name", out var nm)) return false;
+        \\        if (Marshal.GetDelegateForFunctionPointer<FnCount>(c)() != names.Length) return false;
+        \\        var get = Marshal.GetDelegateForFunctionPointer<FnName>(nm);
+        \\        var b = new byte[512];
+        \\        for (int i = 0; i < names.Length; i++)
+        \\        {{
+        \\            int n = get((uint)i, b, 512);
+        \\            if (n < 0 || System.Text.Encoding.UTF8.GetString(b, 0, n) != names[i]) return false;
+        \\        }}
+        \\        return true;
         \\    }}
         \\
         \\    public static object Call(string fn, Type ret, params object[] args)
@@ -239,7 +348,7 @@ pub fn wrapperSource(arena: Allocator, u: Unit, lib_dir_abs: []const u8) ![]cons
         \\    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, System.Reflection.ConstructorInfo> ctors = new();
         \\
         \\    // The .NET exception type with the port's error name, else {[exc]s}.
-        \\    static Exception MakeException(string type, string message)
+        \\    internal static Exception MakeException(string type, string message)
         \\    {{
         \\        var c = ctors.GetOrAdd(type, name =>
         \\        {{
@@ -265,8 +374,11 @@ pub fn wrapperSource(arena: Allocator, u: Unit, lib_dir_abs: []const u8) ![]cons
         \\}}
         \\
         \\
-    , .{ .unit = u.name, .lib = u.lib_base, .env = env_name, .port = port, .codec = codec, .exc = exc, .libdir = std.json.fmt(lib_dir_abs, .{}) });
+    , .{ .unit = u.name, .lib = u.lib_base, .env = env_name, .port = port, .codec = codec, .exc = exc, .libdir = std.json.fmt(lib_dir_abs, .{}), .names = try namesList(arena, u) });
     try w.writeAll(try std.mem.replaceOwned(u8, arena, codec_cs, "__CODEC__", codec));
+    var za = try std.mem.replaceOwned(u8, arena, za_cs, "__PORT__", port);
+    za = try std.mem.replaceOwned(u8, arena, za, "__CODEC__", codec);
+    try w.writeAll(za);
 
     // One static class per original class, in <namespace>.Zig.
     var owners: std.ArrayList([]const u8) = .empty;
@@ -283,7 +395,7 @@ pub fn wrapperSource(arena: Allocator, u: Unit, lib_dir_abs: []const u8) ![]cons
         const ns = if (dot) |d| try std.fmt.allocPrint(arena, "{s}.Zig", .{owner[0..d]}) else "Zig";
         const cls = if (dot) |d| owner[d + 1 ..] else owner;
         try w.print("\nnamespace {s}\n{{\n    public static class {s}\n    {{\n", .{ ns, cls });
-        for (u.functions) |f| {
+        for (u.functions, 0..) |f, fi| {
             const o = f.owner orelse continue;
             if (!std.mem.eql(u8, o, owner)) continue;
             const ret = f.creturns orelse "object";
@@ -293,7 +405,9 @@ pub fn wrapperSource(arena: Allocator, u: Unit, lib_dir_abs: []const u8) ![]cons
                 try w.print("{s} @{s}", .{ p.ctype orelse "object", p.name });
             }
             const is_void = std.mem.eql(u8, ret, "void");
-            try w.print(")\n        {{\n            {s}global::{s}.Call(\"{s}\", typeof({s})", .{ if (is_void) "" else try std.fmt.allocPrint(arena, "return ({s})", .{ret}), port, f.name, ret });
+            try w.writeAll(")\n        {\n");
+            try typedBlock(arena, w, f, fi, ret, port);
+            try w.print("            {s}global::{s}.Call(\"{s}\", typeof({s})", .{ if (is_void) "" else try std.fmt.allocPrint(arena, "return ({s})", .{ret}), port, f.name, ret });
             for (f.params) |p| try w.print(", @{s}", .{p.name});
             try w.writeAll(");\n        }\n");
         }
